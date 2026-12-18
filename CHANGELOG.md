@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pgraft.get_nodes_from_raft()` on the leader reports a follower as `active`
   only if a raft message has arrived from it within the last election
   timeout.  It used to mark every configured member active.
+- On a node that is not the leader, `active` is now `true` for the node
+  itself and for any peer heard from within the last election timeout,
+  `false` for a leader that has gone silent, and `null` for members the node
+  cannot observe.  A follower used to report every voter as active, and a
+  node with no leader reported every member, itself included, as inactive.
 
 ## [2.0.0] - 2026-09-02
 
