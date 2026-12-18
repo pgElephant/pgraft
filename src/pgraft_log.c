@@ -52,6 +52,7 @@ pgraft_log_init_shared_memory(void)
 		SpinLockInit(&g_log_state->mutex);
 		
 		/* Initialize default values */
+		g_log_state->log_start = 0;
 		g_log_state->log_size = 0;
 		g_log_state->last_index = 0;
 		g_log_state->commit_index = 0;
@@ -85,21 +86,28 @@ pgraft_log_get_shared_memory(void)
 	return g_log_state;
 }
 
+/* The i'th entry of the ring, counting from the oldest. */
+#define LOG_ENTRY(state, i) \
+	(&(state)->entries[((state)->log_start + (i)) % PGRAFT_LOG_CAPACITY])
+
 /*
  * Append entry to log
+ *
+ * Returns 0 on success, -1 (with a WARNING) on invalid input.  This runs in
+ * the background worker, so it must not raise ERROR.  The log is bounded:
+ * once it holds PGRAFT_LOG_CAPACITY entries, each append discards the oldest
+ * entry instead of failing.
  */
 int
 pgraft_log_append_entry(int64_t term, const char *data, int32_t data_size)
 {
 	pgraft_log_state_t *state;
 	pgraft_log_entry_t *entry;
+	int64_t		new_index;
+	int64_t		discarded_index = 0;
+	TimestampTz now = GetCurrentTimestamp();
 	
 	state = pgraft_log_get_shared_memory();
-	if (!state)
-	{
-		elog(ERROR, "pgraft: failed to get shared memory");
-		return -1;
-	}
 	
 	/*
 	 * entry->data is a 1024-byte buffer and we NUL-terminate at
@@ -108,25 +116,27 @@ pgraft_log_append_entry(int64_t term, const char *data, int32_t data_size)
 	 */
 	if (data_size < 0 || data_size >= (int32_t) sizeof(entry->data))
 	{
-		elog(ERROR, "pgraft: data size %d exceeds maximum %zu",
+		elog(WARNING, "pgraft: log entry data size %d exceeds maximum %zu",
 			 data_size, sizeof(((pgraft_log_entry_t *) 0)->data) - 1);
 		return -1;
 	}
 	
 	SpinLockAcquire(&state->mutex);
 	
-	if (state->log_size >= 1000)
+	if (state->log_size >= PGRAFT_LOG_CAPACITY)
 	{
-		SpinLockRelease(&state->mutex);
-		elog(ERROR, "pgraft: log is full (1000 entries)");
-		return -1;
+		/* Full: reuse the oldest slot. */
+		entry = LOG_ENTRY(state, 0);
+		discarded_index = entry->index;
+		state->log_start = (state->log_start + 1) % PGRAFT_LOG_CAPACITY;
+		state->log_size--;
 	}
 	
 	/* Add new entry */
-	entry = &state->entries[state->log_size];
+	entry = LOG_ENTRY(state, state->log_size);
 	entry->index = state->last_index + 1;
 	entry->term = term;
-	entry->timestamp = GetCurrentTimestamp();
+	entry->timestamp = now;
 	entry->data_size = data_size;
 	entry->committed = 0;
 	entry->applied = 0;
@@ -137,10 +147,15 @@ pgraft_log_append_entry(int64_t term, const char *data, int32_t data_size)
 	
 	state->log_size++;
 	state->last_index = entry->index;
+	new_index = entry->index;
 	
 	SpinLockRelease(&state->mutex);
 	
-	elog(DEBUG1, "pgraft: Appended entry %lld with term %lld", (long long)entry->index, (long long)term);
+	if (discarded_index > 0)
+		elog(DEBUG1, "pgraft: log full, discarded oldest entry %lld",
+			 (long long) discarded_index);
+	elog(DEBUG1, "pgraft: Appended entry %lld with term %lld",
+		 (long long) new_index, (long long) term);
 	return 0;
 }
 
@@ -165,9 +180,9 @@ pgraft_log_commit_entry(int64_t index)
 	/* Find and commit entry */
 	for (i = 0; i < state->log_size; i++)
 	{
-		if (state->entries[i].index == index)
+		if (LOG_ENTRY(state, i)->index == index)
 		{
-			state->entries[i].committed = 1;
+			LOG_ENTRY(state, i)->committed = 1;
 			if (index > state->commit_index)
 				state->commit_index = index;
 			state->entries_committed++;
@@ -198,14 +213,14 @@ pgraft_log_apply_entry(int64_t index)
     
     /* Find and apply entry */
     for (int i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index == index) {
-            if (!state->entries[i].committed) {
+        if (LOG_ENTRY(state, i)->index == index) {
+            if (!LOG_ENTRY(state, i)->committed) {
                 SpinLockRelease(&state->mutex);
 			elog(WARNING, "pgraft: cannot apply uncommitted entry %lld", (long long)index);
                 return -1;
             }
             
-            state->entries[i].applied = 1;
+            LOG_ENTRY(state, i)->applied = 1;
             if (index > state->last_applied) {
                 state->last_applied = index;
             }
@@ -237,8 +252,8 @@ pgraft_log_get_entry(int64_t index, pgraft_log_entry_t* entry)
     
     /* Find entry */
     for (int i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index == index) {
-            *entry = state->entries[i];
+        if (LOG_ENTRY(state, i)->index == index) {
+            *entry = *LOG_ENTRY(state, i);
             SpinLockRelease(&state->mutex);
             return 0;
         }
@@ -328,7 +343,7 @@ pgraft_log_replicate_to_node(int32_t node_id, int64_t from_index)
     /* Find entries to replicate */
     
     for (i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index >= from_index) {
+        if (LOG_ENTRY(state, i)->index >= from_index) {
             entries_to_replicate++;
         }
     }
@@ -439,38 +454,30 @@ pgraft_log_get_replication_status(char* status, size_t status_size)
 
 /*
  * Cleanup old log entries
+ *
+ * Indexes increase from the oldest entry to the newest, so the entries to
+ * remove are always a prefix of the ring.
  */
 void
 pgraft_log_cleanup_old_entries(int64_t before_index)
 {
     pgraft_log_state_t *state;
     int removed = 0;
-    int i;
-    int j;
     
     state = pgraft_log_get_shared_memory();
-    if (!state) {
-        return;
-    }
     
     SpinLockAcquire(&state->mutex);
     
-    for (i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index < before_index) {
-            /* Shift remaining entries */
-            for (j = i; j < state->log_size - 1; j++) {
-                state->entries[j] = state->entries[j + 1];
-            }
-            state->log_size--;
-            removed++;
-            i--; /* Check the same index again */
-        }
+    while (state->log_size > 0 && LOG_ENTRY(state, 0)->index < before_index) {
+        state->log_start = (state->log_start + 1) % PGRAFT_LOG_CAPACITY;
+        state->log_size--;
+        removed++;
     }
     
     SpinLockRelease(&state->mutex);
     
     if (removed > 0) {
-		elog(INFO, "pgraft: removed %d old entries before index %lld", removed, (long long)before_index);
+		elog(DEBUG1, "pgraft: removed %d old entries before index %lld", removed, (long long)before_index);
     }
 }
 
@@ -487,6 +494,7 @@ pgraft_log_reset(void)
     
     SpinLockAcquire(&state->mutex);
     
+    state->log_start = 0;
     state->log_size = 0;
     state->last_index = 0;
     state->commit_index = 0;

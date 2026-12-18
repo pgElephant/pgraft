@@ -53,6 +53,7 @@ static int pgraft_remove_node_system(int node_id);
 static int pgraft_log_append_system(const char *log_data, int log_index);
 static int pgraft_log_commit_system(int log_index);
 static int pgraft_log_apply_system(int log_index);
+static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
 /* Function declaration moved to header */
 
 /* Extension cleanup function */
@@ -274,6 +275,226 @@ pgraft_worker_on_exit(int code, Datum arg)
 }
 
 /*
+ * Carry out one command taken from the command queue and record its outcome
+ * in the status buffer.  Called by the worker inside PG_TRY.
+ */
+static void
+pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state)
+{
+	switch (cmd->type)
+	{
+		case COMMAND_INIT:
+			if (pgraft_init_system(cmd->node_id, cmd->address, cmd->port) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				strncpy(cmd->error_message, "Failed to initialize pgraft system", 
+						sizeof(cmd->error_message) - 1);
+			}
+			else
+			{
+				state->node_id = cmd->node_id;
+				strncpy(state->address, cmd->address, sizeof(state->address) - 1);
+				state->address[sizeof(state->address) - 1] = '\0';
+				state->port = cmd->port;
+				state->status = WORKER_STATUS_RUNNING;
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_ADD_NODE:
+			if (pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to add node %d to pgraft system", cmd->node_id);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+				pg_usleep(2000000);
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_REMOVE_NODE:
+			if (pgraft_remove_node_system(cmd->node_id) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to remove node %d from pgraft system", cmd->node_id);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_LOG_APPEND:
+			if (pgraft_log_append_system(cmd->log_data, cmd->log_index) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to append log entry at index %d", cmd->log_index);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_LOG_COMMIT:
+			if (pgraft_log_commit_system(cmd->log_index) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to commit log entry at index %d", cmd->log_index);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_LOG_APPLY:
+			if (pgraft_log_apply_system(cmd->log_index) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to apply log entry at index %d", cmd->log_index);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_KV_PUT:
+			{
+				char json_data[2048];
+				int result;
+				
+				elog(LOG, "pgraft: processing COMMAND_KV_PUT for key=%s", cmd->kv_key);
+				
+				if (pgraft_go_is_loaded())
+				{
+					/* Create JSON data for Raft replication using json-c */
+					if (pgraft_json_create_kv_operation(PGRAFT_KV_PUT, cmd->kv_key, cmd->kv_value, cmd->kv_client_id, json_data, sizeof(json_data)) != 0) {
+						/* Fail just this command; do NOT elog(ERROR) here,
+						 * which would abort (and restart) the whole worker. */
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message),
+								"Failed to create JSON for KV PUT operation");
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+						pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+						break;
+					}
+
+					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
+					
+					/* Replicate through Raft */
+					result = pgraft_go_append_log(json_data, strlen(json_data));
+					
+					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
+					
+					if (result < 0)
+					{
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message), 
+								"Failed to replicate KV PUT operation through Raft (result=%d)", result);
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+					}
+					else
+					{
+						cmd->status = COMMAND_STATUS_COMPLETED;
+						elog(LOG, "pgraft: KV PUT operation successfully replicated");
+					}
+				}
+				else
+				{
+					cmd->status = COMMAND_STATUS_FAILED;
+					snprintf(cmd->error_message, sizeof(cmd->error_message), 
+							"Go layer not loaded, cannot replicate KV operation");
+					elog(WARNING, "pgraft: %s", cmd->error_message);
+				}
+				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			}
+			break;
+			
+		case COMMAND_KV_DELETE:
+			{
+				char json_data[2048];
+				int result;
+				
+				elog(LOG, "pgraft: processing COMMAND_KV_DELETE for key=%s", cmd->kv_key);
+				
+				if (pgraft_go_is_loaded())
+				{
+					/* Create JSON data for Raft replication using json-c */
+					if (pgraft_json_create_kv_operation(PGRAFT_KV_DELETE, cmd->kv_key, NULL, cmd->kv_client_id, json_data, sizeof(json_data)) != 0) {
+						/* Fail just this command; do NOT elog(ERROR) here,
+						 * which would abort (and restart) the whole worker. */
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message),
+								"Failed to create JSON for KV DELETE operation");
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+						pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+						break;
+					}
+
+					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
+					
+					/* Replicate through Raft */
+					result = pgraft_go_append_log(json_data, strlen(json_data));
+					
+					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
+					
+					if (result < 0)
+					{
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message), 
+								"Failed to replicate KV DELETE operation through Raft (result=%d)", result);
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+					}
+					else
+					{
+						cmd->status = COMMAND_STATUS_COMPLETED;
+						elog(LOG, "pgraft: KV DELETE operation successfully replicated");
+					}
+				}
+				else
+				{
+					cmd->status = COMMAND_STATUS_FAILED;
+					snprintf(cmd->error_message, sizeof(cmd->error_message), 
+							"Go layer not loaded, cannot replicate KV operation");
+					elog(WARNING, "pgraft: %s", cmd->error_message);
+				}
+				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			}
+			break;
+			
+		case COMMAND_SHUTDOWN:
+			elog(LOG, "pgraft: shutdown command received");
+			state->status = WORKER_STATUS_STOPPED;
+			cmd->status = COMMAND_STATUS_COMPLETED;
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		default:
+			elog(WARNING, "pgraft: unknown command type %d", cmd->type);
+			cmd->status = COMMAND_STATUS_FAILED;
+			snprintf(cmd->error_message, sizeof(cmd->error_message), 
+					"Unknown command type %d", cmd->type);
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+	}
+}
+
+/*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
  */
@@ -430,222 +651,42 @@ pgraft_main(Datum main_arg)
 		
 		if (pgraft_dequeue_command(&cmd))
 		{
+			MemoryContext cmd_ctx = CurrentMemoryContext;
+
 			elog(LOG, "pgraft: worker processing command %d for node %d", cmd.type, cmd.node_id);
-			
+
 			pgraft_add_command_to_status(&cmd);
 			cmd.status = COMMAND_STATUS_PROCESSING;
-			
-			switch (cmd.type)
+
+			/*
+			 * An ERROR raised while handling one command must not take the
+			 * worker down: that stopped raft on this node until the postmaster
+			 * restarted the worker, and a command that errors every time (a
+			 * full log, for instance) then crashed it again on every attempt.
+			 * Report the error, mark the command FAILED and carry on.
+			 */
+			PG_TRY();
 			{
-				case COMMAND_INIT:
-					if (pgraft_init_system(cmd.node_id, cmd.address, cmd.port) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						strncpy(cmd.error_message, "Failed to initialize pgraft system", 
-								sizeof(cmd.error_message) - 1);
-					}
-					else
-					{
-						state->node_id = cmd.node_id;
-						strncpy(state->address, cmd.address, sizeof(state->address) - 1);
-						state->address[sizeof(state->address) - 1] = '\0';
-						state->port = cmd.port;
-						state->status = WORKER_STATUS_RUNNING;
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_ADD_NODE:
-					if (pgraft_add_node_system(cmd.node_id, cmd.address, cmd.port) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to add node %d to pgraft system", cmd.node_id);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-						pg_usleep(2000000);
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_REMOVE_NODE:
-					if (pgraft_remove_node_system(cmd.node_id) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to remove node %d from pgraft system", cmd.node_id);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_LOG_APPEND:
-					if (pgraft_log_append_system(cmd.log_data, cmd.log_index) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to append log entry at index %d", cmd.log_index);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_LOG_COMMIT:
-					if (pgraft_log_commit_system(cmd.log_index) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to commit log entry at index %d", cmd.log_index);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_LOG_APPLY:
-					if (pgraft_log_apply_system(cmd.log_index) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to apply log entry at index %d", cmd.log_index);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_KV_PUT:
-					{
-						char json_data[2048];
-						int result;
-						
-						elog(LOG, "pgraft: processing COMMAND_KV_PUT for key=%s", cmd.kv_key);
-						
-						if (pgraft_go_is_loaded())
-						{
-							/* Create JSON data for Raft replication using json-c */
-							if (pgraft_json_create_kv_operation(PGRAFT_KV_PUT, cmd.kv_key, cmd.kv_value, cmd.kv_client_id, json_data, sizeof(json_data)) != 0) {
-								/* Fail just this command; do NOT elog(ERROR) here,
-								 * which would abort (and restart) the whole worker. */
-								cmd.status = COMMAND_STATUS_FAILED;
-								snprintf(cmd.error_message, sizeof(cmd.error_message),
-										"Failed to create JSON for KV PUT operation");
-								elog(WARNING, "pgraft: %s", cmd.error_message);
-								pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-								break;
-							}
-
-							elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-							
-							/* Replicate through Raft */
-							result = pgraft_go_append_log(json_data, strlen(json_data));
-							
-							elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-							
-							if (result < 0)
-							{
-								cmd.status = COMMAND_STATUS_FAILED;
-								snprintf(cmd.error_message, sizeof(cmd.error_message), 
-										"Failed to replicate KV PUT operation through Raft (result=%d)", result);
-								elog(WARNING, "pgraft: %s", cmd.error_message);
-							}
-							else
-							{
-								cmd.status = COMMAND_STATUS_COMPLETED;
-								elog(LOG, "pgraft: KV PUT operation successfully replicated");
-							}
-						}
-						else
-						{
-							cmd.status = COMMAND_STATUS_FAILED;
-							snprintf(cmd.error_message, sizeof(cmd.error_message), 
-									"Go layer not loaded, cannot replicate KV operation");
-							elog(WARNING, "pgraft: %s", cmd.error_message);
-						}
-						pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					}
-					break;
-					
-				case COMMAND_KV_DELETE:
-					{
-						char json_data[2048];
-						int result;
-						
-						elog(LOG, "pgraft: processing COMMAND_KV_DELETE for key=%s", cmd.kv_key);
-						
-						if (pgraft_go_is_loaded())
-						{
-							/* Create JSON data for Raft replication using json-c */
-							if (pgraft_json_create_kv_operation(PGRAFT_KV_DELETE, cmd.kv_key, NULL, cmd.kv_client_id, json_data, sizeof(json_data)) != 0) {
-								/* Fail just this command; do NOT elog(ERROR) here,
-								 * which would abort (and restart) the whole worker. */
-								cmd.status = COMMAND_STATUS_FAILED;
-								snprintf(cmd.error_message, sizeof(cmd.error_message),
-										"Failed to create JSON for KV DELETE operation");
-								elog(WARNING, "pgraft: %s", cmd.error_message);
-								pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-								break;
-							}
-
-							elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-							
-							/* Replicate through Raft */
-							result = pgraft_go_append_log(json_data, strlen(json_data));
-							
-							elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-							
-							if (result < 0)
-							{
-								cmd.status = COMMAND_STATUS_FAILED;
-								snprintf(cmd.error_message, sizeof(cmd.error_message), 
-										"Failed to replicate KV DELETE operation through Raft (result=%d)", result);
-								elog(WARNING, "pgraft: %s", cmd.error_message);
-							}
-							else
-							{
-								cmd.status = COMMAND_STATUS_COMPLETED;
-								elog(LOG, "pgraft: KV DELETE operation successfully replicated");
-							}
-						}
-						else
-						{
-							cmd.status = COMMAND_STATUS_FAILED;
-							snprintf(cmd.error_message, sizeof(cmd.error_message), 
-									"Go layer not loaded, cannot replicate KV operation");
-							elog(WARNING, "pgraft: %s", cmd.error_message);
-						}
-						pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					}
-					break;
-					
-				case COMMAND_SHUTDOWN:
-					elog(LOG, "pgraft: shutdown command received");
-					state->status = WORKER_STATUS_STOPPED;
-					cmd.status = COMMAND_STATUS_COMPLETED;
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				default:
-					elog(WARNING, "pgraft: unknown command type %d", cmd.type);
-					cmd.status = COMMAND_STATUS_FAILED;
-					snprintf(cmd.error_message, sizeof(cmd.error_message), 
-							"Unknown command type %d", cmd.type);
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
+				pgraft_worker_process_command(&cmd, state);
 			}
+			PG_CATCH();
+			{
+				ErrorData  *edata;
+
+				MemoryContextSwitchTo(cmd_ctx);
+				edata = CopyErrorData();
+				FlushErrorState();
+				LWLockReleaseAll();
+
+				ereport(WARNING,
+						(errmsg("pgraft: command %d failed: %s", cmd.type, edata->message)));
+
+				cmd.status = COMMAND_STATUS_FAILED;
+				strlcpy(cmd.error_message, edata->message, sizeof(cmd.error_message));
+				pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
+				FreeErrorData(edata);
+			}
+			PG_END_TRY();
 		}
 
 		/*
