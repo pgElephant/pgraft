@@ -107,6 +107,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -125,6 +126,7 @@ import (
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 )
 
 // ClusterMember represents a member in the initial cluster configuration
@@ -839,8 +841,10 @@ func pgraft_go_propose(data *C.char, dataLen C.size_t) C.int {
 		return -1
 	}
 
-	// Propose to Raft
-	err := raftNode.Propose(raftCtx, goData)
+	// Propose to Raft, without waiting indefinitely for a leader.
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	err := raftNode.Propose(ctx, goData)
+	cancel()
 	if err != nil {
 		logError("failed to propose to raft: %v", err)
 		return -1
@@ -1576,83 +1580,45 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 		}
 	}()
 
-	logInfo("pgraft_go_add_peer called with nodeID=%d, address=%s, port=%d", nodeID, C.GoString(address), int(port))
-
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
-
-	// C side handles state checking via shared memory
-	// Just add the peer and return success
-	logInfo("adding peer node %d at %s:%d", nodeID, C.GoString(address), int(port))
-
-	// Add to our node map with proper mutex protection
+	id := uint64(nodeID)
 	nodeAddr := fmt.Sprintf("%s:%d", C.GoString(address), int(port))
+
+	node, ok := liveNode()
+	if !ok {
+		logError("cannot add node %d: raft is not running", id)
+		return proposeNotRunning
+	}
+
+	// Adding a node that is already a member is not an error, so that a
+	// caller that retries after a timeout sees the change it asked for.
+	if isMember(node.Status().Config, id) {
+		logInfo("node %d is already a member", id)
+		return 0
+	}
+
+	// Remember the address now so that this node can reach the new member as
+	// soon as the change is applied.
 	nodesMutex.Lock()
-	// Always ensure the map is initialized
-	if nodes == nil {
-		nodes = make(map[uint64]string)
-		logInfo("Initialized nodes map in pgraft_go_add_peer")
-	}
-	nodes[uint64(nodeID)] = nodeAddr
+	nodes[id] = nodeAddr
 	nodesMutex.Unlock()
-	logInfo("added node to map: %d -> %s", nodeID, nodeAddr)
 
-	// Add peer to Raft cluster configuration
-	if raftNode != nil {
-		logInfo("adding peer to Raft cluster configuration")
-
-		// Create a configuration change proposal
-		cc := raftpb.ConfChange{
-			Type:    raftpb.ConfChangeAddNode,
-			NodeID:  uint64(nodeID),
-			Context: []byte(nodeAddr),
-		}
-
-		// Propose the configuration change with proper sequencing
-		logInfo("proposing configuration change for node %d", nodeID)
-
-		// Use a longer timeout for configuration changes
-		ctx, cancel := context.WithTimeout(raftCtx, 30*time.Second)
-		defer cancel()
-
-		// Retry configuration change up to 3 times
-		var err error
-		for retry := 0; retry < 3; retry++ {
-			if retry > 0 {
-				logInfo("Retrying configuration change for node %d (attempt %d)", nodeID, retry+1)
-				time.Sleep(time.Duration(retry) * time.Second) // Exponential backoff
-			}
-
-			err = raftNode.ProposeConfChange(ctx, cc)
-			if err == nil {
-				logInfo("configuration change proposed successfully for node %d", nodeID)
-				break
-			}
-			logInfo("ERROR proposing configuration change (attempt %d): %v", retry+1, err)
-		}
-
-		if err != nil {
-			logInfo("CRITICAL ERROR - Failed to propose configuration change for node %d after 3 attempts", nodeID)
-			return -1
-		}
-
-		// Establish TCP connection to the peer
-		go func() {
-			logInfo("establishing TCP connection to node %d at %s", nodeID, nodeAddr)
-			if err := connectToPeer(uint64(nodeID), nodeAddr); err != nil {
-				logWarning("Failed to connect to peer %d at %s: %v", nodeID, nodeAddr, err)
-			} else {
-				logInfo("successfully connected to peer %d at %s", nodeID, nodeAddr)
-			}
-		}()
-
-		// Let ticks drive elections naturally - no forced campaign
-	} else {
-		logInfo("WARNING - Raft node is nil, cannot add peer to configuration")
+	cc := raftpb.ConfChange{
+		Type:    raftpb.ConfChangeAddNode,
+		NodeID:  id,
+		Context: []byte(nodeAddr),
+	}
+	if err := proposeConfChangeAndWait(node, cc); err != nil {
+		logError("cannot add node %d at %s: %v", id, nodeAddr, err)
+		return proposeErrorCode(err)
 	}
 
-	logInfo("added peer node %d at %s (configuration change applied)", nodeID, nodeAddr)
+	go func() {
+		if err := connectToPeer(id, nodeAddr); err != nil {
+			debugLog("cannot connect to new member %d at %s yet: %v", id, nodeAddr, err)
+		}
+	}()
 
+	logInfo("added node %d at %s", id, nodeAddr)
 	return 0
 }
 
@@ -1668,51 +1634,44 @@ func pgraft_go_remove_peer(nodeID C.int) (rc C.int) {
 		}
 	}()
 
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
+	id := uint64(nodeID)
 
-	if atomic.LoadInt32(&running) == 0 {
-		return -1 // Not running
+	node, ok := liveNode()
+	if !ok {
+		logError("cannot remove node %d: raft is not running", id)
+		return proposeNotRunning
 	}
 
-	if raftNode == nil {
-		logError("cannot remove peer %d: raftNode is nil", int(nodeID))
-		return -1
+	// Removing a node that is not a member is not an error either.
+	if !isMember(node.Status().Config, id) {
+		logInfo("node %d is not a member", id)
+		return 0
 	}
 
-	// Propose the configuration change BEFORE forgetting the node's address.
-	// The removal is not effective until the entry commits, and dropping the
-	// address first leaves sendMessage() unable to reach the node in the
-	// meantime.
 	cc := raftpb.ConfChange{
 		Type:   raftpb.ConfChangeRemoveNode,
-		NodeID: uint64(nodeID),
+		NodeID: id,
 	}
-
-	ctx, cancel := context.WithTimeout(raftCtx, 30*time.Second)
-	defer cancel()
-
-	if err := raftNode.ProposeConfChange(ctx, cc); err != nil {
-		logError("failed to propose removal of peer %d: %v", int(nodeID), err)
-		return -1
+	if err := proposeConfChangeAndWait(node, cc); err != nil {
+		logError("cannot remove node %d: %v", id, err)
+		return proposeErrorCode(err)
 	}
 
 	// Now drop the connection and the address.
 	connMutex.Lock()
-	if conn, exists := connections[uint64(nodeID)]; exists {
+	if conn, exists := connections[id]; exists {
 		if conn.Conn != nil {
 			conn.Conn.Close()
 		}
-		delete(connections, uint64(nodeID))
+		delete(connections, id)
 	}
 	connMutex.Unlock()
 
 	nodesMutex.Lock()
-	delete(nodes, uint64(nodeID))
+	delete(nodes, id)
 	nodesMutex.Unlock()
 
-	logInfo("removed peer node %d", int(nodeID))
-
+	logInfo("removed node %d", id)
 	return 0
 }
 
@@ -1840,28 +1799,32 @@ func pgraft_go_is_leader() (rc C.int) {
 	return 0
 }
 
+// pgraft_go_append_log proposes an entry and waits until it has been
+// committed and handed to the apply queue.  It returns 0 on success and a
+// negative code otherwise (see the propose* constants); the entry may still
+// be committed later after a timeout, as with any raft proposal whose outcome
+// is not known.
+//
 //export pgraft_go_append_log
 func pgraft_go_append_log(data *C.char, length C.int) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return -1
+	node, ok := liveNode()
+	if !ok {
+		return proposeNotRunning
 	}
 
-	// Convert C data to Go byte slice
 	goData := C.GoBytes(unsafe.Pointer(data), length)
 
 	if err := checkProposalSize(len(goData)); err != nil {
 		logError("cannot append log entry: %v", err)
-		return -1
+		return proposeTooLarge
 	}
 
-	// Propose the data
-	raftNode.Propose(raftCtx, goData)
+	if err := proposeAndWait(node, goData); err != nil {
+		logError("log entry of %d bytes was not committed: %v", len(goData), err)
+		return proposeErrorCode(err)
+	}
 
 	atomic.AddInt64(&logEntriesCommitted, 1)
-
 	return 0
 }
 
@@ -2311,6 +2274,202 @@ func messageReceiver() {
 	}
 }
 
+// Return codes of the proposing entry points (pgraft_go_append_log,
+// pgraft_go_add_peer, pgraft_go_remove_peer).
+const (
+	proposeNotRunning = -1 // raft is not running
+	proposeTooLarge   = -2 // payload exceeds what can be applied
+	proposeFailed     = -3 // raft did not accept the proposal in time
+	proposeTimedOut   = -4 // accepted, but not applied in time
+	proposeStopped    = -5 // shut down while waiting
+)
+
+// How long a proposal may wait for raft to accept it (raft blocks proposals
+// while no leader is known), and then for it to be applied.
+const (
+	proposeTimeout = 5 * time.Second
+	applyTimeout   = 10 * time.Second
+)
+
+var (
+	errApplyTimeout = errors.New("not applied within the timeout")
+	errStopped      = errors.New("raft is shutting down")
+)
+
+// proposeErrorCode maps an error from proposeAndWait or
+// proposeConfChangeAndWait to the code returned to C.
+func proposeErrorCode(err error) C.int {
+	switch {
+	case errors.Is(err, errApplyTimeout):
+		return proposeTimedOut
+	case errors.Is(err, errStopped):
+		return proposeStopped
+	default:
+		return proposeFailed
+	}
+}
+
+// liveNode returns the raft node and whether raft is running.  raftMutex is
+// held only while reading, never across a proposal or a wait: the receiver
+// takes it to step every incoming message, votes included.
+func liveNode() (raft.Node, bool) {
+	raftMutex.RLock()
+	defer raftMutex.RUnlock()
+
+	if atomic.LoadInt32(&running) == 0 || raftNode == nil {
+		return nil, false
+	}
+	return raftNode, true
+}
+
+// isMember says whether id is a voter or learner in the configuration.
+func isMember(cfg tracker.Config, id uint64) bool {
+	if _, ok := cfg.Voters[0][id]; ok {
+		return true
+	}
+	if _, ok := cfg.Voters[1][id]; ok {
+		return true
+	}
+	if _, ok := cfg.Learners[id]; ok {
+		return true
+	}
+	_, ok := cfg.LearnersNext[id]
+	return ok
+}
+
+// Waiters for proposals to be applied.  A data proposal is matched by its
+// payload (every payload carries a client id and a timestamp), a
+// configuration change by its type and node.  Each key holds a FIFO of
+// waiters so that identical payloads are matched in order.
+var (
+	applyWaitMu     sync.Mutex
+	dataWaiters     = make(map[string][]chan struct{})
+	confWaiters     = make(map[string][]chan struct{})
+	applyWaiterRefs int32 // number of registered waiters, read without the lock
+)
+
+func confWaitKey(t raftpb.ConfChangeType, id uint64) string {
+	return fmt.Sprintf("%d/%d", int32(t), id)
+}
+
+func addWaiter(m map[string][]chan struct{}, key string) chan struct{} {
+	ch := make(chan struct{})
+	applyWaitMu.Lock()
+	m[key] = append(m[key], ch)
+	atomic.AddInt32(&applyWaiterRefs, 1)
+	applyWaitMu.Unlock()
+	return ch
+}
+
+// dropWaiter removes ch, returning false if it was already notified.
+func dropWaiter(m map[string][]chan struct{}, key string, ch chan struct{}) bool {
+	applyWaitMu.Lock()
+	defer applyWaitMu.Unlock()
+
+	list := m[key]
+	for i, c := range list {
+		if c == ch {
+			list = append(list[:i], list[i+1:]...)
+			if len(list) == 0 {
+				delete(m, key)
+			} else {
+				m[key] = list
+			}
+			atomic.AddInt32(&applyWaiterRefs, -1)
+			return true
+		}
+	}
+	return false
+}
+
+// notifyWaiter wakes the oldest waiter for key, if any.
+func notifyWaiter(m map[string][]chan struct{}, key string) {
+	if atomic.LoadInt32(&applyWaiterRefs) == 0 {
+		return
+	}
+	applyWaitMu.Lock()
+	defer applyWaitMu.Unlock()
+
+	list, ok := m[key]
+	if !ok {
+		return
+	}
+	close(list[0])
+	if len(list) == 1 {
+		delete(m, key)
+	} else {
+		m[key] = list[1:]
+	}
+	atomic.AddInt32(&applyWaiterRefs, -1)
+}
+
+// waitApplied waits for ch to be closed, giving up after applyTimeout or on
+// shutdown.  On giving up it unregisters the waiter; if that finds the waiter
+// already notified, the proposal was applied after all.
+func waitApplied(m map[string][]chan struct{}, key string, ch chan struct{}) error {
+	timer := time.NewTimer(applyTimeout)
+	defer timer.Stop()
+
+	var err error
+	select {
+	case <-ch:
+		return nil
+	case <-timer.C:
+		err = errApplyTimeout
+	case <-raftCtx.Done():
+		err = errStopped
+	case <-stopChan:
+		err = errStopped
+	}
+	if !dropWaiter(m, key, ch) {
+		return nil
+	}
+	return err
+}
+
+// proposeAndWait proposes data and waits until the entry has been committed
+// and handed to the apply queue.
+func proposeAndWait(node raft.Node, data []byte) error {
+	key := string(data)
+	ch := addWaiter(dataWaiters, key)
+
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	err := node.Propose(ctx, data)
+	cancel()
+	if err != nil {
+		dropWaiter(dataWaiters, key, ch)
+		return fmt.Errorf("proposal not accepted: %w", err)
+	}
+
+	return waitApplied(dataWaiters, key, ch)
+}
+
+// confChangeMu serializes the configuration changes proposed from this node.
+// raft accepts one pending change at a time and silently turns a second one
+// into an empty entry, so the next change is proposed only once the previous
+// one has been applied.
+var confChangeMu sync.Mutex
+
+// proposeConfChangeAndWait proposes a configuration change and waits until
+// it has been applied.
+func proposeConfChangeAndWait(node raft.Node, cc raftpb.ConfChange) error {
+	confChangeMu.Lock()
+	defer confChangeMu.Unlock()
+
+	key := confWaitKey(cc.Type, cc.NodeID)
+	ch := addWaiter(confWaiters, key)
+
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	err := node.ProposeConfChange(ctx, cc)
+	cancel()
+	if err != nil {
+		dropWaiter(confWaiters, key, ch)
+		return fmt.Errorf("configuration change not accepted: %w", err)
+	}
+
+	return waitApplied(confWaiters, key, ch)
+}
+
 // Results of pgraft_enqueue_for_apply_from_go (see pgraft_core.h).
 const (
 	applyEnqueued = 0
@@ -2421,6 +2580,7 @@ func applyEntry(entry raftpb.Entry) bool {
 			return false
 		}
 		atomic.StoreUint64(&appliedIndex, entry.Index)
+		notifyWaiter(dataWaiters, string(entry.Data))
 		debugLog("committed entry %d (%d bytes) enqueued for application",
 			entry.Index, len(entry.Data))
 
@@ -2433,6 +2593,7 @@ func applyEntry(entry raftpb.Entry) bool {
 		}
 		applyConfChange(cc)
 		atomic.StoreUint64(&appliedIndex, entry.Index)
+		notifyWaiter(confWaiters, confWaitKey(cc.Type, cc.NodeID))
 
 	case raftpb.EntryConfChangeV2:
 		// Apply configuration change v2
