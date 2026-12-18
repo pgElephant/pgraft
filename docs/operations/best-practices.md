@@ -89,23 +89,23 @@ election_timeout >= 10 × heartbeat_interval
 # Default (recommended)
 pgraft.heartbeat_interval = 100  # 100ms
 
-# High-throughput systems
-pgraft.heartbeat_interval = 50   # 50ms (more network traffic)
-
-# Low-priority systems
+# Higher-latency networks
 pgraft.heartbeat_interval = 200  # 200ms (less overhead)
 ```
+
+Raft counts time in 100 ms ticks, and both values are rounded down to
+whole ticks, so use multiples of 100; a heartbeat interval below 100 ms
+is treated as 100 ms. Both settings are read only when the server
+starts.
 
 ### Snapshot Configuration
 
 ```ini
 # Frequent snapshots (faster recovery, more I/O)
-pgraft.snapshot_interval = 5000
-pgraft.max_log_entries = 500
+pgraft.snapshot_count = 5000
 
 # Infrequent snapshots (less I/O, slower recovery)
-pgraft.snapshot_interval = 100000
-pgraft.max_log_entries = 10000
+pgraft.snapshot_count = 100000
 ```
 
 **Trade-offs:**
@@ -406,27 +406,23 @@ shared_buffers = 4GB
 shared_preload_libraries = 'pgraft'
 
 # Core cluster configuration
-pgraft.cluster_id = 'production-cluster'
-pgraft.node_id = 1
-pgraft.address = '10.0.1.11'
-pgraft.port = 7001
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://10.0.1.11:7001,node2=http://10.0.1.12:7001,node3=http://10.0.1.13:7001,node4=http://10.0.1.14:7001,node5=http://10.0.1.15:7001'
+pgraft.listen_peer_urls = 'http://10.0.1.11:7001'
+pgraft.initial_advertise_peer_urls = 'http://10.0.1.11:7001'
+pgraft.listen_client_urls = 'http://10.0.1.11:2379'
+pgraft.advertise_client_urls = 'http://10.0.1.11:2379'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'a-long-random-production-token'
+pgraft.data_dir = '/var/lib/pgraft'
 
 # Consensus settings (tuned for datacenter LAN)
 pgraft.election_timeout = 1000
 pgraft.heartbeat_interval = 100
-pgraft.snapshot_interval = 10000
-pgraft.max_log_entries = 1000
-
-# Performance
-pgraft.batch_size = 100
-pgraft.max_batch_delay = 10
-pgraft.compaction_threshold = 10000
-
-# Monitoring
-pgraft.metrics_enabled = true
-pgraft.metrics_port = 9100
+pgraft.snapshot_count = 10000
 ```
 
-Repeat for nodes 2, 3, 4, 5 with different `node_id`, `address`, and `port` values.
+Repeat for nodes 2 to 5, changing `pgraft.name` and the node's own
+address in the four `*_urls` settings. `pgraft.initial_cluster` and
+`pgraft.initial_cluster_token` stay identical on every node.
 

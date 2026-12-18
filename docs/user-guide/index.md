@@ -24,10 +24,11 @@ This section contains detailed documentation for operating pgraft clusters, from
 - **View all nodes**: `SELECT * FROM pgraft.get_nodes();`
 
 **Key Configuration Parameters:**
-- `pgraft.cluster_id` — Cluster identifier (must match on all nodes)
-- `pgraft.node_id` — Unique node identifier
-- `pgraft.address` — Node listen address
-- `pgraft.port` — Raft communication port
+- `pgraft.name` — This member's name; must appear in `pgraft.initial_cluster`
+- `pgraft.initial_cluster` — All members as `name=http://host:port`, identical on every node
+- `pgraft.listen_peer_urls` — Host and port of this node's raft peer listener
+- `pgraft.initial_cluster_token` — Shared cluster token, identical on every node
+- `pgraft.data_dir` — Directory for this node's raft state
 - `pgraft.election_timeout` — Election timeout in milliseconds
 
 **Common Patterns:**

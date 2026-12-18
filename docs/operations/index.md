@@ -132,13 +132,9 @@ pgraft provides SQL functions for monitoring:
 
 ### External Monitoring
 
-**Prometheus (if enabled):**
-```ini
-pgraft.metrics_enabled = true
-pgraft.metrics_port = 9100
-```
-
-Metrics available at `http://node:9100/metrics`
+pgraft does not expose a metrics endpoint. To feed an external system
+such as Prometheus, poll the SQL functions and views above, for example
+with a SQL exporter.
 
 **PostgreSQL Logs:**
 ```bash
@@ -177,16 +173,11 @@ pgraft.election_timeout = 5000  # 5 seconds
 pgraft.heartbeat_interval = 500 # 500ms
 ```
 
-### Throughput Optimization
+### Snapshot Frequency
 
 ```ini
-# Larger batches for higher throughput
-pgraft.batch_size = 200
-pgraft.max_batch_delay = 20
-
-# More frequent snapshots for faster recovery
-pgraft.snapshot_interval = 5000
-pgraft.max_log_entries = 500
+# More frequent snapshots keep the raft log shorter (takes effect at restart)
+pgraft.snapshot_count = 5000
 ```
 
 ## Security
@@ -195,7 +186,8 @@ pgraft.max_log_entries = 500
 
 - Use private networks or VPN for inter-node communication
 - Configure firewalls to allow only necessary ports
-- Consider enabling TLS (when available)
+- pgraft does not implement TLS; raft traffic is unencrypted, and the
+  `pgraft.*` TLS settings are accepted but ignored
 
 ### Access Control
 

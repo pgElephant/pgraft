@@ -84,7 +84,15 @@ mkdir -p /data/node1 /data/node2 /data/node3
 /usr/local/pgsql.17/bin/initdb -D /data/node1
 /usr/local/pgsql.17/bin/initdb -D /data/node2
 /usr/local/pgsql.17/bin/initdb -D /data/node3
+
+# Raft state directories, one per node, outside the data directories
+mkdir -p /data/raft1 /data/raft2 /data/raft3
+chmod 700 /data/raft1 /data/raft2 /data/raft3
 ```
+
+Each node gets its own PostgreSQL port (5433 to 5435) and its own raft
+peer port (7001 to 7003). The peer port carries raft traffic between
+the nodes and is the one that appears in `pgraft.initial_cluster`.
 
 ### Step 2: Configure PostgreSQL
 
@@ -99,10 +107,15 @@ port = 5433
 shared_preload_libraries = 'pgraft'
 
 # pgraft configuration
-pgraft.node_id = 1
-pgraft.address = '127.0.0.1'
-pgraft.port = 5433
-pgraft.cluster_name = 'tutorial_cluster'
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7001'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7001'
+pgraft.listen_client_urls = 'http://127.0.0.1:2371'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2371'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft1'
 
 # Logging for debugging
 log_min_messages = info
@@ -124,10 +137,15 @@ port = 5434
 shared_preload_libraries = 'pgraft'
 
 # pgraft configuration
-pgraft.node_id = 2
-pgraft.address = '127.0.0.1'
-pgraft.port = 5434
-pgraft.cluster_name = 'tutorial_cluster'
+pgraft.name = 'node2'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7002'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7002'
+pgraft.listen_client_urls = 'http://127.0.0.1:2372'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2372'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft2'
 
 # Logging for debugging
 log_min_messages = info
@@ -149,10 +167,15 @@ port = 5435
 shared_preload_libraries = 'pgraft'
 
 # pgraft configuration
-pgraft.node_id = 3
-pgraft.address = '127.0.0.1'
-pgraft.port = 5435
-pgraft.cluster_name = 'tutorial_cluster'
+pgraft.name = 'node3'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7003'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7003'
+pgraft.listen_client_urls = 'http://127.0.0.1:2373'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2373'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft3'
 
 # Logging for debugging
 log_min_messages = info
@@ -264,61 +287,45 @@ Expected output should show:
 
 ## Advanced Configuration
 
-### Performance Tuning
+### Raft Timing
 
-**Optimize for High Throughput:**
+`pgraft.election_timeout` and `pgraft.heartbeat_interval` control how
+quickly a failed leader is replaced. Raft counts time in 100 ms ticks,
+so use multiples of 100, and keep the election timeout about ten times
+the heartbeat interval. Both are read only when the server starts.
+
+**Low-latency network (the defaults):**
 
 ```ini
-# In postgresql.conf
-pgraft.heartbeat_interval = 500  # Faster heartbeats
-pgraft.election_timeout = 3000   # Faster elections
-pgraft.worker_interval = 100     # More frequent processing
-
-# PostgreSQL settings
-shared_buffers = 256MB
-effective_cache_size = 1GB
-work_mem = 4MB
-maintenance_work_mem = 64MB
+pgraft.heartbeat_interval = 100
+pgraft.election_timeout = 1000
 ```
 
-**Optimize for Low Latency:**
+**Higher-latency network:**
 
 ```ini
-# In postgresql.conf
-pgraft.heartbeat_interval = 1000  # Standard heartbeats
-pgraft.election_timeout = 5000    # Standard elections
-pgraft.worker_interval = 50       # Very frequent processing
-
-# PostgreSQL settings
-synchronous_commit = on
-fsync = on
-wal_sync_method = fdatasync
+pgraft.heartbeat_interval = 300
+pgraft.election_timeout = 3000
 ```
 
 ### Security Configuration
 
-**Enable SSL/TLS:**
+pgraft does not implement TLS: raft traffic between nodes is
+unencrypted, and the `pgraft.*` TLS settings are accepted but ignored.
+PostgreSQL's own `ssl` settings protect client connections only, not
+raft traffic. Peers authenticate each other with
+`pgraft.initial_cluster_token`, so choose a token that is hard to guess
+and keep it the same on every node.
 
-```ini
-# In postgresql.conf
-ssl = on
-ssl_cert_file = 'server.crt'
-ssl_key_file = 'server.key'
-ssl_ca_file = 'ca.crt'
-
-# pgraft will automatically use SSL for inter-node communication
-```
-
-**Network Security:**
+Allow the raft peer ports only from the cluster's own nodes. On a real
+deployment, with each node on its own host, that looks like:
 
 ```bash
-# Configure firewall (example for iptables)
-sudo iptables -A INPUT -p tcp --dport 5433 -s 127.0.0.1 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 5434 -s 127.0.0.1 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 5435 -s 127.0.0.1 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 5433 -j DROP
-sudo iptables -A INPUT -p tcp --dport 5434 -j DROP
-sudo iptables -A INPUT -p tcp --dport 5435 -j DROP
+# Example for iptables: accept raft traffic from the other nodes only
+sudo iptables -A INPUT -p tcp --dport 7001 -s 10.0.0.1 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 7001 -s 10.0.0.2 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 7001 -s 10.0.0.3 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 7001 -j DROP
 ```
 
 ## Cluster Operations
@@ -419,7 +426,7 @@ Create a monitoring script:
 # monitor_cluster.sh
 
 NODES=(5433 5434 5435)
-CLUSTER_NAME="tutorial_cluster"
+CLUSTER_NAME="tutorial-cluster"
 
 echo "=== pgraft Cluster Health Check ==="
 echo "Cluster: $CLUSTER_NAME"
@@ -486,7 +493,7 @@ Create a backup script that coordinates with the cluster:
 
 BACKUP_DIR="/backups/pgraft"
 DATE=$(date +%Y%m%d_%H%M%S)
-CLUSTER_NAME="tutorial_cluster"
+CLUSTER_NAME="tutorial-cluster"
 
 # Create backup directory
 mkdir -p $BACKUP_DIR
