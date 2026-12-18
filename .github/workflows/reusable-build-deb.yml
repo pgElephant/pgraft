@@ -80,6 +80,7 @@ jobs:
           chmod +x debian/postinst
 
           cp ${GITHUB_WORKSPACE}/packaging/deb/compat debian/
+          cp ${GITHUB_WORKSPACE}/packaging/deb/copyright debian/
           echo "3.0 (native)" > debian/source/format
           
           echo "Debian files created:"
