@@ -710,27 +710,14 @@ pgraft_main(Datum main_arg)
 	on_shmem_exit(pgraft_worker_on_exit, (Datum) 0);
 	pgraft_apply_queue_attach(state);
 
-	/* Wait for PostgreSQL to be fully ready before initializing Raft */
-	/* On standbys, wait for them to reach consistent hot standby state */
-	elog(LOG, "pgraft: waiting for PostgreSQL to be ready (primary or stable standby)...");
-	
-	/* Give PostgreSQL time to fully initialize */
-	pg_usleep(3000000L); /* 3 seconds initial wait */
-	
-	/* Additional wait for standby to be stable (if in recovery) */
-	if (RecoveryInProgress())
-	{
-		elog(LOG, "pgraft: node is in recovery (standby mode), waiting for stable hot standby state...");
-		/* Wait for standby to be ready for read queries */
-		pg_usleep(5000000L); /* 5 seconds */
-		elog(LOG, "pgraft: standby is now in stable hot standby mode");
-	}
-	else
-	{
-		elog(LOG, "pgraft: node is primary (not in recovery)");
-	}
-	
-	elog(LOG, "pgraft: PostgreSQL is ready, proceeding with Raft initialization");
+	/*
+	 * No delay is needed before starting raft: the worker is registered with
+	 * BgWorkerStart_ConsistentState, so the postmaster starts it only once
+	 * the server has reached a consistent state, on a primary and on a hot
+	 * standby alike.  Fixed sleeps here only held up startup and shutdown.
+	 */
+	elog(LOG, "pgraft: starting raft on a %s",
+		 RecoveryInProgress() ? "standby" : "primary");
 	
 	/* Load Go library in the background worker process */
 	if (!pgraft_go_is_loaded())
