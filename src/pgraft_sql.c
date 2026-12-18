@@ -498,19 +498,10 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 		bool		nulls[4];
 		HeapTuple	tuple;
 		
-		/* Extract host and port from address "host:port" */
-		char *address_copy = pstrdup(node->address);
-		char *colon = strchr(address_copy, ':');
-		int port = 0;
-		if (colon)
-		{
-			*colon = '\0';
-			port = atoi(colon + 1);
-		}
-		
+		/* The shared-memory record already stores the host and port separately. */
 		values[0] = Int32GetDatum(node->id);
-		values[1] = CStringGetTextDatum(address_copy);
-		values[2] = Int32GetDatum(port);
+		values[1] = CStringGetTextDatum(node->address);
+		values[2] = Int32GetDatum(node->port);
 		values[3] = BoolGetDatum(cluster_state.leader_id == (int64_t)node->id);
 		
 		memset(nulls, 0, sizeof(nulls));
@@ -518,8 +509,6 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 		tuple = heap_form_tuple(tupdesc, values, nulls);
 		tuplestore_puttuple(tupstore, tuple);
 		heap_freetuple(tuple);
-		
-		pfree(address_copy);
 	}
 	
 	/* clean up and return the tuplestore */
