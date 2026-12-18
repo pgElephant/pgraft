@@ -31,8 +31,27 @@ jobs:
           echo "Validating all commits..."
           echo "Required email: $ALLOWED_EMAIL"
           
-          # Get all commits in this push
-          COMMITS=$(git rev-list ${{ github.event.before }}..${{ github.event.after }})
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.event.after }}"
+          ZERO="0000000000000000000000000000000000000000"
+          
+          # A branch deletion has no new commits to check.
+          if [ "$AFTER" = "$ZERO" ]; then
+            echo "Branch deleted; no commits to validate"
+            exit 0
+          fi
+          
+          # Get all commits in this push.  For a new branch, "before" is all
+          # zeros, and after a force push it may not be in the fetched
+          # history; in both cases check the commits that are not already on
+          # some other branch.
+          if [ "$BEFORE" != "$ZERO" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            COMMITS=$(git rev-list "${BEFORE}..${AFTER}")
+          else
+            OTHERS=$(git for-each-ref --format='%(refname)' refs/remotes/origin \
+              | grep -v -x -e "refs/remotes/origin/${GITHUB_REF_NAME}" -e 'refs/remotes/origin/HEAD' || true)
+            COMMITS=$(git rev-list "$AFTER" --not $OTHERS)
+          fi
           
           if [ -z "$COMMITS" ]; then
             echo "No commits to validate"

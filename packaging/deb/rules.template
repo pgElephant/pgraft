@@ -7,21 +7,20 @@ export PG_CONFIG = /usr/lib/postgresql/PGVERSION/bin/pg_config
 %:
 	dh $@
 
+# The extension Makefile builds the Go raft library itself, with
+# -mod=readonly so that src/go.mod and src/go.sum are used as shipped.
+export CGO_ENABLED = 1
+export GOCACHE = $(CURDIR)/.go-cache
+
 override_dh_auto_build:
-	@echo "Building Go library..."
-	cd src && \
-		export CGO_ENABLED=1 && \
-		export GOCACHE=$(CURDIR)/.go-cache && \
-		mkdir -p $$GOCACHE && \
-		go build -buildmode=c-shared -o pgraft_go.so pgraft_go.go
-	
-	@echo "Building PostgreSQL extension..."
 	$(MAKE) USE_PGXS=1 PG_CONFIG=$(PG_CONFIG)
 
 override_dh_auto_install:
 	$(MAKE) USE_PGXS=1 PG_CONFIG=$(PG_CONFIG) \
 		DESTDIR=$(CURDIR)/debian/postgresql-PGVERSION-pgraft install
 	
+	# Owned by root here; debian/postinst hands it to the postgres user,
+	# which only exists on the target system.
 	install -d -m 700 $(CURDIR)/debian/postgresql-PGVERSION-pgraft/var/lib/pgraft
 
 override_dh_auto_clean:

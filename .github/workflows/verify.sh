@@ -155,11 +155,13 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo
 
 # Check reusable workflows
-if [ -d "$WORKFLOWS_DIR/reusable" ]; then
-    for workflow in "$WORKFLOWS_DIR/reusable"/*.yml; do
+# GitHub only loads workflows from .github/workflows itself, so reusable
+# workflows live there as reusable-*.yml.
+if ls "$WORKFLOWS_DIR"/reusable-*.yml >/dev/null 2>&1; then
+    for workflow in "$WORKFLOWS_DIR"/reusable-*.yml; do
         if [ -f "$workflow" ]; then
             name=$(basename "$workflow")
-            echo "3. reusable/$name"
+            echo "3. $name"
             check_file "$workflow"
             check_yaml_syntax "$workflow"
             
@@ -180,7 +182,7 @@ if [ -d "$WORKFLOWS_DIR/reusable" ]; then
         fi
     done
 else
-    echo -e "${YELLOW}!${NC} No reusable workflows directory found"
+    echo -e "${YELLOW}!${NC} No reusable workflows found"
     ((WARNINGS++))
 fi
 

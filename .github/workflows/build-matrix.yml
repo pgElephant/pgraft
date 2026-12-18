@@ -111,6 +111,43 @@ jobs:
       matrix: ${{ fromJson(needs.prepare.outputs.build_matrix) }}
     
     steps:
+      - name: Install dependencies (Rocky Linux)
+        if: matrix.platform == 'rocky'
+        run: |
+          export LANG=C
+          export LC_ALL=C
+          
+          # Enable EPEL and CRB
+          dnf install -y epel-release dnf-plugins-core
+          dnf config-manager --set-enabled crb || crb enable || true
+          
+          # Add PostgreSQL repository
+          ARCH=$(uname -m)
+          dnf install -y --nogpgcheck https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-${ARCH}/pgdg-redhat-repo-latest.noarch.rpm
+          
+          # Disable built-in PostgreSQL module
+          dnf -qy module disable postgresql
+          
+          # The server package provides initdb for the test step and the
+          # postgres account to run it as (initdb refuses to run as root).
+          dnf install -y --setopt=deltarpm=0 --setopt=install_weak_deps=false \
+            git tar gzip \
+            gcc \
+            make \
+            redhat-rpm-config \
+            postgresql${{ matrix.pg_version }}-devel \
+            postgresql${{ matrix.pg_version }}-server \
+            json-c-devel \
+            pkg-config
+      
+      # Not actions/setup-go: inside a container it replaces PATH rather than
+      # extending it, and every later step then fails to find a shell.  The
+      # steps below that need Go add /usr/local/go/bin to PATH themselves.
+      - name: Install Go (Rocky Linux)
+        if: matrix.platform == 'rocky'
+        run: |
+          curl -fsSL https://go.dev/dl/go1.23.12.linux-amd64.tar.gz | tar -C /usr/local -xz
+      
       - name: Checkout code
         uses: actions/checkout@v7
       
@@ -131,129 +168,200 @@ jobs:
           wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | sudo tee /usr/share/keyrings/postgresql.gpg > /dev/null
           echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           
-          # Install build dependencies (without golang-go, we'll use setup-go action)
+          # Build dependencies, plus the server for the test step.  Go comes
+          # from actions/setup-go below.
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
+            postgresql-${{ matrix.pg_version }} \
             postgresql-server-dev-${{ matrix.pg_version }} \
             libjson-c-dev \
             pkg-config
       
       - name: Setup Go
-        if: matrix.platform == 'ubuntu' || matrix.platform == 'rocky'
+        if: matrix.platform == 'ubuntu'
         uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+          cache-dependency-path: src/go.sum
       
       - name: Install dependencies (macOS)
         if: matrix.platform == 'macos'
         run: |
-          brew install postgresql@${{ matrix.pg_version }} go json-c
-          echo "/opt/homebrew/opt/postgresql@${{ matrix.pg_version }}/bin" >> $GITHUB_PATH
+          brew install postgresql@${{ matrix.pg_version }} go json-c pkg-config
       
-      - name: Install dependencies (Rocky Linux)
-        if: matrix.platform == 'rocky'
+      - name: Select pg_config
         run: |
-          export LANG=C
-          export LC_ALL=C
-          
-          # Check if we need sudo (container runs as root, so no sudo needed in container)
-          if command -v sudo &> /dev/null && [ "$(id -u)" != "0" ]; then
-            SUDO="sudo"
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            PG_CONFIG=/opt/homebrew/opt/postgresql@${{ matrix.pg_version }}/bin/pg_config
+          elif [ "${{ matrix.platform }}" = "rocky" ]; then
+            PG_CONFIG=/usr/pgsql-${{ matrix.pg_version }}/bin/pg_config
           else
-            SUDO=""
+            PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config
           fi
-          
-          # Enable EPEL and PowerTools
-          $SUDO dnf install -y epel-release
-          $SUDO dnf config-manager --set-enabled crb || $SUDO crb enable || true
-          
-          # Add PostgreSQL repository
-          ARCH=$(uname -m)
-          $SUDO dnf install -y --nogpgcheck https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-${ARCH}/pgdg-redhat-repo-latest.noarch.rpm
-          
-          # Disable built-in PostgreSQL module
-          $SUDO dnf -qy module disable postgresql
-          
-          # Install build dependencies (without golang, using setup-go action)
-          $SUDO dnf install -y --setopt=deltarpm=0 --setopt=install_weak_deps=false \
-            gcc \
-            make \
-            redhat-rpm-config \
-            postgresql${{ matrix.pg_version }}-devel \
-            json-c-devel \
-            pkg-config
+          "$PG_CONFIG" --version
+          echo "PG_CONFIG=$PG_CONFIG" >> "$GITHUB_ENV"
       
       - name: Build extension
         run: |
-          # Set PG_CONFIG based on platform
-          if [ "${{ matrix.platform }}" = "macos" ]; then
-            export PG_CONFIG=/opt/homebrew/opt/postgresql@${{ matrix.pg_version }}/bin/pg_config
-          elif [ "${{ matrix.platform }}" = "rocky" ]; then
-            export PG_CONFIG=/usr/pgsql-${{ matrix.pg_version }}/bin/pg_config
-          else
-            export PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config
-          fi
-          
-          make clean
-          make PG_CONFIG=$PG_CONFIG
-          
-          # Organize build artifacts in release folder structure
-          mkdir -p $HOME/release/${{ matrix.platform }}/pg${{ matrix.pg_version }}
-          if [ "${{ matrix.platform }}" = "macos" ]; then
-            cp *.dylib src/*.dylib $HOME/release/${{ matrix.platform }}/pg${{ matrix.pg_version }}/ 2>/dev/null || true
-          else
-            cp *.so src/*.so $HOME/release/${{ matrix.platform }}/pg${{ matrix.pg_version }}/ 2>/dev/null || true
-          fi
-          ls -la $HOME/release/${{ matrix.platform }}/pg${{ matrix.pg_version }}/
+          export PATH="$PATH:/usr/local/go/bin"
+          make clean PG_CONFIG="$PG_CONFIG"
+          make PG_CONFIG="$PG_CONFIG"
       
+      # Stage an install tree with DESTDIR and pack it, so the artifact holds
+      # the extension library, the Go raft library, the control file and the
+      # SQL scripts at the paths "make install" would use.
+      - name: Package build artifacts
+        run: |
+          export PATH="$PATH:/usr/local/go/bin"
+          STAGE="$RUNNER_TEMP/stage"
+          OUT="$RUNNER_TEMP/out"
+          NAME="pgraft-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}-pg${{ matrix.pg_version }}"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE" "$OUT"
+          make install PG_CONFIG="$PG_CONFIG" DESTDIR="$STAGE"
+          tar -C "$STAGE" -czf "$OUT/$NAME.tar.gz" .
+          tar -tzf "$OUT/$NAME.tar.gz"
+      
+      - name: Install extension
+        run: |
+          export PATH="$PATH:/usr/local/go/bin"
+          if [ "$(id -u)" = "0" ] || [ "${{ matrix.platform }}" = "macos" ]; then
+            make install PG_CONFIG="$PG_CONFIG"
+          else
+            sudo env "PATH=$PATH" make install PG_CONFIG="$PG_CONFIG"
+          fi
+      
+      # Start a scratch server with pgraft preloaded, check that the
+      # extension can be created, and run the regression suite against it.
+      # Any failure fails the job.
       - name: Run tests
         run: |
-          # Set PG_CONFIG based on platform
-          if [ "${{ matrix.platform }}" = "macos" ]; then
-            export PG_CONFIG=/opt/homebrew/opt/postgresql@${{ matrix.pg_version }}/bin/pg_config
-          elif [ "${{ matrix.platform }}" = "rocky" ]; then
-            export PG_CONFIG=/usr/pgsql-${{ matrix.pg_version }}/bin/pg_config
-          else
-            export PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config
+          set -e
+          PGBIN=$("$PG_CONFIG" --bindir)
+          TESTDIR="$RUNNER_TEMP/pgtest"
+          rm -rf "$TESTDIR"
+          mkdir -p "$TESTDIR/state"
+          
+          # initdb refuses to run as root, which is how the Rocky container
+          # runs; use the postgres account the server package created.
+          RUN=""
+          if [ "$(id -u)" = "0" ]; then
+            chown -R postgres:postgres "$TESTDIR" "$GITHUB_WORKSPACE"
+            RUN="runuser -u postgres --"
           fi
           
-          # Basic smoke test
-          make installcheck PG_CONFIG=$PG_CONFIG || echo "Tests not yet implemented"
+          $RUN "$PGBIN/initdb" -D "$TESTDIR/data" -U postgres --no-sync
+          cat >> "$TESTDIR/data/postgresql.conf" <<EOF
+          port = 55432
+          listen_addresses = 'localhost'
+          unix_socket_directories = '/tmp'
+          shared_preload_libraries = 'pgraft'
+          pgraft.data_dir = '$TESTDIR/state'
+          pgraft.name = 'ci'
+          EOF
+          
+          $RUN "$PGBIN/pg_ctl" -D "$TESTDIR/data" -l "$TESTDIR/server.log" -w start
+          trap '$RUN "$PGBIN/pg_ctl" -D "$TESTDIR/data" -m immediate stop || true' EXIT
+          
+          $RUN "$PGBIN/psql" -h localhost -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE EXTENSION pgraft;" \
+            -c "SELECT pgraft.get_version();"
+          
+          $RUN env PGHOST=localhost PGPORT=55432 PGUSER=postgres \
+            make installcheck PG_CONFIG="$PG_CONFIG"
+      
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          cat "$RUNNER_TEMP/pgtest/server.log" 2>/dev/null || true
+          cat regression.diffs 2>/dev/null || true
       
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
           name: pgraft-${{ matrix.platform }}-pg${{ matrix.pg_version }}
-          path: ~/release/${{ matrix.platform }}/pg${{ matrix.pg_version }}/*
+          path: ${{ runner.temp }}/out/*.tar.gz
           retention-days: 30
-          if-no-files-found: warn
+          if-no-files-found: error
+
+  packages-deb:
+    name: DEB PG-${{ matrix.pg_version }}
+    needs: prepare
+    if: contains(fromJson(needs.prepare.outputs.platforms), 'ubuntu')
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_version: ${{ fromJson(needs.prepare.outputs.pg_versions) }}
+    uses: ./.github/workflows/reusable-build-deb.yml
+    with:
+      pg_version: ${{ matrix.pg_version }}
+      package_version: ${{ needs.prepare.outputs.version }}
+
+  packages-rpm:
+    name: RPM PG-${{ matrix.pg_version }}
+    needs: prepare
+    if: contains(fromJson(needs.prepare.outputs.platforms), 'rocky')
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_version: ${{ fromJson(needs.prepare.outputs.pg_versions) }}
+    uses: ./.github/workflows/reusable-build-rpm.yml
+    with:
+      pg_version: ${{ matrix.pg_version }}
+      package_version: ${{ needs.prepare.outputs.version }}
 
   summary:
     name: Build Summary
-    needs: [build]
+    needs: [build, packages-deb, packages-rpm]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     
     steps:
       - name: Create build status summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          DEB_RESULT: ${{ needs.packages-deb.result }}
+          RPM_RESULT: ${{ needs.packages-rpm.result }}
         run: |
-          cat > $GITHUB_STEP_SUMMARY << 'EOF'
-          ## Build Matrix Results
+          {
+            echo "## Build Matrix Results"
+            echo
+            echo "| Job | Result |"
+            echo "|-----|--------|"
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" \
+              --jq '.jobs[] | select(.name | test("^(Build|DEB|RPM) ")) | "| \(.name) | \(.conclusion // .status) |"' \
+              | sort
+            echo
+            echo "Binaries: ${BUILD_RESULT}; DEB packages: ${DEB_RESULT}; RPM packages: ${RPM_RESULT}"
+          } >> "$GITHUB_STEP_SUMMARY"
           
-          | Platform | PostgreSQL 16 | PostgreSQL 17 | PostgreSQL 18 |
-          |----------|---------------|---------------|---------------|
-          | **Ubuntu** | ✅ | ✅ | ✅ |
-          | **macOS** | ✅ | ✅ | ✅ |
-          | **Rocky** | ✅ | ✅ | ✅ |
-          
-          Build matrix completed!
-          EOF
+          # Package jobs are skipped when their platform is not selected;
+          # the binary builds always run unless an earlier job failed.
+          [ "$BUILD_RESULT" = "success" ] || { echo "Builds did not succeed"; exit 1; }
+          for r in "$DEB_RESULT" "$RPM_RESULT"; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "Package builds did not succeed"; exit 1 ;;
+            esac
+          done
 
   release:
     name: Create Release
-    needs: [prepare, build]
-    if: ${{ github.event.inputs.create_release == 'true' }}
+    needs: [prepare, build, packages-deb, packages-rpm]
+    # Release only when every build that ran succeeded; package jobs are
+    # skipped when their platform was not selected.
+    if: >-
+      ${{ !cancelled() &&
+          github.event.inputs.create_release == 'true' &&
+          needs.build.result == 'success' &&
+          (needs.packages-deb.result == 'success' || needs.packages-deb.result == 'skipped') &&
+          (needs.packages-rpm.result == 'success' || needs.packages-rpm.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -266,123 +374,37 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: 'pgraft-*'
           path: artifacts
       
+      # Every asset name carries its platform and PostgreSQL version
+      # (pgraft-<version>-<platform>-pg<N>.tar.gz, postgresql-<N>-pgraft_*.deb,
+      # pgraft_<N>-*.rpm), so no build overwrites another.
       - name: Organize release packages
         id: packages
         run: |
           mkdir -p release
-          find artifacts -name '*.so' -exec cp {} release/ \; 2>/dev/null || true
-          find artifacts -name '*.dylib' -exec cp {} release/ \; 2>/dev/null || true
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' \) -print0 |
+            while IFS= read -r -d '' f; do
+              base=$(basename "$f")
+              if [ -e "release/$base" ]; then
+                echo "Duplicate release asset name: $base"
+                exit 1
+              fi
+              cp "$f" release/
+            done
           
           cd release
-          PACKAGE_COUNT=$(ls -1 2>/dev/null | wc -l)
+          PACKAGE_COUNT=$(ls -1 | wc -l)
           
           if [ "$PACKAGE_COUNT" -gt 0 ]; then
-            sha256sum * 2>/dev/null > SHA256SUMS || true
-            echo "📦 Release packages found: $PACKAGE_COUNT"
+            sha256sum * > SHA256SUMS
+            echo "Release packages found: $PACKAGE_COUNT"
             ls -lh
             echo "has_packages=true" >> $GITHUB_OUTPUT
           else
-            echo "⚠️  Warning: No packages found for release"
-            echo "has_packages=false" >> $GITHUB_OUTPUT
+            echo "No packages found for release"
+            exit 1
           fi
-      
-      - name: Copy packages to local releases directory
-        if: steps.packages.outputs.has_packages == 'true' && runner.os != 'Linux'
-        continue-on-error: true
-        run: |
-          RELEASES_DIR="/Users/pgedge/pge/releases"
-          
-          # Skip on GitHub Actions runners
-          if [ ! -w "/Users/pgedge" ] && [ ! -w "/Users" ]; then
-            echo "⚠️  Skipping: Not running on local machine (GitHub Actions runner detected)"
-            exit 0
-          fi
-          
-          # Create releases directory if it doesn't exist
-          if [ ! -d "$RELEASES_DIR" ]; then
-            echo "📦 Creating releases directory structure at $RELEASES_DIR"
-            mkdir -p "$RELEASES_DIR"/{deb,rpm,osx}/{pg13,pg14,pg15,pg16,pg17,pg18}
-          fi
-          
-          echo "📦 Copying pgraft packages to $RELEASES_DIR (organized by PostgreSQL version)"
-            
-            extract_pg_version() {
-              local filename="$1"
-              if [[ "$filename" =~ pg([0-9]+) ]] || [[ "$filename" =~ postgresql-([0-9]+) ]] || [[ "$filename" =~ pg_([0-9]+) ]]; then
-                echo "${BASH_REMATCH[1]}"
-              elif [[ "$filename" =~ -pg([0-9]+) ]]; then
-                echo "${BASH_REMATCH[1]}"
-              else
-                for pg_ver in 13 14 15 16 17 18; do
-                  if [[ "$filename" =~ pg${pg_ver} ]] || [[ "$filename" =~ -pg${pg_ver} ]]; then
-                    echo "$pg_ver"
-                    return
-                  fi
-                done
-                if [[ "$filename" =~ pgraft-.*-pg([0-9]+) ]]; then
-                  echo "${BASH_REMATCH[1]}"
-                else
-                  echo ""
-                fi
-              fi
-            }
-            
-            echo "📦 Organizing packages by PostgreSQL version..."
-            find artifacts -type f | while read artifact_file; do
-              filename=$(basename "$artifact_file")
-              
-              # Extract from artifact directory name (e.g., pgraft-ubuntu-pg17)
-              artifact_dir=$(dirname "$artifact_file")
-              if [[ "$artifact_dir" =~ pgraft-([a-z]+)-pg([0-9]+) ]]; then
-                platform="${BASH_REMATCH[1]}"
-                pg_version="${BASH_REMATCH[2]}"
-                
-                # Map platform to release directory
-                case "$platform" in
-                  ubuntu)
-                    release_platform="deb"
-                    ;;
-                  rocky)
-                    release_platform="rpm"
-                    ;;
-                  macos)
-                    release_platform="osx"
-                    ;;
-                  *)
-                    release_platform="$platform"
-                    ;;
-                esac
-                
-                mkdir -p "$RELEASES_DIR/$release_platform/pg${pg_version}"
-                cp -v "$artifact_file" "$RELEASES_DIR/$release_platform/pg${pg_version}/"
-                echo "  ✓ Copied $(basename $artifact_file) to $release_platform/pg${pg_version}/"
-              fi
-            done
-            
-            if [ -f release/SHA256SUMS ]; then
-              echo "📦 Copying checksums..."
-              for pg_ver in 13 14 15 16 17 18; do
-                [ -d "$RELEASES_DIR/rpm/pg${pg_ver}" ] && cp release/SHA256SUMS "$RELEASES_DIR/rpm/pg${pg_ver}/" 2>/dev/null || true
-                [ -d "$RELEASES_DIR/deb/pg${pg_ver}" ] && cp release/SHA256SUMS "$RELEASES_DIR/deb/pg${pg_ver}/" 2>/dev/null || true
-                [ -d "$RELEASES_DIR/osx/pg${pg_ver}" ] && cp release/SHA256SUMS "$RELEASES_DIR/osx/pg${pg_ver}/" 2>/dev/null || true
-              done
-            fi
-            
-            echo ""
-            echo "✅ pgraft packages organized successfully"
-            echo ""
-            echo "📂 Package Summary:"
-            for pg_ver in 13 14 15 16 17 18; do
-              if [ -d "$RELEASES_DIR/rpm/pg${pg_ver}" ] || [ -d "$RELEASES_DIR/deb/pg${pg_ver}" ] || [ -d "$RELEASES_DIR/osx/pg${pg_ver}" ]; then
-                echo "  PostgreSQL ${pg_ver}:"
-                echo "    RPM: $(ls -1 "$RELEASES_DIR/rpm/pg${pg_ver}" 2>/dev/null | wc -l) files"
-                echo "    DEB: $(ls -1 "$RELEASES_DIR/deb/pg${pg_ver}" 2>/dev/null | wc -l) files"
-                echo "    macOS: $(ls -1 "$RELEASES_DIR/osx/pg${pg_ver}" 2>/dev/null | wc -l) files"
-              fi
-            done
       
       - name: Create GitHub Release
         if: steps.packages.outputs.has_packages == 'true'
@@ -397,33 +419,30 @@ jobs:
             
             Raft consensus extension for PostgreSQL.
             
-            ### 📦 Build Artifacts
+            ### Assets
             
-            - **PostgreSQL versions**: 16, 17, 18
-            - **Platforms**: Ubuntu (.so), Rocky Linux (.so), macOS (.dylib)
+            - `pgraft-<version>-<platform>-pg<N>.tar.gz`: install tree for one
+              platform (ubuntu, rocky, macos) and PostgreSQL major version N,
+              laid out as `make install` would place it; extract with
+              `sudo tar -C / -xzf <file>`.
+            - `postgresql-<N>-pgraft_*.deb`: Debian/Ubuntu package.
+            - `pgraft_<N>-*.rpm`: Rocky/RHEL 9 package.
             
-            ### 🚀 Installation
+            ### Installation from source
             
             ```bash
-            # Build from source
             make PG_CONFIG=/path/to/pg_config
             sudo make install PG_CONFIG=/path/to/pg_config
             ```
             
-            ### ✨ Features
+            pgraft must be loaded with `shared_preload_libraries = 'pgraft'`.
             
-            - Raft consensus protocol (etcd-io/raft)
-            - Automatic leader election
-            - Log replication and persistence
-            - Split-brain prevention
-            - etcd-compatible SQL views
-            
-            ### 📚 Documentation
+            ### Documentation
             
             - **Quick Start**: https://pgelephant.github.io/pgraft/getting-started/quick-start/
             - **Full Docs**: https://pgelephant.github.io/pgraft/
             
-            ### ✅ Verification
+            ### Verification
             
             ```bash
             sha256sum -c SHA256SUMS
@@ -431,4 +450,3 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-

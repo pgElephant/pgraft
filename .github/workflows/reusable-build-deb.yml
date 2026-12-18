@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential devscripts debhelper
       
-      - name: Install Go 1.21
+      - name: Install Go
         uses: actions/setup-go@v5
         with:
           go-version: '1.23'
@@ -55,7 +55,8 @@ jobs:
         run: |
           BUILD_DIR="/tmp/pgraft-postgresql-${{ inputs.pg_version }}-${{ inputs.package_version }}"
           mkdir -p ${BUILD_DIR}/debian/source
-          cp -r src include Makefile *.control *.sql go.mod go.sum README.md LICENSE ${BUILD_DIR}/
+          # The Go module (go.mod, go.sum) lives in src/.
+          cp -r src include Makefile *.control *.sql README.md LICENSE ${BUILD_DIR}/
           echo ${BUILD_DIR} > /tmp/build_dir.txt
       
       - name: Generate debian files
@@ -74,6 +75,10 @@ jobs:
             ${GITHUB_WORKSPACE}/packaging/deb/changelog.template > debian/changelog
           sed -i "s/1.0.0/${{ inputs.package_version }}/" debian/changelog
           
+          sed "s/PGVERSION/${{ inputs.pg_version }}/g" \
+            ${GITHUB_WORKSPACE}/packaging/deb/postinst.template > debian/postinst
+          chmod +x debian/postinst
+
           cp ${GITHUB_WORKSPACE}/packaging/deb/compat debian/
           echo "3.0 (native)" > debian/source/format
           
@@ -83,7 +88,9 @@ jobs:
       - name: Build DEB package
         run: |
           cd $(cat /tmp/build_dir.txt)
-          dpkg-buildpackage -us -uc -b
+          # -d: Go comes from actions/setup-go, not the golang-go package
+          # named in Build-Depends, so skip the build-dependency check.
+          dpkg-buildpackage -us -uc -b -d
           
           echo "Built packages:"
           ls -lh /tmp/*.deb
