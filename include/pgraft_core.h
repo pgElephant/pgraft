@@ -65,10 +65,35 @@ typedef struct
 #define MAX_COMMANDS 100
 #define MAX_APPLY_ENTRIES 1000
 
+/*
+ * What an apply ring slot asks the worker to do.
+ *
+ * ENTRY applies a committed raft entry carried in data[].
+ *
+ * SNAPSHOT_RESTORE replaces the key/value store with a raft snapshot taken at
+ * raft_index.  The snapshot is too large for a slot, so the slot carries a
+ * pointer to a malloc'd copy (snapshot, data_len bytes) instead.  The pointer
+ * is only meaningful inside the background worker process, which is both the
+ * only producer (its Go threads) and the only consumer of the ring; the ring
+ * is emptied whenever a worker starts, so a pointer can never outlive the
+ * process that allocated it.  The consumer frees it once the restore is done.
+ *
+ * SNAPSHOT_TAKE asks the worker to serialize the store as it stands once
+ * every entry up to and including raft_index has been applied, which is
+ * exactly when the worker reaches this slot.
+ *
+ * Going through the ring keeps all three in raft log order.
+ */
+#define PGRAFT_APPLY_KIND_ENTRY				0
+#define PGRAFT_APPLY_KIND_SNAPSHOT_RESTORE	1
+#define PGRAFT_APPLY_KIND_SNAPSHOT_TAKE		2
+
 /* Apply entry structure for Raft log application */
 typedef struct
 {
 	uint64		raft_index;			/* Raft log index */
+	int			kind;				/* PGRAFT_APPLY_KIND_* */
+	char	   *snapshot;			/* SNAPSHOT_RESTORE: malloc'd image */
 	char		data[4096];			/* Entry data */
 	size_t		data_len;			/* Data length */
 	bool		applied;			/* Whether applied to PostgreSQL */
@@ -247,7 +272,18 @@ void		pgraft_mark_command_rejected(const char *client_id, const char *reason);
 
 /* Apply queue functions (for Raft log replication) */
 int			pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);
+int			pgraft_enqueue_snapshot_restore(uint64 raft_index, char *snapshot, size_t len);
+int			pgraft_enqueue_snapshot_take(uint64 raft_index);
 bool		pgraft_dequeue_apply_entry(pgraft_apply_entry_t *entry);
+
+/*
+ * Hand-off of a serialized snapshot from the worker to the Go layer.  The
+ * worker offers a malloc'd image taken at raft_index (replacing, and freeing,
+ * any image not yet taken); the Go layer takes it and becomes responsible for
+ * freeing it.  Both are lock-free; take is safe on a Go thread.
+ */
+void		pgraft_snapshot_offer(uint64 raft_index, char *data, size_t len);
+char	   *pgraft_snapshot_take(uint64 *raft_index, size_t *len);
 bool		pgraft_apply_queue_is_empty(void);
 int			pgraft_get_apply_queue_count(void);
 
@@ -256,6 +292,8 @@ int			pgraft_get_apply_queue_count(void);
  * the background worker (from its own process, on its own thread) before the
  * Go library is started, because pgraft_enqueue_apply_entry() may then be
  * called from a Go thread that cannot safely resolve shared memory itself.
+ * Anything a previous worker left in the ring is discarded (see
+ * pgraft_apply_queue_attach()).
  */
 void		pgraft_apply_queue_attach(pgraft_worker_state_t *state);
 

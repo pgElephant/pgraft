@@ -470,9 +470,42 @@ pgraft_remove_completed_commands(void)
  */
 static pgraft_worker_state_t *volatile apply_queue_state = NULL;
 
+/*
+ * Serialized snapshot handed from the worker to the Go layer: a pointer to a
+ * malloc'd pgraft_snapshot_handoff, or 0.  Process-local, like the Go layer
+ * itself.
+ */
+typedef struct pgraft_snapshot_handoff
+{
+	uint64		raft_index;
+	size_t		len;
+	char	   *data;
+} pgraft_snapshot_handoff;
+
+static pg_atomic_uint64 snapshot_handoff;
+
 void
 pgraft_apply_queue_attach(pgraft_worker_state_t *state)
 {
+	uint64		write_pos;
+
+	/*
+	 * Discard whatever an earlier worker left in the ring.  Its Go layer is
+	 * gone, and so is any snapshot image a slot points to.  Nothing is lost:
+	 * the entries were not applied, so the store's applied index is still
+	 * below them and raft hands them out again once it starts.  No producer
+	 * can be running yet, so the consumer may move apply_read here.
+	 */
+	write_pos = pg_atomic_read_u64(&state->apply_write);
+	if (pg_atomic_read_u64(&state->apply_read) != write_pos)
+	{
+		elog(LOG, "pgraft: discarding " UINT64_FORMAT " entries left in the apply queue by a previous worker",
+			 write_pos - pg_atomic_read_u64(&state->apply_read));
+		pg_atomic_write_u64(&state->apply_read, write_pos);
+	}
+
+	pg_atomic_init_u64(&snapshot_handoff, 0);
+
 	/*
 	 * Publish the queue only once the struct is fully initialized: the
 	 * barrier keeps the producer from observing the pointer before the
@@ -482,8 +515,12 @@ pgraft_apply_queue_attach(pgraft_worker_state_t *state)
 	apply_queue_state = state;
 }
 
-int
-pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
+/*
+ * Put one slot in the ring.  See pgraft_core.h for the kinds of slot.
+ */
+static int
+pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
+						  size_t data_len, char *snapshot)
 {
 	pgraft_worker_state_t *state = apply_queue_state;
 	pgraft_apply_entry_t *entry;
@@ -502,9 +539,10 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	 * data is later treated as a C string (data[0] == '{' checks, json-c
 	 * parsing), so it must be terminated.  Retrying cannot help here; the Go
 	 * layer refuses such proposals, so this is only reached by an entry that
-	 * some other node proposed.
+	 * some other node proposed.  A snapshot image is not copied into the
+	 * slot, so this does not apply to it.
 	 */
-	if (data_len > PGRAFT_APPLY_MAX_PAYLOAD)
+	if (kind == PGRAFT_APPLY_KIND_ENTRY && data_len > PGRAFT_APPLY_MAX_PAYLOAD)
 	{
 		pg_atomic_fetch_add_u64(&state->apply_dropped_size, 1);
 		return PGRAFT_ENQUEUE_TOO_LARGE;
@@ -528,11 +566,18 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 
 	entry = &state->apply_queue[write_pos % MAX_APPLY_ENTRIES];
 	entry->raft_index = raft_index;
+	entry->kind = kind;
+	entry->snapshot = snapshot;
 	entry->data_len = data_len;
-	if (data != NULL && data_len > 0)
-		memcpy(entry->data, data, data_len);
-	/* Always NUL-terminate so downstream C-string use is safe. */
-	entry->data[data_len] = '\0';
+	if (kind == PGRAFT_APPLY_KIND_ENTRY)
+	{
+		if (data != NULL && data_len > 0)
+			memcpy(entry->data, data, data_len);
+		/* Always NUL-terminate so downstream C-string use is safe. */
+		entry->data[data_len] = '\0';
+	}
+	else
+		entry->data[0] = '\0';
 	entry->applied = false;
 
 	/*
@@ -544,6 +589,93 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	pg_atomic_write_u64(&state->apply_write, write_pos + 1);
 
 	return PGRAFT_ENQUEUE_OK;
+}
+
+int
+pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
+{
+	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_ENTRY, raft_index,
+									 data, data_len, NULL);
+}
+
+/*
+ * Queue the restore of a snapshot taken at raft_index.  snapshot is a
+ * malloc'd image of len bytes; once this returns PGRAFT_ENQUEUE_OK the worker
+ * owns it and frees it, otherwise it still belongs to the caller.
+ */
+int
+pgraft_enqueue_snapshot_restore(uint64 raft_index, char *snapshot, size_t len)
+{
+	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_SNAPSHOT_RESTORE,
+									 raft_index, NULL, len, snapshot);
+}
+
+/*
+ * Queue a request to serialize the store once entry raft_index, the last
+ * entry queued before it, has been applied.
+ */
+int
+pgraft_enqueue_snapshot_take(uint64 raft_index)
+{
+	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_SNAPSHOT_TAKE,
+									 raft_index, NULL, 0, NULL);
+}
+
+/*
+ * Offer a serialized snapshot to the Go layer.  Worker only.  An earlier
+ * image the Go layer has not taken yet is superseded and freed.
+ */
+void
+pgraft_snapshot_offer(uint64 raft_index, char *data, size_t len)
+{
+	pgraft_snapshot_handoff *h;
+	pgraft_snapshot_handoff *old;
+
+	h = malloc(sizeof(*h));
+	if (h == NULL)
+	{
+		free(data);
+		elog(WARNING, "pgraft: out of memory offering a snapshot at index " UINT64_FORMAT,
+			 raft_index);
+		return;
+	}
+	h->raft_index = raft_index;
+	h->len = len;
+	h->data = data;
+
+	old = (pgraft_snapshot_handoff *) (uintptr_t)
+		pg_atomic_exchange_u64(&snapshot_handoff, (uint64) (uintptr_t) h);
+	if (old != NULL)
+	{
+		free(old->data);
+		free(old);
+	}
+}
+
+/*
+ * Take the snapshot the worker offered, if any.  Returns the malloc'd image,
+ * which the caller must free, or NULL.  Lock-free and elog-free: called from
+ * a Go thread.
+ */
+char *
+pgraft_snapshot_take(uint64 *raft_index, size_t *len)
+{
+	pgraft_snapshot_handoff *h;
+	char	   *data;
+
+	if (apply_queue_state == NULL)
+		return NULL;
+
+	h = (pgraft_snapshot_handoff *) (uintptr_t)
+		pg_atomic_exchange_u64(&snapshot_handoff, 0);
+	if (h == NULL)
+		return NULL;
+
+	*raft_index = h->raft_index;
+	*len = h->len;
+	data = h->data;
+	free(h);
+	return data;
 }
 
 /*

@@ -5,7 +5,7 @@
  * These functions are exported so the Go library can call them to interact
  * with the pgraft extension.
  *
- * Both are declared PGDLLEXPORT.  The extension is linked with
+ * All are declared PGDLLEXPORT.  The extension is linked with
  * -fvisibility=hidden, so without it these symbols are NOT exported from the
  * module at all: the Go library is built with -Wl,-undefined,dynamic_lookup on
  * macOS and binds them lazily from the global namespace, so the call resolves
@@ -71,4 +71,55 @@ pgraft_applied_index_from_go(void)
 		return 0;
 
 	return (unsigned long long) applied;
+}
+
+/*
+ * Queue the restore of a raft snapshot taken at raft_index, in log order with
+ * the committed entries.  data is a malloc'd image (from C.CBytes); when this
+ * returns PGRAFT_ENQUEUE_OK the worker owns it, otherwise (RETRY) the caller
+ * still does.
+ *
+ * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.
+ */
+PGDLLEXPORT int
+pgraft_enqueue_snapshot_restore_from_go(unsigned long long raft_index, char *data, unsigned long data_len)
+{
+	return pgraft_enqueue_snapshot_restore((uint64) raft_index, data, (size_t) data_len);
+}
+
+/*
+ * Ask the worker to serialize the state machine once it has applied entry
+ * raft_index, the last entry queued before this request.  Returns
+ * PGRAFT_ENQUEUE_OK or PGRAFT_ENQUEUE_RETRY.
+ *
+ * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.
+ */
+PGDLLEXPORT int
+pgraft_enqueue_snapshot_take_from_go(unsigned long long raft_index)
+{
+	return pgraft_enqueue_snapshot_take((uint64) raft_index);
+}
+
+/*
+ * Collect a state-machine image the worker serialized in answer to
+ * pgraft_enqueue_snapshot_take_from_go().  Returns NULL if there is none
+ * yet; otherwise sets *raft_index and *data_len and returns a malloc'd buffer
+ * that the caller must free().
+ *
+ * EXPORTED FOR GO. Runs on a Go thread: lock-free, no logging.
+ */
+PGDLLEXPORT char *
+pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len)
+{
+	uint64		index = 0;
+	size_t		len = 0;
+	char	   *data;
+
+	data = pgraft_snapshot_take(&index, &len);
+	if (data != NULL)
+	{
+		*raft_index = (unsigned long long) index;
+		*data_len = (unsigned long) len;
+	}
+	return data;
 }
