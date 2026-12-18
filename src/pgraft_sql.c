@@ -351,6 +351,10 @@ pgraft_add_node(PG_FUNCTION_ARGS)
 	int			result;
 	int			leader_status;
 	
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		PG_RETURN_NULL();
+
 	node_id = PG_GETARG_INT32(0);
 	address_text = PG_GETARG_TEXT_PP(1);
 	port = PG_GETARG_INT32(2);
@@ -714,9 +718,17 @@ pgraft_set_debug(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_append(PG_FUNCTION_ARGS)
 {
-    int64_t term = PG_GETARG_INT64(0);
-    text *data_text = PG_GETARG_TEXT_PP(1);
-    char *data = text_to_cstring(data_text);
+    int64_t term;
+    text *data_text;
+    char *data;
+    
+    /* Declared STRICT; guard anyway in case of an older declaration. */
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+        PG_RETURN_NULL();
+    
+    term = PG_GETARG_INT64(0);
+    data_text = PG_GETARG_TEXT_PP(1);
+    data = text_to_cstring(data_text);
 
     /*
      * The queued command and the log entry both hold at most 1023 bytes;
@@ -972,6 +984,10 @@ pgraft_replicate_entry_func(PG_FUNCTION_ARGS)
 	pgraft_go_replicate_log_entry_func replicate_func;
 	int result;
 	
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
 	data_text = PG_GETARG_TEXT_PP(0);
 	data = text_to_cstring(data_text);
 	data_len = strlen(data);
