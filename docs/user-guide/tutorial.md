@@ -18,26 +18,17 @@ This tutorial will walk you through setting up a complete **pgraft** cluster fro
 
 ### System Requirements
 
-- **Operating System**: Linux, macOS, or Windows
-- **PostgreSQL**: Version 17 or higher
-- **Go**: Version 1.21 or higher
+- **Operating System**: Linux or macOS
+- **PostgreSQL**: Version 14 to 18
+- **Go**: Version 1.23 or higher
 - **Memory**: Minimum 2GB RAM per node
 - **Disk**: Minimum 10GB free space per node
 - **Network**: Reliable network connectivity between nodes
 
 ### Software Dependencies
 
-```bash
-# Ubuntu/Debian
-sudo apt-get update
-sudo apt-get install postgresql-17 postgresql-server-dev-17 golang-go build-essential
-
-# CentOS/RHEL
-sudo yum install postgresql17 postgresql17-devel golang gcc make
-
-# macOS
-brew install postgresql@17 go
-```
+See [Installation](../getting-started/installation.md) for the packages
+each platform needs (including json-c and pkg-config).
 
 ## Installation
 
@@ -48,26 +39,23 @@ brew install postgresql@17 go
 git clone https://github.com/pgelephant/pgraft.git
 cd pgraft
 
-# Build the extension
+# Build and install the extension
 make clean
-make
-sudo make install
-
-# Verify installation
-make installcheck
+make PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
+sudo make install PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
 ```
 
 ### Step 2: Verify Installation
 
 ```bash
 # Check if extension files are installed
-ls -la /usr/local/pgsql.17/lib/pgraft*
-ls -la /usr/local/pgsql.17/share/extension/pgraft*
+ls -la $(/usr/local/pgsql.17/bin/pg_config --pkglibdir)/pgraft*
+ls -la $(/usr/local/pgsql.17/bin/pg_config --sharedir)/extension/pgraft*
 
 # Expected output:
-# pgraft.dylib (or .so on Linux)
+# pgraft.so and pgraft_go.so (.dylib on macOS)
 # pgraft.control
-# pgraft--1.0.sql
+# pgraft--2.0.0.sql, pgraft--1.0--2.0.0.sql
 ```
 
 ## Basic Cluster Setup
@@ -572,13 +560,13 @@ ERROR: extension "pgraft" is not available
 **Solutions:**
 ```bash
 # Check if extension is installed
-ls -la /usr/local/pgsql.17/lib/pgraft*
+ls -la $(/usr/local/pgsql.17/bin/pg_config --pkglibdir)/pgraft*
 
 # Rebuild and reinstall
 cd /path/to/pgraft
 make clean
-make
-sudo make install
+make PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
+sudo make install PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
 
 # Check shared_preload_libraries
 psql -c "SHOW shared_preload_libraries;"

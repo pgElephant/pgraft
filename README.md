@@ -283,7 +283,7 @@ flowchart TD
 | **Storage** | Durable logs, snapshots, and HardState on disk |
 | **Network** | TCP transport for inter-node Raft communication |
 
-The background worker ticks the Raft state machine every 100 ms. The Go engine
+The background worker starts raft at server start; raft ticks every 100 ms in its own goroutine. The Go engine
 handles elections, log replication, and consensus; committed entries are applied
 locally on every node, and all state is persisted for crash safety. Management
 and monitoring are exposed entirely through SQL.
@@ -300,7 +300,7 @@ Further reading:
 The `pgraft_cluster.py` helper provisions a multi-node cluster for local testing:
 
 ```bash
-cd examples
+cd scripts
 
 ./pgraft_cluster.py --docker --init --nodes 3   # start a 3-node cluster
 ./pgraft_cluster.py --docker --status           # inspect status
@@ -315,9 +315,9 @@ See the [cluster script guide](https://pgelephant.github.io/pgraft/user-guide/pg
 
 | Metric | Typical value | Notes |
 |---|---|---|
-| Tick interval | 100 ms | Background-worker frequency |
+| Tick interval | 100 ms | Raft tick; timing settings are rounded down to whole ticks |
 | Election timeout | 1000 ms | Configurable (500 – 3000 ms recommended) |
-| Heartbeat interval | 100 ms | Configurable (50 – 500 ms recommended) |
+| Heartbeat interval | 100 ms | Configurable (100 – 500 ms recommended) |
 | Memory per node | ~50 MB | Go runtime and Raft state |
 | CPU (idle) | < 1 % | Background-worker overhead |
 | Failover time | 1 – 3 s | Election timeout plus detection |
@@ -433,8 +433,13 @@ Please read the
 before opening a pull request.
 
 ```bash
-make installcheck   # regression tests
+# Runs the SQL regression tests listed in the Makefile against an
+# already running server that has pgraft installed and preloaded.
+make installcheck
 ```
+
+See the [testing guide](https://pgelephant.github.io/pgraft/development/testing/)
+for what CI checks and how to test cluster behaviour by hand.
 
 ---
 

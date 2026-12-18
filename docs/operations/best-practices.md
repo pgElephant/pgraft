@@ -263,11 +263,20 @@ iptables -A INPUT -p tcp --dport 7003 -s node1_ip -j ACCEPT
 
 ### Access Control
 
-**Limit pgraft functions to superuser:**
+Read-only pgraft functions and the etcd-compatible views are granted
+to `PUBLIC`; functions that change cluster or key/value state are
+revoked from `PUBLIC`. Roles other than the extension owner also need
+`USAGE` on the `pgraft` schema. Grant write functions only to the roles
+that need them, rather than making application users superusers:
+
 ```sql
--- pgraft functions already require superuser
--- Don't grant superuser to application users
+GRANT USAGE ON SCHEMA pgraft TO app_writer;
+GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
+GRANT EXECUTE ON FUNCTION pgraft.kv_delete(text) TO app_writer;
 ```
+
+See [Privileges](../user-guide/sql-functions.md#privileges) for the
+privilege on every function and view.
 
 ## Performance
 

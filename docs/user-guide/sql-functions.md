@@ -4,6 +4,79 @@ Complete reference for all SQL functions, tables, and views provided by **pgraft
 
 ---
 
+## Privileges
+
+`CREATE EXTENSION pgraft` must be run by a superuser, because the
+extension's script creates C-language functions. Everything it creates
+lives in the `pgraft` schema, which is owned by the role that ran
+`CREATE EXTENSION`.
+
+**Schema.** Other roles have no `USAGE` on the `pgraft` schema until it
+is granted, and without it they cannot use any pgraft function or view,
+including those granted to `PUBLIC` below:
+
+```sql
+GRANT USAGE ON SCHEMA pgraft TO monitoring_role;
+```
+
+**Functions.** pgraft revokes `EXECUTE` on every function from `PUBLIC`
+and grants it back only on the read-only ones. Superusers can call
+everything. To let another role call a restricted function, grant it
+explicitly, for example:
+
+```sql
+GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
+```
+
+| Function | Who can execute |
+|----------|-----------------|
+| `pgraft.get_cluster_status()` | `PUBLIC` |
+| `pgraft.get_nodes()` | `PUBLIC` |
+| `pgraft.get_nodes_from_raft()` | `PUBLIC` |
+| `pgraft.is_leader()` | `PUBLIC` |
+| `pgraft.get_leader()` | `PUBLIC` |
+| `pgraft.get_term()` | `PUBLIC` |
+| `pgraft.get_worker_state()` | `PUBLIC` |
+| `pgraft.get_version()` | `PUBLIC` |
+| `pgraft.get_queue_status()` | `PUBLIC` |
+| `pgraft.get_applied_index()` | `PUBLIC` |
+| `pgraft.log_get_entry(bigint)` | `PUBLIC` |
+| `pgraft.log_get_stats()` | `PUBLIC` |
+| `pgraft.log_get_replication_status()` | `PUBLIC` |
+| `pgraft.kv_get(text)` | `PUBLIC` |
+| `pgraft.kv_exists(text)` | `PUBLIC` |
+| `pgraft.kv_list_keys()` | `PUBLIC` |
+| `pgraft.kv_get_stats()` | `PUBLIC` |
+| `pgraft.init()` | superuser, or granted roles |
+| `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
+| `pgraft.remove_node(integer)` | superuser, or granted roles |
+| `pgraft.set_debug(boolean)` | superuser, or granted roles |
+| `pgraft.test()` | superuser, or granted roles |
+| `pgraft.log_append(bigint, text)` | superuser, or granted roles |
+| `pgraft.log_commit(bigint)` | superuser, or granted roles |
+| `pgraft.log_apply(bigint)` | superuser, or granted roles |
+| `pgraft.log_sync_with_leader()` | superuser, or granted roles |
+| `pgraft.replicate_entry(text)` | superuser, or granted roles |
+| `pgraft.kv_put(text, text)` | superuser, or granted roles |
+| `pgraft.kv_delete(text)` | superuser, or granted roles |
+| `pgraft.kv_put_local(text, text)` | superuser, or granted roles |
+| `pgraft.kv_delete_local(text)` | superuser, or granted roles |
+| `pgraft.kv_compact()` | superuser, or granted roles |
+| `pgraft.kv_reset()` | superuser, or granted roles |
+| `pgraft.record_applied_index(bigint)` | superuser, or granted roles |
+
+**Views.** `SELECT` is granted to `PUBLIC` on the 13 etcd-compatible
+views (`member_list`, `member_list_legacy`, `member_details`,
+`endpoint_status`, `endpoint_health`, `endpoint_hashkv`,
+`cluster_health`, `cluster_info`, `alarm_list`, `auth_status`,
+`kv_status`, `watch_status`, `snapshot_status`). The cluster state views
+(`cluster_state`, `cluster_overview`, `worker_status`, `nodes`,
+`log_status`, `kv_store_status`) and the tables (`kv`,
+`applied_entries`, `log_index_mapping`) have no grants and are readable
+only by their owner and superusers unless you grant `SELECT`.
+
+---
+
 ## Core Tables
 
 ### `pgraft.kv`
@@ -541,7 +614,8 @@ SELECT * FROM pgraft.get_queue_status();
 
 ## Views
 
-Every view lives in the `pgraft` schema and is readable by any role.
+Every view lives in the `pgraft` schema. Only the etcd-compatible views
+are readable by `PUBLIC`; see [Privileges](#privileges).
 
 ### etcd-compatible
 

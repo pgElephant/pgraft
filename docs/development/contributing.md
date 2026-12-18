@@ -127,13 +127,7 @@ make clean && make 2>&1 | grep -E "(error|warning)"
 gofmt -w src/pgraft_go.go
 ```
 
-**3. Test thoroughly:**
-```bash
-cd examples
-./run.sh --destroy
-./run.sh --init
-./run.sh --status
-```
+**3. Test thoroughly:** see [Testing](testing.md).
 
 **4. Check for memory leaks (optional but recommended):**
 ```bash
@@ -147,31 +141,28 @@ valgrind --leak-check=full postgres -D /path/to/data
 Before submitting a pull request:
 
 1. **Build successfully** with no errors or warnings
-2. **Initialize test cluster** successfully
-3. **All existing tests pass**
+2. **Form a test cluster** successfully (see [Testing](testing.md))
+3. **`make installcheck` passes** against a server with pgraft preloaded
 4. **New feature works** as documented
 
 ### Testing Your Changes
 
 ```bash
 # 1. Clean build
-make clean && make
+make clean && make PG_CONFIG=/path/to/pg_config
 
 # 2. Install
-make install
+sudo make install PG_CONFIG=/path/to/pg_config
 
-# 3. Test cluster
-cd examples
-./run.sh --destroy
-./run.sh --init
-./run.sh --status
+# 3. Restart the test servers (pgraft is loaded at server start), then
+#    run the regression tests against one of them
+make installcheck PG_CONFIG=/path/to/pg_config PGPORT=5433
 
-# 4. Run manual tests
-psql -p 5432 -c "SELECT pgraft.test();"
-# ... test your feature ...
+# 4. Test your feature on the cluster
+psql -p 5433 -c "SELECT pgraft.get_worker_state(), pgraft.is_leader();"
 
-# 5. Check logs for errors
-tail -100 examples/logs/primary1/postgresql.log | grep -i error
+# 5. Check the server logs for errors
+grep 'pgraft:' /data/node*/logfile | grep -i error
 ```
 
 ## Pull Request Process
