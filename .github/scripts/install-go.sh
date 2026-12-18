@@ -1,11 +1,13 @@
 #!/bin/bash
 #
 # Install the newest Go release of the minor version src/go.mod asks for, from
-# go.dev, into /usr/local/go, and put it on the PATH of later workflow steps.
+# go.dev, into /usr/local/go, with go and gofmt linked into /usr/local/bin.
 #
 # This is for jobs that run in a container, where actions/setup-go cannot be
-# used: it replaces PATH instead of extending it, and later steps can then no
-# longer find a shell.  Elsewhere, use actions/setup-go with go-version-file.
+# used.  Like anything else that adds to GITHUB_PATH there, it leaves later
+# steps with a PATH that lacks the container's own directories, so they can
+# no longer find a shell; hence the links.  Elsewhere, use actions/setup-go
+# with go-version-file.
 #
 #   .github/scripts/install-go.sh [path/to/go.mod]     (default: src/go.mod)
 #
@@ -40,7 +42,5 @@ rm -rf /usr/local/go
 curl -fsSL "https://go.dev/dl/go${version}.linux-${arch}.tar.gz" |
     tar -C /usr/local -xz
 
-if [ -n "${GITHUB_PATH:-}" ]; then
-    echo /usr/local/go/bin >> "$GITHUB_PATH"
-fi
-/usr/local/go/bin/go version
+ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/
+go version

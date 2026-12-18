@@ -25,7 +25,14 @@ jobs:
       - name: Check out
         uses: actions/checkout@v7
 
-      # actionlint also runs shellcheck on every run: block.
+      # A fixed shellcheck, so that its findings do not change with the runner
+      # image; actionlint also runs it on every run: block.
+      - name: Install shellcheck
+        run: |
+          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz |
+            tar -xJ --strip-components=1 -C "$RUNNER_TEMP" shellcheck-v0.12.0/shellcheck
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
       - name: actionlint
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
@@ -107,8 +114,10 @@ jobs:
       - name: Build
         run: make -j "$(nproc)"
 
+      # sudo does not pass PG_CONFIG on; without it, make would install into
+      # whichever PostgreSQL the runner image has on its PATH.
       - name: Install
-        run: sudo make install
+        run: sudo make install PG_CONFIG="$PG_CONFIG"
 
       # Objects, privileges, NULL arguments and every view.
       - name: Regression tests
