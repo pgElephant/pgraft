@@ -57,8 +57,9 @@ These parameters are used by pgraft and must be set on every node.
 `pgraft.initial_cluster_state`
 :   `new` when the node is one of the members that bootstrap a new
     cluster; `existing` when the node is joining a cluster that is
-    already running (see [Cluster Operations](cluster-operations.md)).
-    Any other value is an error.
+    already running (see
+    [Adding a Node](cluster-operations.md#adding-a-node)). Any other
+    value is an error.
 
 `pgraft.initial_cluster_token`
 :   Shared secret for the cluster. It must not be empty and must be the
@@ -79,7 +80,8 @@ These parameters are used by pgraft and must be set on every node.
     path outside the data directory (for example `/var/lib/pgraft`),
     owned by the operating system user that runs PostgreSQL. Inside the
     data directory, tools such as `pg_basebackup` would copy one node's
-    raft state to another.
+    raft state to another. See
+    [Operational Behaviour and Limits](../operations/limits.md#raft-state-and-pgraftdata_dir).
 
 ## Raft Timing and Snapshots
 
