@@ -128,19 +128,24 @@ jobs:
             git tar gzip gcc make redhat-rpm-config \
             postgresql17-devel json-c-devel
 
+      # Not actions/setup-go: inside a container it replaces PATH rather than
+      # extending it, and every later step then fails to find a shell.
+      - name: Install Go
+        run: |
+          curl -fsSL https://go.dev/dl/go1.23.12.linux-amd64.tar.gz | tar -C /usr/local -xz
+
       - name: Checkout
         uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
-          cache-dependency-path: src/go.sum
-
       - name: Build
-        run: make PG_CONFIG=/usr/pgsql-17/bin/pg_config
+        run: |
+          export PATH="$PATH:/usr/local/go/bin"
+          make PG_CONFIG=/usr/pgsql-17/bin/pg_config
 
       - name: Install
-        run: make install PG_CONFIG=/usr/pgsql-17/bin/pg_config
+        run: |
+          export PATH="$PATH:/usr/local/go/bin"
+          make install PG_CONFIG=/usr/pgsql-17/bin/pg_config
 
   build-macos:
     name: macOS
