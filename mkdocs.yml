@@ -1,5 +1,5 @@
 site_name: pgraft - PostgreSQL Raft Consensus Extension
-site_description: Production-ready PostgreSQL extension implementing Raft consensus for distributed clusters with automatic leader election, log replication, and 100% split-brain protection. Built with etcd-io/raft for high availability PostgreSQL.
+site_description: PostgreSQL extension for Raft leader election and a replicated key/value store.
 site_author: pgelephant
 site_url: https://pgelephant.github.io/pgraft/
 

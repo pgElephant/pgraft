@@ -5,7 +5,11 @@ Welcome! This section will help you get up and running with **pgraft**.
 
 ## What is pgraft?
 
-**pgraft** is a PostgreSQL extension that brings production-grade Raft consensus, automatic leader election, crash-safe log replication, and 100% split-brain prevention to distributed PostgreSQL clusters.
+**pgraft** is a PostgreSQL extension for Raft leader election and a replicated
+key/value store. The Raft group does not replicate PostgreSQL tables or SQL
+and does not manage PostgreSQL failover. See the
+[operational limits](../operations/limits.md) before using pgraft alongside
+PostgreSQL replication.
 
 ## Quick Navigation
 
