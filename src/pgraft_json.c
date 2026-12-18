@@ -522,21 +522,24 @@ pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size
 /*
  * Create key list JSON array using json-c library
  *
- * The caller must hold the store's lock.
+ * Returns a palloc'd string, or NULL on failure.  There is no size limit:
+ * the old fixed 8192-byte buffer made the function return an empty array
+ * once the keys no longer fitted.  The caller must hold the store's lock.
  */
-int
-pgraft_json_create_key_list(pgraft_kv_store_t *store, char *json_buffer, size_t buffer_size)
+char *
+pgraft_json_create_key_list(pgraft_kv_store_t *store)
 {
 	json_object *json_array;
 	json_object *key_obj;
 	int i;
 	const char *json_string;
+	char	   *result;
 	
 	/* Create JSON array */
 	json_array = json_object_new_array();
 	if (!json_array) {
 		elog(WARNING, "pgraft_json: failed to create JSON array");
-		return -1;
+		return NULL;
 	}
 	
 	/* Add all non-deleted keys to array */
@@ -548,25 +551,19 @@ pgraft_json_create_key_list(pgraft_kv_store_t *store, char *json_buffer, size_t 
 	}
 	
 	/* Convert to string */
-	json_string = json_object_to_json_string(json_array);
+	json_string = json_object_to_json_string_ext(json_array, JSON_C_TO_STRING_PLAIN);
 	if (!json_string) {
 		json_object_put(json_array);
 		elog(WARNING, "pgraft_json: failed to convert JSON array to string");
-		return -1;
+		return NULL;
 	}
 	
-	/* Copy to buffer */
-	if (strlen(json_string) >= buffer_size) {
-		json_object_put(json_array);
-		elog(WARNING, "pgraft_json: JSON array too long for buffer");
-		return -1;
-	}
-	strcpy(json_buffer, json_string);
+	result = pstrdup(json_string);
 	
 	/* Clean up */
 	json_object_put(json_array);
 	
-	return 0;
+	return result;
 }
 
 /*

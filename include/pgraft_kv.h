@@ -114,7 +114,7 @@ int			pgraft_kv_save_to_disk_default(void);
 
 /* Key/Value statistics and monitoring */
 int			pgraft_kv_get_stats(pgraft_kv_counters_t *stats);
-void		pgraft_kv_list_keys(char *keys_json, size_t json_size);
+char	   *pgraft_kv_list_keys(void);
 
 /* Key/Value cleanup and maintenance */
 void		pgraft_kv_compact(void);
