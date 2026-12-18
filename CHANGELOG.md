@@ -8,6 +8,11 @@ version.
 
 ## [Unreleased]
 
+### Fixed
+
+- `make uninstall` removes the Go Raft library along with the PostgreSQL
+  extension files.
+
 ## [2.0] - 2026-12-18
 
 Correctness and security release, with one breaking change: every SQL object

@@ -112,4 +112,10 @@ else
     CFLAGS += -O2 -DNDEBUG
 endif
 
-.PHONY: clean clean-extra install install-go-lib
+# PGXS removes its own files, but the Go library is installed separately.
+uninstall: uninstall-go-lib
+
+uninstall-go-lib:
+	$(RM) '$(DESTDIR)$(pkglibdir)/$(notdir $(GO_RAFT_LIB))'
+
+.PHONY: clean clean-extra install install-go-lib uninstall-go-lib
