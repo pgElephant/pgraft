@@ -245,7 +245,6 @@ var (
 	raftCtx     context.Context
 	raftCancel  context.CancelFunc
 	raftTicker  *time.Ticker
-	raftDone    chan struct{}
 
 	// Communication channels
 	messageChan     chan raftpb.Message // Channel for incoming Raft messages
@@ -293,7 +292,7 @@ func peerHeardRecently(id uint64, now time.Time) bool {
 }
 
 // Debug logging control
-var debugEnabled bool = false
+var debugEnabled atomic.Bool
 
 func logMessage(level string, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
@@ -677,8 +676,9 @@ var (
 	connMutex     sync.RWMutex
 	currentNodeID uint64 // Current node's ID (set during init)
 
-	// Cluster state
-	clusterState ClusterState
+	// Cluster state, guarded by clusterStateMu
+	clusterState   ClusterState
+	clusterStateMu sync.Mutex
 
 	// Initial cluster configuration (all members from initial_cluster setting)
 	// This is populated during initialization and never changes
@@ -688,7 +688,6 @@ var (
 
 	// Error tracking
 	errorCount int64
-	lastError  time.Time
 )
 
 // clusterMember represents a single member in the cluster (name + address)
@@ -713,13 +712,12 @@ var (
 
 	// Health and monitoring
 	startupTime  time.Time
-	healthStatus string
+	healthStatus atomic.Value // string
 )
 
 // Error recording function
 func recordError(err error) {
 	atomic.AddInt64(&errorCount, 1)
-	lastError = time.Now()
 	logError("%v", err)
 }
 
@@ -748,7 +746,7 @@ func getNetworkLatency() float64 {
 
 // Debug logging function that respects log level
 func debugLog(format string, args ...interface{}) {
-	if debugEnabled {
+	if debugEnabled.Load() {
 		logInfo(format, args...)
 	}
 }
@@ -757,7 +755,7 @@ func debugLog(format string, args ...interface{}) {
 //
 //export pgraft_go_set_debug
 func pgraft_go_set_debug(enabled C.int) {
-	debugEnabled = (enabled != 0)
+	debugEnabled.Store(enabled != 0)
 }
 
 // Set log output to a file
@@ -799,25 +797,25 @@ func pgraft_go_start() C.int {
 	runtime.GOMAXPROCS(runtime.NumCPU())
 	logInfo("Go runtime configured: GOMAXPROCS=%d, NumCPU=%d", runtime.GOMAXPROCS(0), runtime.NumCPU())
 
-	// (Re)create the lifecycle channel/context and done channel so that a
-	// start issued after a previous stop() does not launch goroutines against
-	// an already-closed stopChan or a cancelled raftCtx (which would make them
-	// exit immediately). Safe on first start too. Any prior context is
-	// cancelled to release its resources.
-	if raftCancel != nil {
-		raftCancel()
+	// stopChan and raftCtx are created once, by initialization, and never
+	// replaced: they used to be swapped here while goroutines from a
+	// previous start were still reading them.  A stopped node cannot be
+	// started again, because raft's node cannot; the worker process has to
+	// be restarted instead.
+	if atomic.LoadInt32(&stopped) == 1 {
+		logError("raft has been stopped in this process and cannot be started again")
+		return -1
 	}
-	stopChan = make(chan struct{})
-	raftCtx, raftCancel = context.WithCancel(context.Background())
-	raftDone = make(chan struct{})
 
 	// Start the goroutines that run for as long as raft does: the single
 	// Ready consumer, the single tick source, the receiver that steps
-	// incoming messages and the connection monitor.
-	go raftProcessingLoop()
-	go tickLoop(raftNode, raftCtx, stopChan)
-	go messageReceiver()
-	go connectionMonitor()
+	// incoming messages and the connection monitor.  pgraft_go_stop waits
+	// for them.
+	node, ctx, stop := raftNode, raftCtx, stopChan
+	runGoroutine(func() { raftProcessingLoop() })
+	runGoroutine(func() { tickLoop(node, ctx, stop) })
+	runGoroutine(func() { messageReceiver() })
+	runGoroutine(func() { connectionMonitor() })
 
 	atomic.StoreInt32(&running, 1)
 	logInfo("raft started: Ready processing and ticking every %v", tickInterval)
@@ -858,30 +856,26 @@ func pgraft_go_propose(data *C.char, dataLen C.size_t) C.int {
 	return 0
 }
 
+// pgraft_go_stop shuts raft down for good: it stops the goroutines, closes
+// the peer connections, stops raft's node and makes the storage durable.  It
+// is idempotent, and cleanup_pgraft calls it when the worker exits.
+//
 //export pgraft_go_stop
 func pgraft_go_stop() C.int {
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		logInfo("WARNING - Already stopped")
+	if !atomic.CompareAndSwapInt32(&stopped, 0, 1) {
+		return 0
+	}
+	if atomic.LoadInt32(&initialized) == 0 {
 		return 0
 	}
 
-	// Signal shutdown
+	// Not under raftMutex: the receiver takes it to step messages, and we
+	// are about to wait for the receiver to exit.
+	atomic.StoreInt32(&running, 0)
 	close(stopChan)
+	raftCancel()
 
-	// Stop ticker
-	if raftTicker != nil {
-		raftTicker.Stop()
-	}
-
-	// Cancel context
-	if raftCancel != nil {
-		raftCancel()
-	}
-
-	// Close all connections
+	// Close all connections, which also ends the readers blocked on them.
 	connMutex.Lock()
 	for nodeID, managedConn := range connections {
 		managedConn.Conn.Close()
@@ -889,10 +883,43 @@ func pgraft_go_stop() C.int {
 	}
 	connMutex.Unlock()
 
-	atomic.StoreInt32(&running, 0)
-	logInfo("INFO - Stopped successfully")
+	done := make(chan struct{})
+	go func() {
+		raftGoroutines.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(stopTimeout):
+		logWarning("raft goroutines did not stop within %v", stopTimeout)
+	}
 
+	raftNode.Stop()
+
+	if err := raftStorage.Close(); err != nil {
+		logError("failed to close persistent storage: %v", err)
+	}
+
+	logInfo("raft stopped")
 	return 0
+}
+
+// stopTimeout bounds how long pgraft_go_stop waits for the goroutines.
+const stopTimeout = 3 * time.Second
+
+// raftGoroutines tracks the long-running goroutines started by
+// pgraft_go_start, so that pgraft_go_stop can wait for them.
+var raftGoroutines sync.WaitGroup
+
+// stopped is set once pgraft_go_stop has run.
+var stopped int32
+
+func runGoroutine(f func()) {
+	raftGoroutines.Add(1)
+	go func() {
+		defer raftGoroutines.Done()
+		f()
+	}()
 }
 
 //export pgraft_go_get_node_id
@@ -995,21 +1022,11 @@ func pgraft_go_get_nodes() *C.char {
 	return C.CString(string(jsonData))
 }
 
+// cleanup_pgraft is called by the C side as the background worker exits.
+//
 //export cleanup_pgraft
 func cleanup_pgraft() {
-	logInfo("INFO - Cleaning up pgraft resources")
-
-	if raftStorage != nil {
-		if err := raftStorage.Close(); err != nil {
-			logError("failed to close persistent storage: %v", err)
-		}
-	}
-
-	if raftNode != nil {
-		raftNode.Stop()
-	}
-
-	logInfo("INFO - Cleanup completed")
+	pgraft_go_stop()
 }
 
 // pgraftVersion must match PGRAFT_VERSION in pgraft.c; pgraft_go_check_version()
@@ -1576,7 +1593,7 @@ func pgraft_go_init(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 	atomic.StoreInt64(&errorCount, 0)
 
 	startupTime = time.Now()
-	healthStatus = "initializing"
+	healthStatus.Store("initializing")
 
 	atomic.StoreInt32(&initialized, 1)
 	logInfo("Initialization completed successfully for node %d at %s:%d", nodeID, C.GoString(address), int(port))
@@ -1873,7 +1890,7 @@ func pgraft_go_get_stats() *C.char {
 		"applied_index":         atomic.LoadUint64(&appliedIndex),
 		"committed_index":       atomic.LoadUint64(&committedIndex),
 		"uptime_seconds":        time.Since(startupTime).Seconds(),
-		"health_status":         healthStatus,
+		"health_status":         healthStatus.Load(),
 		"connected_nodes":       connectedNodes,
 	}
 
@@ -2049,12 +2066,6 @@ func tickLoop(node raft.Node, ctx context.Context, stop <-chan struct{}) {
 
 // Separate Ready processing loop (etcd/raft recommended pattern)
 func raftProcessingLoop() {
-	defer func() {
-		if raftDone != nil {
-			close(raftDone)
-		}
-	}()
-
 	logInfo("Ready processing loop started")
 
 	// Safety check
@@ -2244,6 +2255,8 @@ func processReady(rd raft.Ready) {
 		status.RaftState.String(), status.Term, status.Lead)
 
 	// Update clusterState.LeaderID and CurrentTerm based on the current Raft status.
+	clusterStateMu.Lock()
+	defer clusterStateMu.Unlock()
 	if status.RaftState == raft.StateLeader {
 		clusterState.LeaderID = status.ID
 	} else if status.Lead != 0 {
@@ -3825,53 +3838,6 @@ func sendMessage(msg raftpb.Message) error {
 	return nil
 }
 
-// processIncomingMessages processes messages from the message channel
-func processIncomingMessages() {
-	logInfo("INFO - Starting message processing loop")
-
-	for {
-		select {
-		case <-raftDone:
-			logInfo("INFO - Message processing loop stopped")
-			return
-		case <-raftCtx.Done():
-			logInfo("INFO - Message processing loop stopped (context cancelled)")
-			return
-		case msg := <-messageChan:
-			if raftNode == nil {
-				logInfo("WARNING - Received message but Raft node is nil")
-				continue
-			}
-
-			logInfo("processing incoming message: type=%s, from=%d, to=%d, term=%d",
-				msg.Type.String(), msg.From, msg.To, msg.Term)
-
-			// Send message to Raft node
-			raftNode.Step(raftCtx, msg)
-
-			// Update cluster state based on message type
-			switch msg.Type {
-			case raftpb.MsgVote, raftpb.MsgVoteResp:
-				// Update term if this is a higher term
-				if msg.Term > clusterState.CurrentTerm {
-					clusterState.CurrentTerm = msg.Term
-					logInfo("Updated term to %d", msg.Term)
-				}
-
-			case raftpb.MsgHeartbeat, raftpb.MsgHeartbeatResp:
-				// Update leader information
-				if msg.Type == raftpb.MsgHeartbeat && msg.From != 0 {
-					clusterState.LeaderID = msg.From
-					clusterState.State = "follower"
-					logInfo("Received heartbeat from leader %d", msg.From)
-				}
-			}
-
-			atomic.AddInt64(&messagesProcessed, 1)
-		}
-	}
-}
-
 // updateSharedMemoryClusterState updates the internal cluster state
 func updateSharedMemoryClusterState(leaderID int64, currentTerm int64, state string) {
 	raftMutex.Lock()
@@ -3880,6 +3846,8 @@ func updateSharedMemoryClusterState(leaderID int64, currentTerm int64, state str
 	logInfo("Updating internal cluster state: leader=%d, term=%d, state=%s", leaderID, currentTerm, state)
 
 	// Update the internal cluster state
+	clusterStateMu.Lock()
+	defer clusterStateMu.Unlock()
 	clusterState.LeaderID = uint64(leaderID)
 	clusterState.CurrentTerm = uint64(currentTerm)
 	clusterState.State = state
