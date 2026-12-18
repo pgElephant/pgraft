@@ -8,6 +8,11 @@ version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Show the member list and replication query results in the Docker helper's
+  `--status` output and return a failure status if any probe fails.
+
 ## [2.0] - 2026-12-18
 
 Correctness and security release, with one breaking change: every SQL object

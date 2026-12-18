@@ -68,3 +68,13 @@ its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.
 ```bash
 PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config test/cluster/run.sh
 ```
+
+
+## Docker helper CLI tests
+
+This suite exercises the `--status` entry point with stand-ins for Docker
+and PostgreSQL. It does not require a running container or database.
+
+```bash
+python3 -m unittest discover -s test/cli
+```
