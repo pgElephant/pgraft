@@ -351,7 +351,7 @@ What actually happens
 **Environment**
 - OS: [e.g. Ubuntu 22.04]
 - PostgreSQL version: [e.g. 17.2]
-- pgraft version: [e.g. 1.0.0]
+- pgraft version: [e.g. 2.0]
 
 **Logs**
 \`\`\`

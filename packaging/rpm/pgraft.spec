@@ -3,7 +3,7 @@
 %global sname pgraft
 
 Name:           %{sname}_%{pgmajorversion}
-Version:        2.0.0
+Version:        2.0
 Release:        1%{?dist}
 Summary:        Raft consensus extension for PostgreSQL %{pgmajorversion}
 License:        MIT
@@ -11,7 +11,7 @@ URL:            https://github.com/pgelephant/pgraft
 Source0:        %{sname}-%{version}.tar.gz
 
 BuildRequires:  postgresql%{pgmajorversion}-devel
-BuildRequires:  golang >= 1.18
+BuildRequires:  golang >= 1.23
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  json-c-devel
@@ -67,7 +67,13 @@ echo "Enable with: psql -c 'CREATE EXTENSION pgraft;'"
 %dir %attr(700,postgres,postgres) %{_sharedstatedir}/pgraft
 
 %changelog
-* Thu Oct 24 2024 pgElephant Team <team@pgelephant.org> - 1.0.0-1
+* Fri Dec 18 2026 pgElephant Team <team@pgelephant.org> - 2.0-1
+- Every SQL object moves into the pgraft schema (breaking)
+- Raft state is persisted completely and fsynced before it is acknowledged
+- CheckQuorum: an isolated leader steps down after one election timeout
+- Fixes for crashes, data durability and Raft safety; see CHANGELOG.md
+
+* Thu Oct 24 2024 pgElephant Team <team@pgelephant.org> - 1.0-1
 - Initial release
 - Raft consensus implementation
 - Automatic leader election

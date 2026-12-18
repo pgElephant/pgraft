@@ -34,10 +34,7 @@ ENV GOFLAGS="-tags=netgo"
 
 RUN make clean && \
     make all && \
-    cp pgraft.so /usr/lib/postgresql/17/lib/ && \
-    cp src/pgraft_go.so /usr/lib/postgresql/17/lib/ && \
-    cp pgraft.control /usr/share/postgresql/17/extension/ && \
-    cp pgraft--1.0.sql /usr/share/postgresql/17/extension/ && \
+    make install && \
     ls -lh /usr/lib/postgresql/17/lib/pgraft*.so && \
     echo "✅ pgraft extension installed successfully"
 

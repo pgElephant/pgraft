@@ -22,13 +22,13 @@ binary tarballs are attached to a GitHub release.
 ## Package Details
 
 ### RPM (RHEL/CentOS/Fedora)
-- **Name**: `pgraft_17-1.0.0-1.el9.x86_64.rpm`
+- **Name**: `pgraft_17-2.0-1.el9.x86_64.rpm`
 - **Requires**: `postgresql17-server`, `json-c`
 - **Install**: `sudo dnf install pgraft_17-*.rpm`
 - **Path**: `/usr/pgsql-17/lib/pgraft*.so`
 
 ### DEB (Ubuntu/Debian)
-- **Name**: `postgresql-17-pgraft_1.0.0-1_amd64.deb`
+- **Name**: `postgresql-17-pgraft_2.0-1_amd64.deb`
 - **Depends**: `postgresql-17`, `libjson-c5`
 - **Install**: `sudo dpkg -i postgresql-17-pgraft_*.deb`
 - **Path**: `/usr/lib/postgresql/17/lib/pgraft*.so`

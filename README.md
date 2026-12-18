@@ -82,10 +82,10 @@ Download the appropriate package from the
 
 ```bash
 # RHEL / Rocky / AlmaLinux
-sudo dnf install pgraft_17-2.0.0-1.el9.x86_64.rpm
+sudo dnf install pgraft_17-2.0-1.el9.x86_64.rpm
 
 # Ubuntu / Debian
-sudo apt install ./postgresql-17-pgraft_2.0.0-1_amd64.deb
+sudo apt install ./postgresql-17-pgraft_2.0-1_amd64.deb
 ```
 
 </details>
@@ -208,7 +208,7 @@ edit a caller needs.
 are no longer executable by `PUBLIC`. Grant them explicitly to the roles that
 need them.
 
-The [changelog](CHANGELOG.md) lists every change in release 2.0.0 (extension version 2.0).
+The [changelog](CHANGELOG.md) lists every change in 2.0.
 
 ---
 
