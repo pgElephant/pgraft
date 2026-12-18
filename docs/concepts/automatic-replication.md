@@ -6,6 +6,17 @@
 
 You only need to run **ONE command on the leader**. The Raft consensus protocol handles everything else automatically.
 
+!!! note "Scope"
+    This page is about adding a member to a cluster that is already
+    running. The initial members are not added this way: they come from
+    `pgraft.initial_cluster` in `postgresql.conf` on every node. The new
+    member itself must be configured with
+    `pgraft.initial_cluster_state = 'existing'`; see
+    [Adding a Node](../user-guide/cluster-operations.md#adding-a-node)
+    for the full procedure. `pgraft.add_node()` takes the new member's
+    raft ID, host and raft peer port, and returns once the change has
+    been committed. Make one membership change at a time.
+
 ---
 
 ## How It Works

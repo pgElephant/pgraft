@@ -198,71 +198,32 @@ log_lock_waits = on
 ps aux | grep postgres
 ```
 
-### Step 4: Initialize the Cluster
+### Step 4: Create the Extension
 
-Connect to each node and initialize pgraft:
+The cluster forms on its own as soon as the servers start: each node's
+pgraft background worker reads `pgraft.initial_cluster` and the nodes
+elect a leader. There is no SQL step to initialize raft or to add the
+initial members.
 
-```bash
-# Connect to Node 1
-psql -h 127.0.0.1 -p 5433 -U postgres
-
-# Create the extension (automatically initializes from postgresql.conf)
-CREATE EXTENSION IF NOT EXISTS pgraft;
-
-# Check the status
-SELECT pgraft.get_worker_state();
-SELECT * FROM pgraft.get_cluster_status();
-
-# Exit
-\q
-```
+To use the SQL functions, create the extension on each node:
 
 ```bash
-# Connect to Node 2
-psql -h 127.0.0.1 -p 5434 -U postgres
-
-# Create the extension (automatically initializes)
-CREATE EXTENSION IF NOT EXISTS pgraft;
-
-# Exit
-\q
+psql -h 127.0.0.1 -p 5433 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+psql -h 127.0.0.1 -p 5434 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+psql -h 127.0.0.1 -p 5435 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
 ```
-
-```bash
-# Connect to Node 3
-psql -h 127.0.0.1 -p 5435 -U postgres
-
-# Create the extension (automatically initializes)
-CREATE EXTENSION IF NOT EXISTS pgraft;
-
-# Exit
-\q
-```
-
-!!! success "Automatic Initialization"
-    The extension automatically initializes using the `initial_cluster` configuration from `postgresql.conf`. Nodes are discovered and added automatically based on this setting.
 
 ### Step 5: Verify Cluster Formation
 
-Check the cluster status to verify all nodes have joined:
-
 ```bash
-# Connect to Node 1 (should be the initial leader)
 psql -h 127.0.0.1 -p 5433 -U postgres
+```
 
-# Add Node 2 to the cluster
-SELECT pgraft.add_node(2, '127.0.0.1', 5434);
-
-# Add Node 3 to the cluster
-SELECT pgraft.add_node(3, '127.0.0.1', 5435);
-
-# Verify cluster formation
+```sql
+-- All three members, as this node sees them
 SELECT * FROM pgraft.get_nodes();
 SELECT * FROM pgraft.get_cluster_status();
-SELECT pgraft.is_leader();
-
-# Exit
-\q
+SELECT pgraft.get_worker_state();
 ```
 
 ### Step 6: Verify Cluster Health
@@ -332,41 +293,57 @@ sudo iptables -A INPUT -p tcp --dport 7001 -j DROP
 
 ### Adding a New Node
 
+A node added to a running cluster starts with
+`pgraft.initial_cluster_state = 'existing'` and is added with
+`pgraft.add_node()` on the leader.
+
 1. **Prepare the new node:**
 ```bash
-# Create data directory
-mkdir -p /data/node4
-
-# Initialize database
+mkdir -p /data/node4 /data/raft4
+chmod 700 /data/raft4
 /usr/local/pgsql.17/bin/initdb -D /data/node4
-
-# Configure postgresql.conf
-# (similar to other nodes but with node_id=4, port=5436)
 ```
 
-2. **Start the new node:**
+Configure `/data/node4/postgresql.conf` like the other nodes, with
+`port = 5436` and:
+
+```ini
+pgraft.name = 'node4'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003,node4=http://127.0.0.1:7004'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7004'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7004'
+pgraft.listen_client_urls = 'http://127.0.0.1:2374'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2374'
+pgraft.initial_cluster_state = 'existing'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft4'
+```
+
+The new member is appended to the end of `pgraft.initial_cluster`, so
+its raft ID is 4 and the existing members keep theirs.
+
+2. **Add it on the leader**, giving its raft ID, host and raft peer port
+(7004, not the PostgreSQL port 5436):
+```sql
+-- Connect to the leader (check with SELECT pgraft.is_leader();)
+SELECT pgraft.add_node(4, '127.0.0.1', 7004);
+```
+
+3. **Start the new node and create the extension:**
 ```bash
 /usr/local/pgsql.17/bin/pg_ctl -D /data/node4 -l /data/node4/logfile start
+psql -h 127.0.0.1 -p 5436 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+psql -h 127.0.0.1 -p 5436 -U postgres -c "SELECT * FROM pgraft.get_nodes();"
 ```
 
-3. **Add to cluster:**
-```sql
--- Connect to any existing node
-psql -h 127.0.0.1 -p 5433 -U postgres
-
--- Add the new node
-SELECT pgraft.add_node(4, '127.0.0.1', 5436);
-
--- Verify
-SELECT * FROM pgraft.get_nodes();
-```
+4. **Keep the configuration consistent:** append
+`node4=http://127.0.0.1:7004` to `pgraft.initial_cluster` on nodes 1
+to 3 as well.
 
 ### Removing a Node
 
 ```sql
--- Connect to any node
-psql -h 127.0.0.1 -p 5433 -U postgres
-
+-- Connect to the leader
 -- Remove the node
 SELECT pgraft.remove_node(4);
 
@@ -629,22 +606,23 @@ grep shared_preload_libraries /data/node1/postgresql.conf
 
 #### 3. Network Connectivity Issues
 
-**Symptoms:**
-```
-pgraft: WARNING - Failed to connect to peer 2 at 127.0.0.1:5434
-```
+**Symptoms:** no leader is elected, and the server log shows pgraft
+failing to reach a peer.
 
 **Solutions:**
 ```bash
-# Test network connectivity
-telnet 127.0.0.1 5434
+# Test connectivity to node 2's raft peer port (not its PostgreSQL port)
+nc -zv 127.0.0.1 7002
 
 # Check firewall
 sudo iptables -L
 
-# Verify port configuration
-netstat -tlnp | grep 543
+# Check that each node's raft peer listener is up
+netstat -tln | grep 700
 ```
+
+Also check that `pgraft.initial_cluster` and
+`pgraft.initial_cluster_token` are identical on every node.
 
 #### 4. Split-Brain Scenario
 

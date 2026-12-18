@@ -245,13 +245,11 @@ cd examples
 ### Manual Testing
 
 ```sql
--- Test basic functionality
-SELECT pgraft.test();
-SELECT pgraft.init();
+-- On a server started with shared_preload_libraries = 'pgraft'
+-- and the pgraft.* settings from the Quick Start
+SELECT pgraft.get_worker_state();
 SELECT pgraft.is_leader();
-
--- Test cluster operations
-SELECT pgraft.add_node(2, '127.0.0.1', 7002);
+SELECT * FROM pgraft.get_nodes();
 SELECT * FROM pgraft.get_cluster_status();
 ```
 

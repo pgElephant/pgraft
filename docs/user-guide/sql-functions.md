@@ -43,36 +43,44 @@ Maps Raft log index to PostgreSQL operation for debugging/recovery.
 ## Cluster Management Functions
 
 ### `pgraft.init()`
-Initialize pgraft using GUC variables from `postgresql.conf`.
+Kept for compatibility. It does **not** start or configure raft: raft
+runs only in the pgraft background worker, which starts with the server
+when pgraft is in `shared_preload_libraries`, and takes its initial
+members from `pgraft.initial_cluster`. The function only reports
+whether the worker has initialized raft.
 
 ```sql
 SELECT pgraft.init();
 ```
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `boolean`
 
-!!! warning "Deprecated"
-    This function is deprecated. The extension now auto-initializes from `postgresql.conf` settings when loaded via `shared_preload_libraries`.
+Do not call it as part of setting up a cluster.
 
 ---
 
 ### `pgraft.add_node(node_id integer, address text, port integer)`
-Add a node to the Raft cluster.
+Add a member to a cluster that is already running. The initial members
+are not added this way; they come from `pgraft.initial_cluster`.
 
 ```sql
 -- Must be called on the leader
-SELECT pgraft.add_node(2, '192.168.1.102', 7002);
+SELECT pgraft.add_node(4, '192.168.1.104', 7001);
 ```
 
 **Parameters:**
-- `node_id` - Unique node identifier
-- `address` - IP address or hostname
-- `port` - Raft communication port
+- `node_id` - The new member's raft ID: its position in its own `pgraft.initial_cluster`
+- `address` - Host of the new member's raft peer listener
+- `port` - The new member's raft peer port (not its PostgreSQL port)
 
 **Returns:** `boolean` - `true` on success
 
+The new member must be started with `pgraft.initial_cluster_state =
+'existing'`; see
+[Adding a Node](cluster-operations.md#adding-a-node).
+
 !!! note "Leader Only"
-    This function must be called on the leader node. It automatically replicates to all cluster members.
+    This function must be called on the leader node. The change is replicated to all cluster members, and the function waits until it has been committed. Make one membership change at a time.
 
 ---
 
@@ -86,7 +94,7 @@ SELECT pgraft.remove_node(3);
 **Returns:** `boolean` - `true` on success
 
 !!! warning "Leader Only"
-    Must be called on the leader node.
+    Must be called on the leader node. Like `add_node`, it waits until the change has been committed.
 
 ---
 
@@ -642,7 +650,7 @@ SELECT * FROM pgraft.log_get_stats();
 
 | Category             | Functions                                                              |
 |----------------------|------------------------------------------------------------------------|
-| Cluster Management   | `pgraft.init`, `pgraft.add_node`, `pgraft.remove_node`                 |
+| Cluster Management   | `pgraft.add_node`, `pgraft.remove_node` (`pgraft.init` is compatibility only) |
 | Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
 | Log Replication      | `pgraft.log_*` functions                                               |
 | Key-Value Store      | `pgraft.kv_*` functions                                                |
@@ -662,7 +670,7 @@ SELECT * FROM pgraft.log_get_stats();
 DO $$
 BEGIN
     IF pgraft.is_leader() THEN
-        PERFORM pgraft.add_node(4, '192.168.1.104', 7004);
+        PERFORM pgraft.add_node(4, '192.168.1.104', 7001);
         RAISE NOTICE 'Node added successfully';
     ELSE
         RAISE EXCEPTION 'Must run on leader node';

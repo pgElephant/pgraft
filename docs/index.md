@@ -37,14 +37,26 @@
 - **Background Worker Architecture**: PostgreSQL C background worker drives Raft ticks and state transitions
 - **Persistent Storage**: HardState, log entries, and snapshots survive crashes and restarts
 - **Production-Ready Quality**: 0 compilation errors/warnings, 100% PostgreSQL C standards compliant, and comprehensive test coverage
-- **Observability**: Built-in monitoring functions, Prometheus metrics, and detailed logging
-- **Secure by Design**: Follows PostgreSQL security best practices; supports SSL/TLS and role-based access
+- **Observability**: Built-in monitoring functions and views, and detailed logging to the server log
+- **Access Control**: Read-only functions and views are available to all roles; functions that change state are revoked from PUBLIC and can be granted to chosen roles
 - **Comprehensive Documentation**: Complete documentation with examples, tutorials, and operational guides
 
 ## Quick Example
 
+Every node lists the same members in `postgresql.conf`; raft starts
+with the server and the nodes elect a leader on their own:
+
+```ini
+shared_preload_libraries = 'pgraft'
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://node1.example.com:7001,node2=http://node2.example.com:7001,node3=http://node3.example.com:7001'
+pgraft.listen_peer_urls = 'http://node1.example.com:7001'
+pgraft.initial_cluster_token = 'my-cluster'
+pgraft.data_dir = '/var/lib/pgraft'
+```
+
 ```sql
--- Create extension (automatically initializes from postgresql.conf settings)
+-- Install the SQL interface (does not start or configure raft)
 CREATE EXTENSION pgraft;
 
 -- Check cluster status
@@ -53,10 +65,6 @@ SELECT * FROM pgraft.get_cluster_status();
 -- Check if current node is leader
 SELECT pgraft.is_leader();
 
--- If leader, add other nodes to the cluster
-SELECT pgraft.add_node(2, 'node2.example.com', 7002);
-SELECT pgraft.add_node(3, 'node3.example.com', 7003);
-
 -- View all cluster nodes
 SELECT * FROM pgraft.get_nodes();
 ```
@@ -64,15 +72,13 @@ SELECT * FROM pgraft.get_nodes();
 ## Architecture at a Glance
 
 ```
-PostgreSQL Background Worker (C)
-    ↓ Every 100ms
-pgraft_go_tick() [C→Go]
-    ↓
-raftNode.Tick() [etcd-io/raft]
+PostgreSQL background worker (C)
+    ↓ loads the Go raft library and starts raft from postgresql.conf
+Tick goroutine: raftNode.Tick() every 100 ms [etcd-io/raft]
     ↓
 Ready() messages
     ↓
-raftProcessingLoop() [Goroutine]
+Processing goroutine
     ↓
 Persist → Send → Apply → Advance
 ```
@@ -90,7 +96,7 @@ pgraft provides **100% split-brain protection** through:
 
 ### Automatic Replication
 
-When you add a node to the leader, it **automatically appears on ALL other nodes**. You only need to run **ONE command on the leader**. The Raft consensus protocol handles everything else.
+The initial members come from `pgraft.initial_cluster` on every node. When you later add a node to a running cluster, you run **one command on the leader** and the membership change is replicated to all other nodes by raft.
 
 ### Production Quality
 
@@ -103,7 +109,7 @@ When you add a node to the leader, it **automatically appears on ALL other nodes
 
 ## Performance
 
-- **Tick Interval**: 100ms (worker-driven)
+- **Tick Interval**: 100ms
 - **Election Timeout**: 1000ms (default, configurable)
 - **Heartbeat**: 100ms (default, configurable)
 - **Memory**: ~50MB per node

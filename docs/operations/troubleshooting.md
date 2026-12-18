@@ -19,6 +19,15 @@ Check if pgraft is in `shared_preload_libraries`:
 SHOW shared_preload_libraries;
 ```
 
+This is mandatory: raft runs only in the pgraft background worker,
+which is registered when the server starts. pgraft refuses to load
+without it. Calling `pgraft.init()` does not start raft; it only
+reports whether the worker has initialized it.
+
+If pgraft is preloaded, look in the server log for `pgraft:` messages
+from the worker. When the worker fails, PostgreSQL restarts it after
+about 60 seconds, plus the worker's own startup delay of a few seconds.
+
 ### Solution
 
 1. Add pgraft to `postgresql.conf`:
@@ -84,7 +93,7 @@ SELECT * FROM pgraft.get_cluster_status();
 1. **Cluster just started**: Leader election takes ~1 second
 2. **Network issues**: Nodes cannot communicate
 3. **No quorum**: Insufficient nodes for majority
-4. **Configuration mismatch**: Nodes have different cluster_ids
+4. **Configuration mismatch**: Nodes have different `pgraft.initial_cluster` lists (or orders), or different `pgraft.initial_cluster_token` values
 
 ### Solution
 
@@ -215,12 +224,11 @@ SHOW pgraft.listen_peer_urls;      -- Host and port must match those used in pgr
 
 ### Solution
 
-1. **Ensure node is initialized:**
-```sql
--- On the new node
-CREATE EXTENSION IF NOT EXISTS pgraft;
-SELECT pgraft.init();
-```
+1. **Ensure the node's worker is running:** the new node must be started
+with `shared_preload_libraries = 'pgraft'`,
+`pgraft.initial_cluster_state = 'existing'` and an empty
+`pgraft.data_dir`; check its server log for `pgraft:` messages.
+See [Adding a Node](../user-guide/cluster-operations.md#adding-a-node).
 
 2. **Verify network connectivity:**
 ```bash
@@ -428,11 +436,11 @@ iostat -x 1 10
 # In a 3-node cluster, isolate one node
 # On isolated node:
 psql -c "SELECT pgraft.is_leader();"  # Should be false (if it was the leader, within one election timeout)
-psql -c "SELECT pgraft.add_node(4, '127.0.0.1', 7004);"  # Should fail
+psql -c "SELECT pgraft.kv_put('partition-test', 'minority');"  # Should fail
 
 # On majority partition (2 nodes):
 psql -c "SELECT pgraft.is_leader();"  # One should be true
-psql -c "SELECT pgraft.add_node(4, '127.0.0.1', 7004);"  # Should succeed
+psql -c "SELECT pgraft.kv_put('partition-test', 'majority');"  # Should succeed on the leader
 ```
 
 2. **Monitor term numbers:**

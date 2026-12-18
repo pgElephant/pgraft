@@ -199,11 +199,11 @@ You can verify split-brain protection yourself:
 
 # On Node 1 or 2 (majority partition):
 psql -c "SELECT pgraft.is_leader();"  # One returns true
-psql -c "SELECT pgraft.add_node(4, '127.0.0.1', 7004);"  # Works!
+psql -c "SELECT pgraft.kv_put('partition-test', 'majority');"  # Works on the leader
 
 # On Node 3 (minority):
 psql -c "SELECT pgraft.is_leader();"  # Returns false
-psql -c "SELECT pgraft.add_node(4, '127.0.0.1', 7004);"  # Fails!
+psql -c "SELECT pgraft.kv_put('partition-test', 'minority');"  # Fails: not the leader
 ```
 
 ### Test 2: Leader in Minority
