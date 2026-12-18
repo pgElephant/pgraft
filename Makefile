@@ -70,11 +70,15 @@ else
     GO_LDFLAGS = '-w -s'
 endif
 
-# Build Go Raft library with platform-specific flags
-$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod
-	cd src && go mod tidy
+# Build Go Raft library with platform-specific flags.  -mod=readonly makes
+# the build use src/go.mod and src/go.sum exactly as committed: it never
+# rewrites them and fails instead of silently resolving new versions.  The
+# modules themselves come from the Go module cache, or from GOPROXY when the
+# cache is empty; for an offline build, run "cd src && go mod download"
+# beforehand while network access is available.
+$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod src/go.sum
 	cd src && CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -fPIC" CGO_LDFLAGS="-shared -fPIC" \
-		go build -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
+		go build -mod=readonly -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
 
 # Dependencies
 $(OBJS): $(GO_RAFT_LIB)
@@ -103,9 +107,4 @@ else
     CFLAGS += -O2 -DNDEBUG
 endif
 
-# Test target
-test: all
-	@echo "Running pgraft tests..."
-	@echo "Tests would go here"
-
-.PHONY: clean install test
+.PHONY: clean clean-extra install install-go-lib
