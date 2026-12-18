@@ -39,6 +39,8 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.get_worker_state()` | `PUBLIC` |
 | `pgraft.get_version()` | `PUBLIC` |
 | `pgraft.get_queue_status()` | `PUBLIC` |
+| `pgraft.get_command_status()` | `PUBLIC` |
+| `pgraft.get_apply_queue_stats()` | `PUBLIC` |
 | `pgraft.get_applied_index()` | `PUBLIC` |
 | `pgraft.log_get_entry(bigint)` | `PUBLIC` |
 | `pgraft.log_get_stats()` | `PUBLIC` |
@@ -65,15 +67,9 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_reset()` | superuser, or granted roles |
 | `pgraft.record_applied_index(bigint)` | superuser, or granted roles |
 
-**Views.** `SELECT` is granted to `PUBLIC` on the 13 etcd-compatible
-views (`member_list`, `member_list_legacy`, `member_details`,
-`endpoint_status`, `endpoint_health`, `endpoint_hashkv`,
-`cluster_health`, `cluster_info`, `alarm_list`, `auth_status`,
-`kv_status`, `watch_status`, `snapshot_status`). The cluster state views
-(`cluster_state`, `cluster_overview`, `worker_status`, `nodes`,
-`log_status`, `kv_store_status`) and the tables (`kv`,
-`applied_entries`, `log_index_mapping`) have no grants and are readable
-only by their owner and superusers unless you grant `SELECT`.
+**Views.** `SELECT` is granted to `PUBLIC` on every view. The views
+only call functions that `PUBLIC` can already execute, so this exposes
+nothing more. pgraft creates no tables.
 
 ---
 
@@ -617,10 +613,53 @@ SELECT * FROM pgraft.get_queue_status();
 
 ---
 
+### `pgraft.get_command_status()`
+Commands waiting in the background worker's queue and the ones it
+processed most recently, with their outcome. Also available as the view
+`pgraft.command_status`.
+
+```sql
+SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
+```
+
+**Returns TABLE:**
+
+| Column        | Type    | Description |
+|---------------|---------|-------------|
+| command_id    | bigint  | Unique id of the command |
+| command_type  | text    | `add_node`, `remove_node`, `kv_put`, `kv_delete`, ... |
+| status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
+| queued        | boolean | `true` while the command is still waiting in the queue |
+| node_id       | integer | Node, for membership commands |
+| key           | text    | Key, for key/value commands |
+| client_id     | text    | Id named in the warning when `kv_put`, `kv_delete`, `add_node` or `remove_node` returns `NULL` |
+| error_message | text    | Why the command failed |
+
+---
+
+### `pgraft.get_apply_queue_stats()`
+Health of the path that applies committed raft entries on this node.
+Counters are since server start. Also available as the view
+`pgraft.apply_queue_status`.
+
+```sql
+SELECT queue_depth, retry_index, retry_attempts FROM pgraft.apply_queue_status;
+```
+
+**Returns:** one row with `queue_depth`, `queue_capacity`,
+`entries_enqueued`, `entries_dequeued`, `dropped_queue_full`,
+`dropped_too_large`, `dropped_no_worker`, `entries_rejected`,
+`last_applied_index`, `retry_index`, `retry_attempts` and
+`command_queue_depth`. `retry_index` is the entry the worker is retrying
+after a failure (`NULL` if none); no later entry is applied until it
+succeeds.
+
+---
+
 ## Views
 
-Every view lives in the `pgraft` schema. Only the etcd-compatible views
-are readable by `PUBLIC`; see [Privileges](#privileges).
+Every view lives in the `pgraft` schema and is readable by `PUBLIC`; see
+[Privileges](#privileges).
 
 ### etcd-compatible
 
@@ -634,14 +673,7 @@ against etcd needs little or no translation.
 | `pgraft.member_details` | per-member detail: id, name, peer and client URLs, leader and learner flags |
 | `pgraft.endpoint_status` | `etcdctl endpoint status` |
 | `pgraft.endpoint_health` | `etcdctl endpoint health` |
-| `pgraft.endpoint_hashkv` | `etcdctl endpoint hashkv` |
-| `pgraft.cluster_health` | `etcdctl cluster-health` |
 | `pgraft.cluster_info` | cluster identity, member count and current leader |
-| `pgraft.alarm_list` | `etcdctl alarm list` |
-| `pgraft.auth_status` | `etcdctl auth status` |
-| `pgraft.kv_status` | a one-row key/value summary |
-| `pgraft.watch_status` | watcher summary |
-| `pgraft.snapshot_status` | snapshot summary |
 
 ```sql
 SELECT * FROM pgraft.member_list;
@@ -671,6 +703,8 @@ a single row rather than a function call.
 | `pgraft.nodes` | `pgraft.get_nodes()` plus the current term and state |
 | `pgraft.log_status` | log size and the commit/applied indexes |
 | `pgraft.kv_store_status` | key/value store health, derived from `pgraft.kv_get_stats()` |
+| `pgraft.command_status` | `pgraft.get_command_status()`: queued commands and the outcome of recent ones |
+| `pgraft.apply_queue_status` | `pgraft.get_apply_queue_stats()`: health of the path that applies committed entries |
 
 ```sql
 -- Is this node healthy and following a leader?
@@ -680,9 +714,12 @@ SELECT worker_state, is_running FROM pgraft.worker_status;
 SELECT * FROM pgraft.cluster_overview;
 ```
 
-!!! note "`pgraft.nodes` and `pgraft.kv_status`"
-    `pgraft.nodes` is a view; `pgraft.kv_status` is the etcd-style summary,
-    while the key/value store's own health view is `pgraft.kv_store_status`.
+!!! note "Removed in 2.0"
+    The 1.0 views `endpoint_hashkv`, `cluster_health`, `alarm_list`,
+    `auth_status`, `kv_status`, `watch_status` and `snapshot_status`
+    reported fixed values rather than the cluster's real state, and are
+    gone. Use `pgraft.endpoint_health`, `pgraft.kv_store_status` and
+    `pgraft.apply_queue_status` instead.
 
 ---
 
