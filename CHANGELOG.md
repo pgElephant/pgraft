@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Polling the cluster member list no longer logs the full list and every member
+  at INFO on every poll. The returned JSON is unchanged.
 - Raft `CheckQuorum` is enabled.  A leader that cannot hear from a majority
   within an election timeout steps down, instead of reporting itself as
   leader indefinitely while isolated.

@@ -884,12 +884,9 @@ func pgraft_go_get_nodes() *C.char {
 	initialClusterMutex.RLock()
 	defer initialClusterMutex.RUnlock()
 
-	if initialClusterMembers == nil || len(initialClusterMembers) == 0 {
-		logInfo("pgraft_go_get_nodes called but initialClusterMembers is empty")
+	if len(initialClusterMembers) == 0 {
 		return C.CString("[]")
 	}
-
-	logInfo("pgraft_go_get_nodes called - initialClusterMembers size: %d", len(initialClusterMembers))
 
 	// Work out which nodes are active.  A node missing from activeNodes is one
 	// this node has no way of observing, and is reported as unknown (null).
@@ -933,39 +930,33 @@ func pgraft_go_get_nodes() *C.char {
 	}
 	raftMutex.RUnlock()
 
-	nodesList := make([]map[string]interface{}, 0, len(initialClusterMembers))
-	// Convert cluster members array to node list with IDs
-	// Array is already ordered - just iterate directly
-	for i, member := range initialClusterMembers {
-		nodeID := uint64(i + 1) // IDs start from 1
-
-		// nil is marshalled as JSON null.  The leader hears from every
-		// member, so a member it has no record of is simply not active.
-		var isActive interface{}
-		if active, known := activeNodes[nodeID]; known {
-			isActive = active
-		} else if isLeader {
-			isActive = false
-		}
-
-		logInfo("adding node to list: name=%s, id=%d, address=%s, active=%v", member.name, nodeID, member.addr, isActive)
-		nodeInfo := map[string]interface{}{
-			"id":      nodeID,
-			"name":    member.name,
-			"address": member.addr,
-			"active":  isActive,
-		}
-		nodesList = append(nodesList, nodeInfo)
-	}
-
-	jsonData, err := json.Marshal(nodesList)
+	jsonData, err := marshalNodeList(initialClusterMembers, activeNodes, isLeader)
 	if err != nil {
 		logError("failed to marshal nodes: %v", err)
 		return C.CString("{\"error\": \"failed to marshal nodes\"}")
 	}
 
-	logInfo("pgraft_go_get_nodes returning: %s", string(jsonData))
 	return C.CString(string(jsonData))
+}
+
+func marshalNodeList(members []clusterMember, activity map[uint64]bool, isLeader bool) ([]byte, error) {
+	// Keep the same field order as the old JSON map encoding.
+	type memberJSON struct {
+		Active  *bool  `json:"active"`
+		Address string `json:"address"`
+		ID      uint64 `json:"id"`
+		Name    string `json:"name"`
+	}
+	rows := make([]memberJSON, len(members))
+	for i, member := range members {
+		id := uint64(i + 1)
+		rows[i] = memberJSON{Address: member.addr, ID: id, Name: member.name}
+		// A missing observation means inactive on a leader, unknown on a follower.
+		if active, known := activity[id]; known || isLeader {
+			rows[i].Active = &active
+		}
+	}
+	return json.Marshal(rows)
 }
 
 //export cleanup_pgraft
