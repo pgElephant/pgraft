@@ -24,6 +24,7 @@ work=$(mktemp -d)
 psql() { "$bindir/psql" -X -v ON_ERROR_STOP=1 -q "$@"; }
 
 cp "$EXTDIR/pgraft.control" "$work/pgraft.control"
+# shellcheck disable=SC2329  # run by the EXIT trap
 restore() { $SUDO cp "$work/pgraft.control" "$EXTDIR/pgraft.control"; rm -rf "$work"; }
 trap restore EXIT
 

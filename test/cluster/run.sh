@@ -1,4 +1,6 @@
 #!/bin/bash
+# pass always succeeds, so "check && pass ... || fail ..." is safe.
+# shellcheck disable=SC2015
 #
 # Cluster test: three PostgreSQL servers on this host, each running pgraft,
 # exercised through SQL only.
@@ -118,7 +120,8 @@ start_node() {
 # stop_node NODE: a fast shutdown must finish well within the timeout; a
 # worker that ignores the request would hold it up.
 stop_node() {
-    local t0=$(date +%s)
+    local t0
+    t0=$(date +%s)
     if ! "$bindir/pg_ctl" -D "$(datadir "$1")" -m fast -w -t 30 stop >/dev/null; then
         fail "node$1 did not shut down within 30s"
         "$bindir/pg_ctl" -D "$(datadir "$1")" -m immediate stop >/dev/null 2>&1
@@ -127,6 +130,7 @@ stop_node() {
     log "      node$1 stopped in $(( $(date +%s) - t0 ))s"
 }
 
+# shellcheck disable=SC2329  # run by the EXIT trap
 cleanup() {
     local n
     # "${started[@]}" alone fails under set -u in bash 3 when it is empty.
@@ -158,8 +162,10 @@ agreed_leader() {
     return 1
 }
 
+# shellcheck disable=SC2329  # called through wait_for
 kv_is()    { [ "$(q "$1" "SELECT pgraft.kv_get('$2')")" = "$3" ]; }
 kv_count() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k WHERE k LIKE '$2%'"; }
+# shellcheck disable=SC2329  # called through wait_for
 kv_count_is() { [ "$(kv_count "$1" "$2")" = "$3" ]; }
 members_are() { [ "$(q "$1" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)")" = "$2" ]; }
 
