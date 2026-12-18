@@ -485,3 +485,90 @@ pgraft_core_get_shared_memory(void)
 
 	return g_cluster;
 }
+
+/*
+ * Only key/value commands set kv_client_id; in other commands the field may
+ * still hold whatever an earlier command left in the reused queue slot.
+ */
+#define PGRAFT_IS_KV_COMMAND(c) \
+	((c)->type == COMMAND_KV_PUT || (c)->type == COMMAND_KV_DELETE)
+
+/*
+ * Find the most recent command whose kv_client_id is client_id, looking at
+ * both the pending queue and the status buffer.  Copies it to *cmd and
+ * returns true if found.
+ */
+bool
+pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	int			found = -1;
+	bool		in_status = false;
+	int64_t		best_id = -1;
+	int			i;
+
+	if (client_id == NULL || client_id[0] == '\0')
+		return false;
+
+	SpinLockAcquire(&state->mutex);
+
+	for (i = 0; i < state->status_count; i++)
+	{
+		int			idx = (state->status_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->status_commands[idx];
+
+		if (PGRAFT_IS_KV_COMMAND(c) && c->timestamp > best_id &&
+			strcmp(c->kv_client_id, client_id) == 0)
+		{
+			best_id = c->timestamp;
+			found = idx;
+			in_status = true;
+		}
+	}
+	for (i = 0; i < state->command_count; i++)
+	{
+		int			idx = (state->command_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->commands[idx];
+
+		if (PGRAFT_IS_KV_COMMAND(c) && c->timestamp > best_id &&
+			strcmp(c->kv_client_id, client_id) == 0)
+		{
+			best_id = c->timestamp;
+			found = idx;
+			in_status = false;
+		}
+	}
+	if (found >= 0)
+		*cmd = in_status ? state->status_commands[found] : state->commands[found];
+
+	SpinLockRelease(&state->mutex);
+
+	return found >= 0;
+}
+
+/*
+ * Record that the raft entry proposed for client_id has been applied here.
+ * Called by the background worker after applying a key/value entry; on nodes
+ * other than the one that queued the command there is simply no match.
+ */
+void
+pgraft_mark_command_applied(const char *client_id)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	int			i;
+
+	if (client_id == NULL || client_id[0] == '\0')
+		return;
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count; i++)
+	{
+		int			idx = (state->status_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->status_commands[idx];
+
+		if (PGRAFT_IS_KV_COMMAND(c) && c->status != COMMAND_STATUS_FAILED &&
+			strcmp(c->kv_client_id, client_id) == 0)
+			c->status = COMMAND_STATUS_APPLIED;
+	}
+	SpinLockRelease(&state->mutex);
+}

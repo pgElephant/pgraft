@@ -35,8 +35,9 @@ typedef enum
 {
 	COMMAND_STATUS_PENDING = 0,
 	COMMAND_STATUS_PROCESSING = 1,
-	COMMAND_STATUS_COMPLETED = 2,
-	COMMAND_STATUS_FAILED = 3
+	COMMAND_STATUS_COMPLETED = 2,	/* handed to raft (proposed) */
+	COMMAND_STATUS_FAILED = 3,
+	COMMAND_STATUS_APPLIED = 4		/* committed and applied on this node */
 }			COMMAND_STATUS;
 
 /* Command structure with status tracking */
@@ -202,6 +203,15 @@ bool		pgraft_add_command_to_status(pgraft_command_t *cmd);
 bool		pgraft_get_command_status(int64_t timestamp, pgraft_command_t *status_cmd);
 bool		pgraft_update_command_status(int64_t timestamp, COMMAND_STATUS status, const char *error_message);
 bool		pgraft_remove_completed_commands(void);
+
+/*
+ * Look up the most recent queued or processed command carrying the given
+ * client id (pending commands included), and mark processed commands with a
+ * client id as applied once their raft entry has been applied locally.
+ * Implemented in pgraft_core.c.
+ */
+bool		pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd);
+void		pgraft_mark_command_applied(const char *client_id);
 
 /* Apply queue functions (for Raft log replication) */
 bool		pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);

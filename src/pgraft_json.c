@@ -430,6 +430,33 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
 }
 
 /*
+ * Return a palloc'd copy of the string member "field" of the JSON object in
+ * json_data, or NULL if it is missing or not a string.
+ */
+char *
+pgraft_json_get_string_field(const char *json_data, const char *field)
+{
+	json_object *json_obj;
+	json_object *val;
+	char	   *result = NULL;
+
+	if (json_data == NULL || field == NULL)
+		return NULL;
+
+	json_obj = json_tokener_parse(json_data);
+	if (json_obj == NULL)
+		return NULL;
+
+	if (json_object_is_type(json_obj, json_type_object) &&
+		json_object_object_get_ex(json_obj, field, &val) &&
+		json_object_is_type(val, json_type_string))
+		result = pstrdup(json_object_get_string(val));
+
+	json_object_put(json_obj);
+	return result;
+}
+
+/*
  * Create KV stats JSON using json-c library
  */
 int
