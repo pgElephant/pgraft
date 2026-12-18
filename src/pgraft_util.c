@@ -32,7 +32,8 @@ pgraft_quote_literal(const char *rawstr)
  * Add command to queue (called by SQL functions)
  */
 bool
-pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port, const char *cluster_id)
+pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port,
+					 const char *cluster_id, const char *client_id)
 {
 	pgraft_worker_state_t *state;
 	pgraft_command_t *cmd;
@@ -75,6 +76,14 @@ pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int po
 		cmd->cluster_id[sizeof(cmd->cluster_id) - 1] = '\0';
 	} else {
 		cmd->cluster_id[0] = '\0';
+	}
+
+	/* Lets the caller find the outcome; see pgraft_find_command_by_client_id */
+	if (client_id) {
+		strncpy(cmd->kv_client_id, client_id, sizeof(cmd->kv_client_id) - 1);
+		cmd->kv_client_id[sizeof(cmd->kv_client_id) - 1] = '\0';
+	} else {
+		cmd->kv_client_id[0] = '\0';
 	}
 
 	/* Initialize status tracking (unique, collision-free command id) */

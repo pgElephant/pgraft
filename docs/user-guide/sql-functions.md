@@ -146,14 +146,18 @@ SELECT pgraft.add_node(4, '192.168.1.104', 7001);
 - `address` - Host of the new member's raft peer listener
 - `port` - The new member's raft peer port (not its PostgreSQL port)
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `boolean` - `true` once the change has been applied, `false`
+if it failed (a warning gives the reason), or `NULL` if no outcome was
+reported within 30 seconds; the change may still take effect, and
+`pgraft.command_status` shows it. Adding a node that is already a member
+returns `true`, so the call can be retried.
 
 The new member must be started with `pgraft.initial_cluster_state =
 'existing'`; see
 [Adding a Node](cluster-operations.md#adding-a-node).
 
 !!! note "Leader Only"
-    This function must be called on the leader node. The change is replicated to all cluster members, and the function waits until it has been committed. Make one membership change at a time.
+    This function must be called on the leader node. The background worker proposes the change, which is replicated to all cluster members, and the function waits until it has been applied. On any other node it raises an error that names the current leader. Make one membership change at a time.
 
 ---
 
@@ -164,10 +168,11 @@ Remove a node from the Raft cluster.
 SELECT pgraft.remove_node(3);
 ```
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `boolean` - as for `add_node`. Removing a node that is not a
+member returns `true`.
 
 !!! warning "Leader Only"
-    Must be called on the leader node. Like `add_node`, it waits until the change has been committed.
+    Must be called on the leader node. Like `add_node`, it waits until the change has been applied.
 
 ---
 
