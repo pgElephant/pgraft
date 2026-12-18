@@ -80,38 +80,17 @@ DROP FUNCTION IF EXISTS pgraft_kv_delete_local(text);
 DROP FUNCTION IF EXISTS pgraft_get_applied_index();
 DROP FUNCTION IF EXISTS pgraft_record_applied_index(bigint);
 
--- ============================================================================
--- Raft Replication Tables (for 100% Raft-based replication)
--- ============================================================================
+-- 1.0 created three tables that pgraft never reads or writes.  2.0.0 does
+-- not have them, so drop them (without CASCADE: anything of yours that
+-- depends on them stops the upgrade).
+DROP TABLE IF EXISTS pgraft.log_index_mapping;
+DROP TABLE IF EXISTS pgraft.applied_entries;
+DROP TABLE IF EXISTS pgraft.kv;
 
--- Key-value store (etcd-compatible)
--- This table stores data replicated via Raft
-CREATE TABLE IF NOT EXISTS pgraft.kv (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    version BIGINT NOT NULL DEFAULT 1,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
-
--- Applied Raft log entries tracking
--- Tracks which entries have been applied to PostgreSQL
-CREATE TABLE IF NOT EXISTS pgraft.applied_entries (
-    raft_index BIGINT PRIMARY KEY,
-    raft_term BIGINT NOT NULL,
-    entry_type INTEGER NOT NULL,
-    applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
-
--- Index mapping: Raft index → PostgreSQL operation
--- Useful for debugging and crash recovery
-CREATE TABLE IF NOT EXISTS pgraft.log_index_mapping (
-    raft_index BIGINT PRIMARY KEY,
-    operation_type TEXT NOT NULL,
-    target_table TEXT,
-    operation_data JSONB,
-    applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
+-- In 2.0.0 the pgraft schema is named in pgraft.control and created by
+-- CREATE EXTENSION, so it is not a member of the extension.  1.0 created it
+-- from its script, which made it one; release it so both paths agree.
+ALTER EXTENSION pgraft DROP SCHEMA pgraft;
 
 -- ============================================================================
 -- Core Raft Functions
@@ -664,5 +643,18 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_stats() TO PUBLIC;
 
--- Reset search path
-SET search_path = public;
+-- Every view is readable by everyone.  The views only call the functions
+-- granted above, so this exposes nothing those functions do not.
+GRANT SELECT ON pgraft.kv_store_status TO PUBLIC;
+GRANT SELECT ON pgraft.cluster_state TO PUBLIC;
+GRANT SELECT ON pgraft.worker_status TO PUBLIC;
+GRANT SELECT ON pgraft.cluster_overview TO PUBLIC;
+GRANT SELECT ON pgraft.nodes TO PUBLIC;
+GRANT SELECT ON pgraft.log_status TO PUBLIC;
+GRANT SELECT ON pgraft.member_list TO PUBLIC;
+GRANT SELECT ON pgraft.member_list_legacy TO PUBLIC;
+GRANT SELECT ON pgraft.endpoint_status TO PUBLIC;
+GRANT SELECT ON pgraft.endpoint_health TO PUBLIC;
+GRANT SELECT ON pgraft.cluster_info TO PUBLIC;
+GRANT SELECT ON pgraft.member_details TO PUBLIC;
+
