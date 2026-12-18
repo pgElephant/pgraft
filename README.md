@@ -189,7 +189,7 @@ Install the new files, then update the extension in each database and restart
 the server so the C and Go libraries are reloaded together:
 
 ```sql
-ALTER EXTENSION pgraft UPDATE TO '2.0.0';
+ALTER EXTENSION pgraft UPDATE TO '2.0';
 ```
 
 Two things change, and both need attention before you upgrade.
@@ -208,7 +208,7 @@ edit a caller needs.
 are no longer executable by `PUBLIC`. Grant them explicitly to the roles that
 need them.
 
-The [changelog](CHANGELOG.md) lists every change in 2.0.0.
+The [changelog](CHANGELOG.md) lists every change in release 2.0.0 (extension version 2.0).
 
 ---
 

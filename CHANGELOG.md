@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Correctness and security release, with one breaking change: every SQL object
 moves into the `pgraft` schema.  Upgrading is
-`ALTER EXTENSION pgraft UPDATE TO '2.0.0'` followed by a restart (the C and Go
+`ALTER EXTENSION pgraft UPDATE TO '2.0'` followed by a restart (the C and Go
 libraries must be reloaded together), but callers have to be updated too.
 
 ### Changed - SQL namespace (breaking)

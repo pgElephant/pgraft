@@ -1346,7 +1346,7 @@ func cleanup_pgraft() {
 
 // pgraftVersion must match PGRAFT_VERSION in pgraft.c; pgraft_go_check_version()
 // compares the two at load time and warns on a mismatch.
-const pgraftVersion = "2.0.0"
+const pgraftVersion = "2.0"
 
 //export pgraft_go_version
 func pgraft_go_version() *C.char {
