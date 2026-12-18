@@ -133,6 +133,19 @@ typedef struct
 	pg_atomic_uint64 apply_dropped_size;	/* discarded: payload too large */
 	pg_atomic_uint64 apply_dropped_detached;	/* discarded: no consumer yet */
 	pg_atomic_uint64 last_applied_index;	/* last Raft index applied here */
+
+	/*
+	 * Apply health, written only by the background worker and read without
+	 * a lock by pgraft.get_apply_queue_stats().  The producer's
+	 * apply_dropped_full and apply_dropped_size are moved into the *_total
+	 * counters when the worker reports them, so the totals plus the live
+	 * counters give every drop since startup.
+	 */
+	pg_atomic_uint64 apply_dropped_full_total;
+	pg_atomic_uint64 apply_dropped_size_total;
+	pg_atomic_uint64 apply_rejected_total;	/* entries rejected on apply */
+	pg_atomic_uint64 apply_retry_index; /* entry being retried, or 0 */
+	pg_atomic_uint64 apply_retry_attempts;	/* failed attempts on it so far */
 }			pgraft_worker_state_t;
 
 /* Maximum cluster members tracked in shared memory */
@@ -231,6 +244,16 @@ void		pgraft_apply_queue_attach(pgraft_worker_state_t *state);
 
 /* Drain and report producer-side drop counters (worker context only). */
 void		pgraft_apply_queue_report_drops(void);
+
+/*
+ * Wait events for the worker's main loop and for a backend waiting for a
+ * key/value write to be applied.  On PostgreSQL 17 and later these are
+ * custom events ("PgraftWorkerMain", "PgraftKvApply") shown in
+ * pg_stat_activity; before that they are plain PG_WAIT_EXTENSION.
+ * Implemented in pgraft.c.
+ */
+uint32		pgraft_wait_event_worker_main(void);
+uint32		pgraft_wait_event_kv_apply(void);
 
 /* Update cluster state from Go layer */
 void		pgraft_update_shared_memory_from_go(void);

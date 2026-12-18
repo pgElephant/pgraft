@@ -42,6 +42,8 @@ PG_FUNCTION_INFO_V1(pgraft_get_term);
 PG_FUNCTION_INFO_V1(pgraft_is_leader);
 PG_FUNCTION_INFO_V1(pgraft_get_worker_state);
 PG_FUNCTION_INFO_V1(pgraft_get_queue_status);
+PG_FUNCTION_INFO_V1(pgraft_get_command_status_sql);
+PG_FUNCTION_INFO_V1(pgraft_get_apply_queue_stats);
 PG_FUNCTION_INFO_V1(pgraft_get_version);
 PG_FUNCTION_INFO_V1(pgraft_test);
 PG_FUNCTION_INFO_V1(pgraft_set_debug);
@@ -1079,4 +1081,220 @@ pgraft_get_nodes_from_raft(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_TEXT_P(cstring_to_text(nodes));
+}
+
+
+/*
+ * Text name of a command type and status, for the command status view.
+ */
+static const char *
+pgraft_command_type_name(COMMAND_TYPE type)
+{
+	switch (type)
+	{
+		case COMMAND_INIT:
+			return "init";
+		case COMMAND_ADD_NODE:
+			return "add_node";
+		case COMMAND_REMOVE_NODE:
+			return "remove_node";
+		case COMMAND_LOG_APPEND:
+			return "log_append";
+		case COMMAND_LOG_COMMIT:
+			return "log_commit";
+		case COMMAND_LOG_APPLY:
+			return "log_apply";
+		case COMMAND_SHUTDOWN:
+			return "shutdown";
+		case COMMAND_KV_PUT:
+			return "kv_put";
+		case COMMAND_KV_DELETE:
+			return "kv_delete";
+	}
+	return "unknown";
+}
+
+static const char *
+pgraft_command_status_name(COMMAND_STATUS status)
+{
+	switch (status)
+	{
+		case COMMAND_STATUS_PENDING:
+			return "pending";
+		case COMMAND_STATUS_PROCESSING:
+			return "processing";
+		case COMMAND_STATUS_COMPLETED:
+			return "proposed";
+		case COMMAND_STATUS_FAILED:
+			return "failed";
+		case COMMAND_STATUS_APPLIED:
+			return "applied";
+	}
+	return "unknown";
+}
+
+/*
+ * pgraft.get_command_status()
+ *
+ * One row per command still waiting in the worker's queue and per command
+ * the worker has recently processed (the status buffer keeps the last
+ * MAX_COMMANDS).  A backend whose kv_put or kv_delete timed out can find its
+ * command here by client_id.  Values and log data are not shown.
+ */
+Datum
+pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	MemoryContext oldcontext;
+	pgraft_worker_state_t *state;
+	pgraft_command_t *rows;
+	bool	   *queued;
+	int			nrows = 0;
+	int			i;
+
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("set-valued function called in context that cannot accept a set")));
+
+	oldcontext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	tupstore = tuplestore_begin_heap(true, false, work_mem);
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = tupstore;
+	rsinfo->setDesc = tupdesc;
+	MemoryContextSwitchTo(oldcontext);
+
+	/* Copy both rings under the lock; build the tuples after releasing it. */
+	rows = palloc(sizeof(pgraft_command_t) * MAX_COMMANDS * 2);
+	queued = palloc(sizeof(bool) * MAX_COMMANDS * 2);
+	state = pgraft_worker_get_state();
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count && i < MAX_COMMANDS; i++)
+	{
+		rows[nrows] = state->status_commands[(state->status_head + i) % MAX_COMMANDS];
+		queued[nrows++] = false;
+	}
+	for (i = 0; i < state->command_count && i < MAX_COMMANDS; i++)
+	{
+		rows[nrows] = state->commands[(state->command_head + i) % MAX_COMMANDS];
+		queued[nrows++] = true;
+	}
+	SpinLockRelease(&state->mutex);
+
+	for (i = 0; i < nrows; i++)
+	{
+		pgraft_command_t *cmd = &rows[i];
+		bool		is_kv = (cmd->type == COMMAND_KV_PUT ||
+							 cmd->type == COMMAND_KV_DELETE);
+		Datum		values[8];
+		bool		nulls[8];
+
+		memset(nulls, 0, sizeof(nulls));
+		cmd->kv_key[sizeof(cmd->kv_key) - 1] = '\0';
+		cmd->kv_client_id[sizeof(cmd->kv_client_id) - 1] = '\0';
+		cmd->error_message[sizeof(cmd->error_message) - 1] = '\0';
+
+		values[0] = Int64GetDatum(cmd->timestamp);
+		values[1] = CStringGetTextDatum(pgraft_command_type_name(cmd->type));
+		values[2] = CStringGetTextDatum(pgraft_command_status_name(cmd->status));
+		values[3] = BoolGetDatum(queued[i]);
+
+		if (cmd->type == COMMAND_ADD_NODE || cmd->type == COMMAND_REMOVE_NODE)
+			values[4] = Int32GetDatum(cmd->node_id);
+		else
+			nulls[4] = true;
+
+		if (is_kv && cmd->kv_key[0] != '\0')
+			values[5] = CStringGetTextDatum(cmd->kv_key);
+		else
+			nulls[5] = true;
+
+		if (is_kv && cmd->kv_client_id[0] != '\0')
+			values[6] = CStringGetTextDatum(cmd->kv_client_id);
+		else
+			nulls[6] = true;
+
+		if (cmd->status == COMMAND_STATUS_FAILED && cmd->error_message[0] != '\0')
+			values[7] = CStringGetTextDatum(cmd->error_message);
+		else
+			nulls[7] = true;
+
+		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+	}
+
+	pfree(rows);
+	pfree(queued);
+
+	return (Datum) 0;
+}
+
+/*
+ * pgraft.get_apply_queue_stats()
+ *
+ * Health of the path that applies committed raft entries on this node: the
+ * entries waiting in the apply queue, those the Go layer had to drop before
+ * they reached it, those rejected when applied, and the entry the worker is
+ * retrying, if any.  All counters are since server start.
+ */
+Datum
+pgraft_get_apply_queue_stats(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	pgraft_worker_state_t *state;
+	Datum		values[12];
+	bool		nulls[12];
+	uint64		written;
+	uint64		consumed;
+	uint64		retry_index;
+	int			command_depth;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	tupdesc = BlessTupleDesc(tupdesc);
+
+	state = pgraft_worker_get_state();
+	memset(nulls, 0, sizeof(nulls));
+
+	/*
+	 * Read the consumer's position first: it can only fall further behind
+	 * the producer's, so the depth computed below is never negative.
+	 */
+	consumed = pg_atomic_read_u64(&state->apply_read);
+	pg_read_barrier();
+	written = pg_atomic_read_u64(&state->apply_write);
+	retry_index = pg_atomic_read_u64(&state->apply_retry_index);
+
+	SpinLockAcquire(&state->mutex);
+	command_depth = state->command_count;
+	SpinLockRelease(&state->mutex);
+
+	values[0] = Int64GetDatum((int64) (written >= consumed ? written - consumed : 0));
+	values[1] = Int32GetDatum(MAX_APPLY_ENTRIES);
+	values[2] = Int64GetDatum((int64) written);
+	values[3] = Int64GetDatum((int64) consumed);
+	values[4] = Int64GetDatum((int64) (pg_atomic_read_u64(&state->apply_dropped_full_total) +
+									   pg_atomic_read_u64(&state->apply_dropped_full)));
+	values[5] = Int64GetDatum((int64) (pg_atomic_read_u64(&state->apply_dropped_size_total) +
+									   pg_atomic_read_u64(&state->apply_dropped_size)));
+	values[6] = Int64GetDatum((int64) pg_atomic_read_u64(&state->apply_dropped_detached));
+	values[7] = Int64GetDatum((int64) pg_atomic_read_u64(&state->apply_rejected_total));
+	values[8] = Int64GetDatum((int64) pg_atomic_read_u64(&state->last_applied_index));
+	if (retry_index != 0)
+	{
+		values[9] = Int64GetDatum((int64) retry_index);
+		values[10] = Int64GetDatum((int64) pg_atomic_read_u64(&state->apply_retry_attempts));
+	}
+	else
+	{
+		nulls[9] = true;
+		nulls[10] = true;
+	}
+	values[11] = Int32GetDatum(command_depth);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
