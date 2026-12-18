@@ -288,178 +288,6 @@ RETURNS bigint
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_term';
 
--- ============================================================================
--- etcd-compatible Views
--- ============================================================================
-
--- View that matches 'etcdctl member list' output format (with dead node detection)
-CREATE OR REPLACE VIEW pgraft.member_list AS
-SELECT 
-    (node->>'id')::text as "memberID",
-    (node->>'address')::text as "peerURLs",
-    (node->>'address')::text as "clientURLs",
-    CASE 
-        WHEN (node->>'active')::boolean = false THEN 'unavailable'
-        WHEN (node->>'id')::int = pgraft.get_leader() THEN 'leader'
-        ELSE 'follower'
-    END as "status"
-FROM json_array_elements(pgraft.get_nodes_from_raft()::json) AS node
-ORDER BY (node->>'id')::int;
-
--- Legacy view using C function (deprecated, kept for compatibility)
-CREATE OR REPLACE VIEW pgraft.member_list_legacy AS
-SELECT 
-    node_id::text as "memberID",
-    COALESCE(current_setting('listen_peer_urls', true), address || ':2380') as "peerURLs",
-    COALESCE(current_setting('listen_client_urls', true), address || ':2379') as "clientURLs",
-    CASE WHEN is_leader THEN 'leader' ELSE 'follower' END as "status"
-FROM pgraft.get_nodes()
-ORDER BY node_id;
-
--- View that matches 'etcdctl endpoint status' output format
-CREATE OR REPLACE VIEW pgraft.endpoint_status AS
-SELECT 
-    COALESCE(current_setting('listen_client_urls', true), address || ':2379') as "endpoint",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "isLeader",
-    current_term::text as "raftTerm",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "raftIndex",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "raftAppliedIndex",
-    COALESCE(current_setting('data_dir', true), '/var/lib/etcd') as "dbSize",
-    COALESCE(current_setting('log_level', true), 'info') as "leader",
-    COALESCE(current_setting('heartbeat_interval', true), '100') as "leaderIndex",
-    COALESCE(current_setting('election_timeout', true), '1000') as "uptime"
-FROM pgraft.get_nodes() n
-JOIN LATERAL (
-    SELECT current_term, leader_id
-    FROM pgraft.get_cluster_status()
-) cs ON (cs.leader_id = n.node_id OR NOT n.is_leader)
-ORDER BY node_id;
-
--- View that matches 'etcdctl endpoint health' output format
-CREATE OR REPLACE VIEW pgraft.endpoint_health AS
-SELECT 
-    address || ':' || port::text as "endpoint",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "health",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "took"
-FROM pgraft.get_nodes()
-ORDER BY node_id;
-
--- View that matches 'etcdctl cluster-health' output format
-CREATE OR REPLACE VIEW pgraft.cluster_health AS
-SELECT 
-    'cluster is healthy' as "member",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "isLeader",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "isLearner",
-    'true' as "health"
-FROM pgraft.get_nodes()
-WHERE is_leader = true
-UNION ALL
-SELECT 
-    'cluster is healthy' as "member",
-    'false' as "isLeader", 
-    'false' as "isLearner",
-    'true' as "health"
-FROM pgraft.get_nodes()
-WHERE is_leader = false;
-
--- View that provides etcd-style cluster information
-CREATE OR REPLACE VIEW pgraft.cluster_info AS
-SELECT 
-    cs.current_term::text as "clusterID",
-    cs.num_nodes::text as "memberCount", 
-    cs.leader_id::text as "leader",
-    cs.state as "raftTerm",
-    cs.messages_processed::text as "raftIndex",
-    cs.heartbeats_sent::text as "raftAppliedIndex"
-FROM pgraft.get_cluster_status() cs;
-
--- View for etcd-style key-value operations (if needed for compatibility)
-CREATE OR REPLACE VIEW pgraft.kv_status AS
-SELECT 
-    'pgraft' as "key",
-    'PostgreSQL Raft Extension' as "value",
-    '0' as "version",
-    '0' as "create_revision",
-    '0' as "mod_revision"
-WHERE pgraft.is_leader();
-
--- Additional etcd-compatible views for comprehensive compatibility
-
--- View that matches 'etcdctl endpoint hashkv' output format
-CREATE OR REPLACE VIEW pgraft.endpoint_hashkv AS
-SELECT 
-    address || ':' || port::text as "endpoint",
-    '0' as "hash",
-    '0' as "hash_revision"
-FROM pgraft.get_nodes()
-ORDER BY node_id;
-
--- View that provides etcd-style watch status
-CREATE OR REPLACE VIEW pgraft.watch_status AS
-SELECT 
-    'pgraft.watch' as "watcher_id",
-    'true' as "is_active",
-    '0' as "watch_count",
-    '0' as "watch_pending"
-WHERE pgraft.is_leader();
-
--- View that matches etcd cluster member details
-CREATE OR REPLACE VIEW pgraft.member_details AS
-SELECT 
-    node_id::text as "ID",
-    'etcd' as "Name",
-    address || ':' || port::text as "PeerURLs",
-    address || ':' || port::text as "ClientURLs",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "IsLeader",
-    CASE WHEN is_leader THEN 'true' ELSE 'false' END as "IsLearner"
-FROM pgraft.get_nodes()
-ORDER BY node_id;
-
--- View for etcd-style authentication status
-CREATE OR REPLACE VIEW pgraft.auth_status AS
-SELECT 
-    'true' as "enabled",
-    'false' as "revision"
-WHERE pgraft.is_leader();
-
--- View for etcd-style alarm list
-CREATE OR REPLACE VIEW pgraft.alarm_list AS
-SELECT 
-    'NONE' as "alarm",
-    '0' as "memberID"
-WHERE pgraft.is_leader()
-UNION ALL
-SELECT 
-    'NONE' as "alarm",
-    node_id::text as "memberID"
-FROM pgraft.get_nodes()
-WHERE NOT is_leader;
-
--- View for etcd-style snapshot status
-CREATE OR REPLACE VIEW pgraft.snapshot_status AS
-SELECT 
-    '0' as "hash",
-    '0' as "revision",
-    '0' as "total_key",
-    '0' as "total_size",
-    'true' as "version"
-WHERE pgraft.is_leader();
-
--- Grant permissions for all views
-GRANT SELECT ON pgraft.member_list TO PUBLIC;
-GRANT SELECT ON pgraft.member_list_legacy TO PUBLIC;
-GRANT SELECT ON pgraft.endpoint_status TO PUBLIC;
-GRANT SELECT ON pgraft.endpoint_health TO PUBLIC;
-GRANT SELECT ON pgraft.cluster_health TO PUBLIC;
-GRANT SELECT ON pgraft.cluster_info TO PUBLIC;
-GRANT SELECT ON pgraft.kv_status TO PUBLIC;
-GRANT SELECT ON pgraft.endpoint_hashkv TO PUBLIC;
-GRANT SELECT ON pgraft.watch_status TO PUBLIC;
-GRANT SELECT ON pgraft.member_details TO PUBLIC;
-GRANT SELECT ON pgraft.auth_status TO PUBLIC;
-GRANT SELECT ON pgraft.alarm_list TO PUBLIC;
-GRANT SELECT ON pgraft.snapshot_status TO PUBLIC;
-
 -- Command queue inspection function
 CREATE OR REPLACE FUNCTION pgraft.get_queue_status()
 RETURNS TABLE(
@@ -472,84 +300,6 @@ RETURNS TABLE(
 )
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_queue_status';
-
--- Core cluster state view (reads from shared memory)
-CREATE OR REPLACE VIEW pgraft.cluster_state AS
-SELECT 
-    c.leader_id,
-    c.current_term,
-    c.state,
-    c.num_nodes,
-    c.messages_processed,
-    c.heartbeats_sent,
-    c.elections_triggered,
-    w.node_id,
-    w.address,
-    w.port,
-    w.worker_status,
-    w.initialized,
-    (c.leader_id = w.node_id) as is_leader
-FROM pgraft.get_cluster_status() c,
-     LATERAL (
-         SELECT 
-             pgraft.get_worker_state()::text as worker_status,
-             CASE 
-                 WHEN pgraft.get_worker_state() = 'RUNNING' THEN true
-                 ELSE false
-             END as initialized,
-             1 as node_id,  -- Current node ID (should be from config)
-             '127.0.0.1' as address,  -- Current node address (should be from config)
-             5432 as port  -- Current node port (should be from config)
-     ) w;
-
--- Background worker status view
-CREATE OR REPLACE VIEW pgraft.worker_status AS
-SELECT 
-    pgraft.get_worker_state() as worker_state,
-    CASE 
-        WHEN pgraft.get_worker_state() = 'RUNNING' THEN true
-        ELSE false
-    END as is_running;
-
--- Cluster overview view combining worker and node status
-CREATE OR REPLACE VIEW pgraft.cluster_overview AS
-SELECT
-    pgraft.get_worker_state() as worker_state,
-    c.leader_id,
-    c.current_term,
-    c.state,
-    (c.leader_id = 1) as is_leader,  -- Assuming node 1 is current node
-    c.num_nodes,
-    c.messages_processed
-FROM pgraft.cluster_state c
-LIMIT 1;
-
--- Node information view
-CREATE OR REPLACE VIEW pgraft.nodes AS
-SELECT 
-    n.node_id,
-    n.address,
-    n.port,
-    n.is_leader,
-    c.current_term,
-    c.state
-FROM pgraft.get_nodes() n,
-     LATERAL (SELECT * FROM pgraft.cluster_state LIMIT 1) c;
-
--- Log replication status view (simplified)
-CREATE OR REPLACE VIEW pgraft.log_status AS
-SELECT
-    1 as node_id,
-    0 as log_size,
-    0 as last_index,
-    0 as commit_index,
-    0 as last_applied,
-    false as replicated,
-    false as committed,
-    false as applied,
-    0 as errors;
-
-
 
 -- ============================================================================
 -- Key/Value Store Functions (etcd-like interface)
@@ -679,6 +429,173 @@ RETURNS void
 LANGUAGE C
 STRICT
 AS 'pgraft', 'pgraft_record_applied_index_func';
+
+-- ============================================================================
+-- Status Views
+--
+-- Every column is computed from the status functions above.  Where pgraft has
+-- no way of knowing a value (another member's client URL, a database size it
+-- does not keep), the column is NULL rather than a made-up value.
+-- ============================================================================
+
+-- Core cluster state for this node (reads from shared memory)
+CREATE OR REPLACE VIEW pgraft.cluster_state AS
+SELECT
+    c.leader_id,
+    c.current_term,
+    c.state,
+    c.num_nodes,
+    c.messages_processed,
+    c.heartbeats_sent,
+    c.elections_triggered,
+    NULLIF(c.node_id, 0) AS node_id,
+    n.address,
+    n.port,
+    w.worker_status,
+    (w.worker_status = 'RUNNING') AS initialized,
+    pgraft.is_leader() AS is_leader
+FROM pgraft.get_cluster_status() c
+CROSS JOIN LATERAL (SELECT pgraft.get_worker_state() AS worker_status) w
+LEFT JOIN pgraft.get_nodes() n ON n.node_id = c.node_id;
+
+-- Background worker status view
+CREATE OR REPLACE VIEW pgraft.worker_status AS
+SELECT
+    w.worker_state,
+    (w.worker_state = 'RUNNING') AS is_running
+FROM (SELECT pgraft.get_worker_state() AS worker_state) w;
+
+-- Cluster overview view combining worker and node status
+CREATE OR REPLACE VIEW pgraft.cluster_overview AS
+SELECT
+    c.worker_status AS worker_state,
+    c.leader_id,
+    c.current_term,
+    c.state,
+    c.is_leader,
+    c.num_nodes,
+    c.messages_processed
+FROM pgraft.cluster_state c;
+
+-- Node information view
+CREATE OR REPLACE VIEW pgraft.nodes AS
+SELECT
+    n.node_id,
+    n.address,
+    n.port,
+    n.is_leader,
+    c.current_term,
+    c.state
+FROM pgraft.get_nodes() n
+CROSS JOIN pgraft.get_cluster_status() c;
+
+-- Log replication status view
+CREATE OR REPLACE VIEW pgraft.log_status AS
+SELECT
+    NULLIF(c.node_id, 0) AS node_id,
+    l.log_size,
+    l.last_index,
+    l.commit_index,
+    l.last_applied,
+    l.replicated,
+    l.committed,
+    l.applied,
+    l.errors
+FROM pgraft.log_get_stats() l
+CROSS JOIN pgraft.get_cluster_status() c;
+
+-- ============================================================================
+-- etcd-compatible Views
+-- ============================================================================
+
+-- View that matches 'etcdctl member list' output format.  A member's
+-- reachability is "unavailable" when this node knows it is down and
+-- "unknown" when this node cannot observe it.  Client URLs are known only for
+-- this node.
+CREATE OR REPLACE VIEW pgraft.member_list AS
+SELECT
+    (node->>'id')::text AS "memberID",
+    (node->>'address')::text AS "peerURLs",
+    CASE
+        WHEN (node->>'id')::int = (SELECT node_id FROM pgraft.get_cluster_status())
+        THEN current_setting('pgraft.advertise_client_urls', true)
+    END AS "clientURLs",
+    CASE
+        WHEN (node->>'active')::boolean = false THEN 'unavailable'
+        WHEN (node->>'id')::int = pgraft.get_leader() THEN 'leader'
+        WHEN node->>'active' IS NULL THEN 'unknown'
+        ELSE 'follower'
+    END AS "status"
+FROM json_array_elements(pgraft.get_nodes_from_raft()::json) AS node
+ORDER BY (node->>'id')::int;
+
+-- Same information from the shared-memory node list (deprecated, kept for
+-- compatibility)
+CREATE OR REPLACE VIEW pgraft.member_list_legacy AS
+SELECT
+    n.node_id::text AS "memberID",
+    n.address || ':' || n.port::text AS "peerURLs",
+    CASE
+        WHEN n.node_id = c.node_id
+        THEN current_setting('pgraft.advertise_client_urls', true)
+    END AS "clientURLs",
+    CASE WHEN n.is_leader THEN 'leader' ELSE 'follower' END AS "status"
+FROM pgraft.get_nodes() n
+CROSS JOIN pgraft.get_cluster_status() c
+ORDER BY n.node_id;
+
+-- View that matches 'etcdctl endpoint status' output format, for this node.
+-- pgraft does not track a database size or its own uptime.
+CREATE OR REPLACE VIEW pgraft.endpoint_status AS
+SELECT
+    current_setting('pgraft.advertise_client_urls', true) AS "endpoint",
+    CASE WHEN pgraft.is_leader() THEN 'true' ELSE 'false' END AS "isLeader",
+    c.current_term::text AS "raftTerm",
+    l.last_index::text AS "raftIndex",
+    pgraft.get_applied_index()::text AS "raftAppliedIndex",
+    NULL::text AS "dbSize",
+    NULLIF(c.leader_id, 0)::text AS "leader",
+    NULL::text AS "leaderIndex",
+    NULL::text AS "uptime"
+FROM pgraft.get_cluster_status() c
+CROSS JOIN pgraft.log_get_stats() l;
+
+-- View that matches 'etcdctl endpoint health' output format, for this node:
+-- healthy when its worker is running and it knows a leader.
+CREATE OR REPLACE VIEW pgraft.endpoint_health AS
+SELECT
+    current_setting('pgraft.advertise_client_urls', true) AS "endpoint",
+    CASE
+        WHEN pgraft.get_worker_state() = 'RUNNING' AND pgraft.get_leader() > 0
+        THEN 'true' ELSE 'false'
+    END AS "health",
+    NULL::text AS "took";
+
+-- View that provides etcd-style cluster information
+CREATE OR REPLACE VIEW pgraft.cluster_info AS
+SELECT
+    current_setting('pgraft.initial_cluster_token', true) AS "clusterID",
+    cs.num_nodes::text AS "memberCount",
+    NULLIF(cs.leader_id, 0)::text AS "leader",
+    cs.current_term::text AS "raftTerm",
+    l.last_index::text AS "raftIndex",
+    pgraft.get_applied_index()::text AS "raftAppliedIndex"
+FROM pgraft.get_cluster_status() cs
+CROSS JOIN pgraft.log_get_stats() l;
+
+-- View that matches etcd cluster member details
+CREATE OR REPLACE VIEW pgraft.member_details AS
+SELECT
+    m."memberID" AS "ID",
+    (node->>'name')::text AS "Name",
+    m."peerURLs" AS "PeerURLs",
+    m."clientURLs" AS "ClientURLs",
+    CASE WHEN m.status = 'leader' THEN 'true' ELSE 'false' END AS "IsLeader",
+    'false'::text AS "IsLearner"
+FROM pgraft.member_list m
+JOIN json_array_elements(pgraft.get_nodes_from_raft()::json) AS node
+  ON (node->>'id')::text = m."memberID"
+ORDER BY m."memberID"::int;
 
 -- ---------------------------------------------------------------------------
 -- Privileges
