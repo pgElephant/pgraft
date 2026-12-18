@@ -35,3 +35,6 @@ examples/*.log
 # -buildmode=c-shared` and deleted by `make clean`, so it must not be tracked:
 # hand edits are silently reverted on the next build.
 src/pgraft_go.h
+test/results/
+test/regression.diffs
+test/regression.out

@@ -62,9 +62,14 @@ jobs:
       - name: Install
         run: sudo make install PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
 
-      # Catches what a compile cannot: a typo in the SQL script, an object left
-      # outside the schema, a view that no longer selects.
-      - name: Smoke test the extension
+      # The Go layer on its own, with the race detector: the raft goroutines,
+      # the tick goroutine and the cgo entry points share state.
+      - name: Go tests
+        working-directory: src
+        run: go test -race -count=1 pgraft_go.go wal_test.go
+
+      # A single node with pgraft preloaded, for the SQL-level tests.
+      - name: Start a single-node server
         run: |
           export PATH=/usr/lib/postgresql/${{ matrix.pgversion }}/bin:$PATH
           sudo chmod o+rwx .
@@ -77,32 +82,55 @@ jobs:
           listen_addresses = 'localhost'
           unix_socket_directories = '/tmp'
           shared_preload_libraries = 'pgraft'
-          pgraft.data_dir = '$PWD/ci_state'
           pgraft.name = 'ci'
+          pgraft.initial_cluster = 'ci=http://127.0.0.1:57432'
+          pgraft.listen_peer_urls = 'http://127.0.0.1:57432'
+          pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:57432'
+          pgraft.listen_client_urls = 'http://127.0.0.1:58432'
+          pgraft.advertise_client_urls = 'http://127.0.0.1:58432'
+          pgraft.initial_cluster_state = 'new'
+          pgraft.initial_cluster_token = 'ci'
+          pgraft.data_dir = '$PWD/ci_state'
           EOF
           pg_ctl -D "$PWD/ci_data" -l "$PWD/ci_pg.log" -w start
-          psql -h localhost -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
-            -c "CREATE EXTENSION pgraft;" \
-            -c "SELECT pgraft.get_version();"
 
-          echo "-- every object must live in the pgraft schema"
-          out=$(psql -h localhost -p 55432 -U postgres -d postgres -At -c "
-            SELECT count(*) FROM pg_depend d
-              JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'pgraft'
-              JOIN pg_class c ON c.oid = d.objid
-              JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE d.deptype = 'e' AND n.nspname <> 'pgraft'")
-          test "$out" = "0" || { echo "objects outside the pgraft schema: $out"; exit 1; }
+      # Objects, privileges, NULL arguments and every view.
+      - name: Regression tests
+        env:
+          PGHOST: localhost
+          PGPORT: 55432
+          PGUSER: postgres
+        run: make installcheck PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
 
-          echo "-- every view must be selectable"
-          for v in $(psql -h localhost -p 55432 -U postgres -d postgres -At -c "
-              SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-              WHERE n.nspname = 'pgraft' AND c.relkind = 'v' ORDER BY 1"); do
-            psql -h localhost -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
-              -qc "SELECT * FROM pgraft.$v LIMIT 1" >/dev/null
-          done
+      - name: Regression differences on failure
+        if: failure()
+        run: cat test/regression.diffs || true
 
-          pg_ctl -D "$PWD/ci_data" -m immediate stop
+      # Install 1.0, upgrade it, and compare with a fresh install.
+      - name: Upgrade test
+        env:
+          PGHOST: localhost
+          PGPORT: 55432
+          PGUSER: postgres
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
+          SUDO: sudo
+        run: test/upgrade/run.sh
+
+      - name: Stop the single-node server
+        if: always()
+        run: /usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_ctl -D "$PWD/ci_data" -m fast stop || true
+
+      # Three nodes: election, replication, failover, snapshot catch-up,
+      # membership changes and peer authentication.
+      - name: Cluster test
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
+          WORKDIR: ${{ runner.temp }}/cluster
+        run: test/cluster/run.sh
+
+      - name: Cluster logs on failure
+        if: failure()
+        run: tail -n 200 "${{ runner.temp }}"/cluster/node*.log || true
 
       - name: Server log on failure
         if: failure()
