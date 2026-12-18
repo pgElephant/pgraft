@@ -108,6 +108,10 @@ UPDATE pg_catalog.pg_extension
    SET extnamespace = 'pgraft'::regnamespace
  WHERE extname = 'pgraft';
 
+-- CREATE EXTENSION takes the comment from the control file, but an update
+-- does not, so set the 2.0 one here.
+COMMENT ON EXTENSION pgraft IS 'PostgreSQL extension with etcd-io/raft integration for distributed consensus';
+
 -- ============================================================================
 -- Core Raft Functions
 -- ============================================================================
@@ -710,6 +714,11 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_stats() TO PUBLIC;
+
+-- The schema itself must be usable for any of the grants below to matter.
+-- CREATE EXTENSION creates it from the control file with no privileges for
+-- PUBLIC, so without this an ordinary role could reach nothing in it.
+GRANT USAGE ON SCHEMA pgraft TO PUBLIC;
 
 -- Every view is readable by everyone.  The views only call the functions
 -- granted above, so this exposes nothing those functions do not.
