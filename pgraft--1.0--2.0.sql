@@ -1,7 +1,7 @@
-/* pgraft--1.0--2.0.0.sql */
--- Upgrade pgraft from 1.0 to 2.0.0
+/* pgraft--1.0--2.0.sql */
+-- Upgrade pgraft from 1.0 to 2.0
 --
--- 2.0.0 makes two changes that this script has to carry out:
+-- 2.0 makes two changes that this script has to carry out:
 --   * every object moves into the pgraft schema and loses the redundant
 --     pgraft_ prefix, so the old unqualified objects are dropped and the new
 --     ones created, and
@@ -10,13 +10,13 @@
 -- The privilege change is the substantive one: in 1.0 every function was
 -- executable by PUBLIC because that is PostgreSQL's default for a new
 -- function, which let any logged-in role rewrite cluster membership, push
--- entries into the replicated log, or reset the key/value store.  2.0.0
+-- entries into the replicated log, or reset the key/value store.  2.0
 -- revokes those and grants back only read-only introspection.
 
-\echo Use "ALTER EXTENSION pgraft UPDATE TO '2.0.0'" to load this file. \quit
+\echo Use "ALTER EXTENSION pgraft UPDATE TO '2.0'" to load this file. \quit
 
 -- ---------------------------------------------------------------------------
--- 2.0.0 moves every object into the pgraft schema and drops the redundant
+-- 2.0 moves every object into the pgraft schema and drops the redundant
 -- pgraft_ prefix, so everything 1.0 created has to go first.
 --
 -- The views come down in reverse creation order, so a view is always dropped
@@ -80,20 +80,20 @@ DROP FUNCTION IF EXISTS pgraft_kv_delete_local(text);
 DROP FUNCTION IF EXISTS pgraft_get_applied_index();
 DROP FUNCTION IF EXISTS pgraft_record_applied_index(bigint);
 
--- 1.0 created three tables that pgraft never reads or writes.  2.0.0 does
+-- 1.0 created three tables that pgraft never reads or writes.  2.0 does
 -- not have them, so drop them (without CASCADE: anything of yours that
 -- depends on them stops the upgrade).
 DROP TABLE IF EXISTS pgraft.log_index_mapping;
 DROP TABLE IF EXISTS pgraft.applied_entries;
 DROP TABLE IF EXISTS pgraft.kv;
 
--- In 2.0.0 the pgraft schema is named in pgraft.control and created by
+-- In 2.0 the pgraft schema is named in pgraft.control and created by
 -- CREATE EXTENSION, so it is not a member of the extension.  1.0 created it
 -- from its script, which made it one; release it so both paths agree.
 ALTER EXTENSION pgraft DROP SCHEMA pgraft;
 
 -- 1.0 was installed into whatever schema CREATE EXTENSION chose, usually
--- public, and recorded that as the extension's schema.  A fresh 2.0.0
+-- public, and recorded that as the extension's schema.  A fresh 2.0
 -- install records pgraft, which is what pg_dump uses for WITH SCHEMA and
 -- what @extschema@ resolves to.  The extension is not relocatable, so
 -- ALTER EXTENSION SET SCHEMA is not available; record the schema directly,
