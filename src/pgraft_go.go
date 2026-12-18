@@ -26,6 +26,9 @@ package main
 // resolved from the globally-loaded pgraft extension at dlopen time.
 extern int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
 
+// Largest entry payload the C apply queue accepts; larger proposals are refused.
+extern unsigned long pgraft_apply_max_payload_from_go(void);
+
 // Read back the highest Raft index the C layer has already applied locally, so
 // raft can be configured with Applied and skip redelivering that history.
 extern unsigned long long pgraft_applied_index_from_go(void);
@@ -812,7 +815,7 @@ func pgraft_go_start() C.int {
 }
 
 //export pgraft_go_propose
-func pgraft_go_propose(data *C.char, len C.size_t) C.int {
+func pgraft_go_propose(data *C.char, dataLen C.size_t) C.int {
 	if atomic.LoadInt32(&running) == 0 {
 		logError("cannot propose: raft not running")
 		return -1
@@ -824,9 +827,12 @@ func pgraft_go_propose(data *C.char, len C.size_t) C.int {
 	}
 
 	// Convert C string to Go bytes
-	goData := C.GoBytes(unsafe.Pointer(data), C.int(len))
+	goData := C.GoBytes(unsafe.Pointer(data), C.int(dataLen))
 
-	logInfo("proposing entry to raft: len=%d, data='%s'", len, string(goData))
+	if err := checkProposalSize(len(goData)); err != nil {
+		logError("cannot propose: %v", err)
+		return -1
+	}
 
 	// Propose to Raft
 	err := raftNode.Propose(raftCtx, goData)
@@ -1841,6 +1847,11 @@ func pgraft_go_append_log(data *C.char, length C.int) C.int {
 	// Convert C data to Go byte slice
 	goData := C.GoBytes(unsafe.Pointer(data), length)
 
+	if err := checkProposalSize(len(goData)); err != nil {
+		logError("cannot append log entry: %v", err)
+		return -1
+	}
+
 	// Propose the data
 	raftNode.Propose(raftCtx, goData)
 
@@ -2210,10 +2221,15 @@ func processReady(rd raft.Ready) {
 	if len(rd.CommittedEntries) > 0 {
 		logInfo("Applying %d committed entries. Current applied index: %d", len(rd.CommittedEntries), atomic.LoadUint64(&appliedIndex))
 		for _, entry := range rd.CommittedEntries {
-			if entry.Index > atomic.LoadUint64(&appliedIndex) { // Only apply if not already applied
-				applyEntry(entry)
-			} else {
-				logInfo("Skipping already applied entry: index=%d <= appliedIndex=%d", entry.Index, atomic.LoadUint64(&appliedIndex))
+			if entry.Index <= atomic.LoadUint64(&appliedIndex) {
+				continue // already applied
+			}
+			if !applyEntry(entry) {
+				// Shutting down while waiting for the apply queue.  Do
+				// not Advance(): raft must not believe the rest of this
+				// Ready was applied.
+				logInfo("stopping with committed entries not yet applied, not advancing")
+				return
 			}
 		}
 		logInfo("Applied %d committed entries", len(rd.CommittedEntries))
@@ -2290,15 +2306,97 @@ func messageReceiver() {
 	}
 }
 
+// Results of pgraft_enqueue_for_apply_from_go (see pgraft_core.h).
+const (
+	applyEnqueued = 0
+	applyRetry    = 1
+	applyTooLarge = -1
+)
+
+// applyRetryDelay is how long the Ready loop waits before offering an entry
+// to a full apply queue again.
+const applyRetryDelay = 10 * time.Millisecond
+
+// maxProposalBytes returns the largest payload that can be proposed: anything
+// bigger could be committed but never handed to the apply queue.
+func maxProposalBytes() int {
+	return int(C.pgraft_apply_max_payload_from_go())
+}
+
+// checkProposalSize refuses a payload that the apply queue could not carry.
+func checkProposalSize(n int) error {
+	if limit := maxProposalBytes(); n > limit {
+		return fmt.Errorf("entry of %d bytes exceeds the %d byte limit", n, limit)
+	}
+	return nil
+}
+
+// stopping reports whether the node is being shut down.
+func stopping() bool {
+	select {
+	case <-raftCtx.Done():
+		return true
+	case <-stopChan:
+		return true
+	default:
+		return false
+	}
+}
+
+// enqueueForApply hands a committed entry to the C apply queue, waiting for
+// room if the queue is full.  It returns false only if the node is shut down
+// while waiting, in which case the entry has not been handed over.
+//
+// The entry is never dropped because the queue is full: that used to happen,
+// and appliedIndex was advanced anyway, so the entry was never applied on
+// this node and was later compacted out of the log.  Waiting here holds back
+// the Ready loop, and so Advance(), until the worker catches up.
+func enqueueForApply(entry raftpb.Entry) bool {
+	waited := false
+	for {
+		rc := C.pgraft_enqueue_for_apply_from_go(C.ulonglong(entry.Index),
+			(*C.char)(unsafe.Pointer(&entry.Data[0])), C.ulong(len(entry.Data)))
+
+		switch int(rc) {
+		case applyEnqueued:
+			if waited {
+				debugLog("apply queue has room again at entry %d", entry.Index)
+			}
+			return true
+		case applyTooLarge:
+			// Every node refuses the same entry, so skipping it keeps the
+			// nodes consistent with each other.  It can only have been
+			// proposed by a node that does not check the size.
+			logError("committed entry %d is %d bytes, more than the apply queue "+
+				"accepts (%d); skipping it", entry.Index, len(entry.Data), maxProposalBytes())
+			return true
+		}
+
+		if !waited {
+			debugLog("apply queue full at entry %d, waiting for the worker", entry.Index)
+			waited = true
+		}
+		select {
+		case <-raftCtx.Done():
+			return false
+		case <-stopChan:
+			return false
+		case <-time.After(applyRetryDelay):
+		}
+	}
+}
+
 // recoverAppliedIndex returns the highest Raft index the local state machine
 // has already applied, as recorded by the C layer.
 func recoverAppliedIndex() uint64 {
 	return uint64(C.pgraft_applied_index_from_go())
 }
 
-// Apply committed entry to state machine
-func applyEntry(entry raftpb.Entry) {
-	logInfo("applying committed entry: index=%d, term=%d, type=%s",
+// Apply committed entry to state machine.  Returns false if the node is shut
+// down before the entry could be handed over; appliedIndex is then left where
+// it was.
+func applyEntry(entry raftpb.Entry) bool {
+	debugLog("applying committed entry: index=%d, term=%d, type=%s",
 		entry.Index, entry.Term, entry.Type.String())
 
 	// Process different entry types
@@ -2306,35 +2404,27 @@ func applyEntry(entry raftpb.Entry) {
 	case raftpb.EntryNormal:
 		// Apply to PostgreSQL on ALL nodes (leader + followers)
 		if len(entry.Data) == 0 {
-			logInfo("empty entry at index %d, skipping", entry.Index)
 			atomic.StoreUint64(&appliedIndex, entry.Index)
-			return
+			return true
 		}
 
 		// Hand the committed entry to the C background worker for application
 		// to the local node. The worker drains this queue and calls
-		// pgraft_apply_entry_to_postgres(). Without this call committed entries
-		// were acknowledged but never actually applied anywhere.
-		cData := C.CString(string(entry.Data))
-		rc := C.pgraft_enqueue_for_apply_from_go(C.ulonglong(entry.Index), cData,
-			C.ulong(len(entry.Data)))
-		C.free(unsafe.Pointer(cData))
-		if rc != 0 {
-			logError("failed to enqueue committed entry %d for application (rc=%d)",
-				entry.Index, int(rc))
+		// pgraft_apply_entry_to_postgres().  appliedIndex moves only once the
+		// queue has accepted the entry.
+		if !enqueueForApply(entry) {
+			return false
 		}
-
-		// Update applied index
 		atomic.StoreUint64(&appliedIndex, entry.Index)
-		logInfo("✅ COMMITTED entry %d (len=%d bytes) enqueued for application: %s",
-			entry.Index, len(entry.Data), string(entry.Data))
+		debugLog("committed entry %d (%d bytes) enqueued for application",
+			entry.Index, len(entry.Data))
 
 	case raftpb.EntryConfChange:
 		// Apply configuration change
 		var cc raftpb.ConfChange
 		if err := cc.Unmarshal(entry.Data); err != nil {
 			logError("failed to unmarshal ConfChange: %v", err)
-			return
+			return true
 		}
 		applyConfChange(cc)
 		atomic.StoreUint64(&appliedIndex, entry.Index)
@@ -2344,11 +2434,12 @@ func applyEntry(entry raftpb.Entry) {
 		var cc raftpb.ConfChangeV2
 		if err := cc.Unmarshal(entry.Data); err != nil {
 			logError("failed to unmarshal ConfChangeV2: %v", err)
-			return
+			return true
 		}
 		applyConfChangeV2(cc)
 		atomic.StoreUint64(&appliedIndex, entry.Index)
 	}
+	return true
 }
 
 // Apply configuration change
@@ -2880,6 +2971,11 @@ func pgraft_go_replicate_log_entry(data *C.char, dataLen C.int) C.int {
 
 	// Convert C data to Go
 	goData := C.GoBytes(unsafe.Pointer(data), dataLen)
+
+	if err := checkProposalSize(len(goData)); err != nil {
+		recordError(fmt.Errorf("cannot replicate log entry: %w", err))
+		return C.int(0)
+	}
 
 	// Propose the log entry for replication
 	ctx, cancel := context.WithTimeout(raftCtx, 5*time.Second)

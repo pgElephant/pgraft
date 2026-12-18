@@ -473,7 +473,7 @@ pgraft_apply_queue_attach(pgraft_worker_state_t *state)
 	apply_queue_state = state;
 }
 
-bool
+int
 pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 {
 	pgraft_worker_state_t *state = apply_queue_state;
@@ -482,21 +482,23 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	uint64		read_pos;
 
 	/*
-	 * No consumer has attached yet (worker not started, or already exited).
-	 * Count and drop; there is nobody to apply the entry locally.
+	 * No consumer has attached yet.  The entry is not dropped: the caller
+	 * keeps it and tries again.
 	 */
 	if (state == NULL)
-		return false;
+		return PGRAFT_APPLY_RETRY;
 
 	/*
 	 * Reject payloads that would not leave room for a NUL terminator.  The
 	 * data is later treated as a C string (data[0] == '{' checks, json-c
-	 * parsing), so it must be terminated; use '>=' against the buffer size.
+	 * parsing), so it must be terminated.  Retrying cannot help here; the Go
+	 * layer refuses such proposals, so this is only reached by an entry that
+	 * some other node proposed.
 	 */
-	if (data_len >= sizeof(entry->data))
+	if (data_len > PGRAFT_APPLY_MAX_PAYLOAD)
 	{
 		pg_atomic_fetch_add_u64(&state->apply_dropped_size, 1);
-		return false;
+		return PGRAFT_APPLY_TOO_LARGE;
 	}
 
 	/* Producer owns apply_write; it only needs to observe the consumer's
@@ -504,10 +506,15 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	write_pos = pg_atomic_read_u64(&state->apply_write);
 	read_pos = pg_atomic_read_u64(&state->apply_read);
 
+	/*
+	 * Full.  Tell the caller to wait for the worker to drain the ring rather
+	 * than discarding a committed entry, which would leave this node's state
+	 * permanently behind the rest of the cluster.
+	 */
 	if (write_pos - read_pos >= (uint64) MAX_APPLY_ENTRIES)
 	{
 		pg_atomic_fetch_add_u64(&state->apply_dropped_full, 1);
-		return false;
+		return PGRAFT_APPLY_RETRY;
 	}
 
 	entry = &state->apply_queue[write_pos % MAX_APPLY_ENTRIES];
@@ -527,7 +534,7 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	pg_write_barrier();
 	pg_atomic_write_u64(&state->apply_write, write_pos + 1);
 
-	return true;
+	return PGRAFT_APPLY_ENQUEUED;
 }
 
 /*
@@ -570,7 +577,7 @@ pgraft_dequeue_apply_entry(pgraft_apply_entry_t *entry)
 }
 
 /*
- * Report and reset the producer-side drop counters.
+ * Report and reset the producer-side counters.
  *
  * The producer cannot log (see pgraft_enqueue_apply_entry), so the worker
  * surfaces its counters here, from a context where elog() is safe.
@@ -590,12 +597,13 @@ pgraft_apply_queue_report_drops(void)
 	size = pg_atomic_exchange_u64(&state->apply_dropped_size, 0);
 
 	if (full > 0)
-		elog(WARNING, "pgraft: apply queue full, dropped " UINT64_FORMAT
-			 " committed entries (queue capacity %d)", full, MAX_APPLY_ENTRIES);
+		elog(LOG, "pgraft: apply queue was full on " UINT64_FORMAT
+			 " attempts (capacity %d); raft waited for it to drain",
+			 full, MAX_APPLY_ENTRIES);
 	if (size > 0)
-		elog(WARNING, "pgraft: dropped " UINT64_FORMAT
+		elog(WARNING, "pgraft: skipped " UINT64_FORMAT
 			 " committed entries whose payload exceeded %zu bytes",
-			 size, sizeof(state->apply_queue[0].data) - 1);
+			 size, PGRAFT_APPLY_MAX_PAYLOAD);
 }
 
 /*

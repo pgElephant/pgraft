@@ -105,6 +105,12 @@ extern int pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, s
 extern PGDLLEXPORT int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
 
 /*
+ * Callback from the Go layer asking for the largest payload the apply queue
+ * accepts, so that larger proposals can be refused up front.
+ */
+extern PGDLLEXPORT unsigned long pgraft_apply_max_payload_from_go(void);
+
+/*
  * Callback from the Go layer asking how far the local state machine has been
  * advanced, so raft can be configured with Applied and skip redelivering
  * already-applied history.
