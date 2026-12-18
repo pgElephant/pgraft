@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot observe.  A follower used to report every voter as active, and a
   node with no leader reported every member, itself included, as inactive.
 
+### Fixed
+
+- A failed write of raft state no longer stalls the node for good.  The
+  write is retried until it succeeds; it used to be abandoned, after which
+  the node persisted, sent and applied nothing until PostgreSQL was
+  restarted.
+
 ## [2.0.0] - 2026-09-02
 
 Correctness and security release, with one breaking change: every SQL object

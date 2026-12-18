@@ -605,9 +605,15 @@ func (ps *PersistentStorage) Append(entries []raftpb.Entry) error {
 	return nil
 }
 
-// ApplySnapshot applies a snapshot and persists it
+// ApplySnapshot applies a snapshot and persists it.
+//
+// ErrSnapOutOfDate from the in-memory storage means it already holds this
+// snapshot or a newer one.  That is the normal case when the write is being
+// retried after a persistence failure, since the first attempt installed the
+// snapshot in memory before failing to save it, so it is not an error here:
+// what is in memory still has to reach the disk.
 func (ps *PersistentStorage) ApplySnapshot(snapshot raftpb.Snapshot) error {
-	if err := ps.MemoryStorage.ApplySnapshot(snapshot); err != nil {
+	if err := ps.MemoryStorage.ApplySnapshot(snapshot); err != nil && err != raft.ErrSnapOutOfDate {
 		return err
 	}
 
@@ -2005,6 +2011,72 @@ func raftProcessingLoop() {
 	}
 }
 
+// persistReady makes the snapshot, entries and HardState of a Ready durable,
+// in that order.  It can be called again for the same Ready after a failure:
+// every step first updates the in-memory storage, which accepts being given
+// the same data twice, and then rewrites the state file from it.
+func persistReady(rd raft.Ready) error {
+	// 1. Persist snapshot to storage first (before appending entries).
+	if !raft.IsEmptySnap(rd.Snapshot) {
+		logInfo("Applying snapshot at index %d, term %d to storage", rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term)
+		if err := raftStorage.ApplySnapshot(rd.Snapshot); err != nil {
+			return err
+		}
+	}
+
+	// 2. Persist entries BEFORE HardState so HardState.Commit never references
+	//    entries that are not yet on disk.
+	if len(rd.Entries) > 0 {
+		if err := raftStorage.Append(rd.Entries); err != nil {
+			return err
+		}
+		logInfo("Persisted %d entries", len(rd.Entries))
+	}
+
+	// 3. Persist HardState after entries are safely on disk.
+	if !raft.IsEmptyHardState(rd.HardState) {
+		if err := raftStorage.SetHardState(rd.HardState); err != nil {
+			return fmt.Errorf("HardState term=%d, vote=%d: %w",
+				rd.HardState.Term, rd.HardState.Vote, err)
+		}
+		logInfo("Persisted HardState: term=%d, vote=%d, commit=%d", rd.HardState.Term, rd.HardState.Vote, rd.HardState.Commit)
+	}
+
+	return nil
+}
+
+// persistReadyUntilDurable calls persistReady until it succeeds, waiting
+// between attempts.  It returns false only if the node is shut down first.
+//
+// Nothing is sent, applied or advanced while it waits, so a node whose disk
+// has failed falls silent: a follower stops acknowledging, and a leader stops
+// sending heartbeats and steps down at its next quorum check.  Once the write
+// goes through the node carries on from where it was.
+func persistReadyUntilDurable(rd raft.Ready) bool {
+	const maxDelay = 5 * time.Second
+	delay := 100 * time.Millisecond
+
+	for {
+		err := persistReady(rd)
+		if err == nil {
+			return true
+		}
+		logError("raft state is not durable, retrying in %v: %v", delay, err)
+
+		select {
+		case <-raftCtx.Done():
+			return false
+		case <-stopChan:
+			return false
+		case <-time.After(delay):
+		}
+
+		if delay *= 2; delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+}
+
 // Process Ready messages: persist, send, apply, advance
 func processReady(rd raft.Ready) {
 	// Safety: recover from any panics to prevent crashing the processing loop
@@ -2037,42 +2109,19 @@ func processReady(rd raft.Ready) {
 	// raft is told the snapshot is durable while it is not, and appliedIndex
 	// can be clobbered by committed entries.
 
-	// A persistence failure in any of steps 1-3 means we must NOT continue to
+	// Steps 1-3.  A persistence failure there means we must NOT continue to
 	// steps 4-6: sending messages or calling Advance() would tell the cluster
-	// (and raft itself) that state is durable when it is not. Returning
-	// without Advance() leaves this same Ready to be redelivered, so the write
-	// is retried rather than silently skipped.
-	//
-	// 1. Persist snapshot to storage first (before appending entries).
-	if !raft.IsEmptySnap(rd.Snapshot) {
-		logInfo("Applying snapshot at index %d, term %d to storage", rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term)
-		if err := raftStorage.ApplySnapshot(rd.Snapshot); err != nil {
-			logError("not advancing raft: failed to persist snapshot: %v", err)
-			return
-		}
+	// (and raft itself) that state is durable when it is not.  Nor can we
+	// simply return: the node hands out no further Ready until Advance() has
+	// been called for this one, so the write has to be retried here.
+	if !persistReadyUntilDurable(rd) {
+		logInfo("stopping before raft state was durable, not advancing")
+		return
 	}
-
-	// 2. Persist entries BEFORE HardState so HardState.Commit never references
-	//    entries that are not yet on disk.
-	if len(rd.Entries) > 0 {
-		if err := raftStorage.Append(rd.Entries); err != nil {
-			logError("not advancing raft: failed to persist %d entries: %v", len(rd.Entries), err)
-			return
-		}
-		logInfo("Persisted %d entries", len(rd.Entries))
-	}
-
-	// 3. Persist HardState after entries are safely on disk.
 	if !raft.IsEmptyHardState(rd.HardState) {
-		if err := raftStorage.SetHardState(rd.HardState); err != nil {
-			logError("not advancing raft: failed to persist HardState (term=%d, vote=%d): %v",
-				rd.HardState.Term, rd.HardState.Vote, err)
-			return
-		}
 		// Maintain committedIndex from the authoritative commit index. This
-		// is now done here because this is the single Ready consumer.
+		// is done here because this is the single Ready consumer.
 		atomic.StoreUint64(&committedIndex, rd.HardState.Commit)
-		logInfo("Persisted HardState: term=%d, vote=%d, commit=%d", rd.HardState.Term, rd.HardState.Vote, rd.HardState.Commit)
 	}
 
 	// 4. Send outgoing messages.
