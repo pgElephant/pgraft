@@ -10,6 +10,11 @@ cd src
 go test -race -count=1 pgraft_go.go wal_test.go
 ```
 
+On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
+functions the Go layer calls come from the PostgreSQL module that loads
+it, so the stand-alone test binary must link without them. The tests do
+not call them.
+
 These cover the raft log storage: restart, compaction, and recovery from a
 torn or corrupt record.
 
