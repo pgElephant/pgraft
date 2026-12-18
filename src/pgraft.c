@@ -313,6 +313,10 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			break;
 			
 		case COMMAND_ADD_NODE:
+			/*
+			 * pgraft_add_node_system returns once the configuration change has
+			 * been applied here, so success means the change is in effect.
+			 */
 			if (pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port) != 0)
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
@@ -320,10 +324,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 						"Failed to add node %d to pgraft system", cmd->node_id);
 			}
 			else
-			{
-				cmd->status = COMMAND_STATUS_COMPLETED;
-				pg_usleep(2000000);
-			}
+				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
 			
@@ -335,9 +336,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 						"Failed to remove node %d from pgraft system", cmd->node_id);
 			}
 			else
-			{
-				cmd->status = COMMAND_STATUS_COMPLETED;
-			}
+				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
 			
@@ -671,6 +670,20 @@ pgraft_wait_event_kv_apply(void)
 
 	if (wait_event == 0)
 		wait_event = WaitEventExtensionNew("PgraftKvApply");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
+uint32
+pgraft_wait_event_membership_change(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftMembershipChange");
 	return wait_event;
 #else
 	return PG_WAIT_EXTENSION;
@@ -1389,80 +1402,63 @@ pgraft_update_shared_memory_from_go(void)
 }
 
 /*
- * Add node to pgraft system
+ * Add a node to the cluster through a raft configuration change.  The Go
+ * library proposes the change and waits until it has been applied, and adding
+ * a node that is already a member succeeds, so a caller may simply retry.
+ * The local membership table is updated only once the change is in effect.
  */
 static int
 pgraft_add_node_system(int node_id, const char *address, int port)
 {
 	pgraft_go_add_peer_func add_peer_func;
-	int retry_count;
 
-	if (pgraft_core_add_node(node_id, (char *)address, port) != 0)
+	if (!pgraft_go_is_loaded() ||
+		(add_peer_func = pgraft_go_get_add_peer_func()) == NULL)
 	{
-		elog(WARNING, "pgraft: failed to add node %d to core system", node_id);
+		elog(WARNING, "pgraft: cannot add node %d: raft is not running", node_id);
 		return -1;
 	}
-	elog(LOG, "pgraft: node %d added to core system", node_id);
 
-	if (pgraft_go_is_loaded())
+	if (add_peer_func(node_id, (char *) address, port) != 0)
 	{
-		add_peer_func = pgraft_go_get_add_peer_func();
-		if (add_peer_func)
-		{
-			for (retry_count = 0; retry_count < 3; retry_count++)
-			{
-				if (add_peer_func(node_id, (char *)address, port) == 0)
-				{
-					elog(LOG, "pgraft: node %d added to go raft library", node_id);
-					break;
-				}
-				if (retry_count < 2)
-				{
-					elog(WARNING, "pgraft: failed to add node %d to Go Raft library (attempt %d), retrying...", 
-						 node_id, retry_count + 1);
-					pg_usleep(1000000);
-				}
-				else
-				{
-					elog(WARNING, "pgraft: failed to add node %d to Go Raft library after 3 attempts", node_id);
-					return -1;
-				}
-			}
-		}
+		elog(WARNING, "pgraft: failed to add node %d at %s:%d", node_id, address, port);
+		return -1;
 	}
 
-	elog(INFO, "pgraft: node %d successfully added to cluster", node_id);
+	if (pgraft_core_add_node(node_id, (char *) address, port) != 0)
+		elog(WARNING, "pgraft: node %d was added but could not be recorded locally", node_id);
+
+	elog(LOG, "pgraft: node %d added to the cluster", node_id);
 	return 0;
 }
 
 /*
- * Remove node from pgraft system
+ * Remove a node from the cluster through a raft configuration change.  As
+ * with adding, the Go library waits for the change to be applied and treats
+ * removing a node that is not a member as success.
  */
 static int
 pgraft_remove_node_system(int node_id)
 {
-	/* Variable declarations at the top - PostgreSQL C standard */
 	pgraft_go_remove_peer_func remove_peer_func;
 
-	/* Remove from Go Raft library if loaded */
-	if (pgraft_go_is_loaded()) {
-		remove_peer_func = pgraft_go_get_remove_peer_func();
-		if (remove_peer_func) {
-			if (remove_peer_func(node_id) != 0) {
-				elog(WARNING, "pgraft: failed to remove node %d from Go Raft library", node_id);
-				return -1;
-			}
-			elog(LOG, "pgraft: node %d removed from go raft library", node_id);
-		}
-	}
-
-	/* Remove from core system */
-	if (pgraft_core_remove_node(node_id) != 0) {
-		elog(WARNING, "pgraft: failed to remove node %d from core system", node_id);
+	if (!pgraft_go_is_loaded() ||
+		(remove_peer_func = pgraft_go_get_remove_peer_func()) == NULL)
+	{
+		elog(WARNING, "pgraft: cannot remove node %d: raft is not running", node_id);
 		return -1;
 	}
 
-	elog(INFO, "pgraft: node %d successfully removed from cluster", node_id);
+	if (remove_peer_func(node_id) != 0)
+	{
+		elog(WARNING, "pgraft: failed to remove node %d", node_id);
+		return -1;
+	}
+
+	if (pgraft_core_remove_node(node_id) != 0)
+		elog(DEBUG1, "pgraft: node %d was not in the local membership table", node_id);
+
+	elog(LOG, "pgraft: node %d removed from the cluster", node_id);
 	return 0;
 }
 

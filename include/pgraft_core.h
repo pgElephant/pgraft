@@ -210,7 +210,8 @@ void		pgraft_register_worker(void);
 pgraft_worker_state_t *pgraft_worker_get_state(void);
 
 /* Command queue functions */
-bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port, const char *cluster_id);
+bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port,
+								 const char *cluster_id, const char *client_id);
 bool		pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index);
 bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, const char *value, const char *client_id);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
@@ -270,6 +271,7 @@ void		pgraft_apply_queue_report_drops(void);
  */
 uint32		pgraft_wait_event_worker_main(void);
 uint32		pgraft_wait_event_kv_apply(void);
+uint32		pgraft_wait_event_membership_change(void);
 
 /* Update cluster state from Go layer */
 void		pgraft_update_shared_memory_from_go(void);

@@ -20,6 +20,8 @@
 #include "utils/guc.h"
 #include "miscadmin.h"
 #include "storage/spin.h"
+#include "storage/latch.h"
+#include "utils/timestamp.h"
 
 #include "../include/pgraft.h"
 #include "../include/pgraft_sql.h"
@@ -337,111 +339,164 @@ pgraft_init_guc(PG_FUNCTION_ARGS)
 }
 
 /*
- * Add node to cluster (leader-only operation)
- * 
- * This operation MUST be performed on the leader node.
- * The configuration change will automatically propagate to all nodes
- * through the raft consensus log.
+ * How long add_node() and remove_node() wait for the background worker to
+ * report the outcome.  The worker itself gives up on a configuration change
+ * after about fifteen seconds, so this leaves room for the change to be
+ * picked up from the queue as well.
+ */
+#define PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS	30000
+#define PGRAFT_MEMBERSHIP_WAIT_POLL_MS		50
+
+typedef enum
+{
+	MEMBERSHIP_APPLIED,
+	MEMBERSHIP_FAILED,
+	MEMBERSHIP_UNKNOWN
+} membership_outcome;
+
+/*
+ * Hand a membership change to the background worker, which alone runs raft,
+ * and wait until it reports the outcome.  Raises ERROR if this node is not
+ * the leader or the command cannot be queued.
+ */
+static membership_outcome
+pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
+							 const char *address, int port)
+{
+	static uint64 call_counter = 0;
+	char		client_id[64];
+	pgraft_command_t cmd;
+	TimestampTz deadline;
+
+	if (!pgraft_core_is_leader())
+	{
+		int64_t		leader_id = pgraft_core_get_leader_id();
+
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft: membership changes are only allowed on the leader node"),
+				 leader_id > 0 ?
+				 errdetail("The current leader is node %lld.", (long long) leader_id) :
+				 errdetail("No leader is known yet.")));
+	}
+
+	snprintf(client_id, sizeof(client_id), "pg_%d_m" UINT64_FORMAT,
+			 MyProcPid, ++call_counter);
+
+	if (!pgraft_queue_command(type, node_id, address, port, NULL, client_id))
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("pgraft: could not queue the membership change"),
+				 errhint("The command queue is full; try again later.")));
+
+	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+										   PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+
+		if (pgraft_find_command_by_client_id(client_id, &cmd))
+		{
+			if (cmd.status == COMMAND_STATUS_APPLIED)
+				return MEMBERSHIP_APPLIED;
+			if (cmd.status == COMMAND_STATUS_FAILED)
+			{
+				ereport(WARNING,
+						(errmsg("pgraft: %s", cmd.error_message),
+						 errhint("See the server log for the reason.")));
+				return MEMBERSHIP_FAILED;
+			}
+		}
+
+		if (GetCurrentTimestamp() >= deadline)
+		{
+			ereport(WARNING,
+					(errmsg("pgraft: membership change for node %d was not confirmed within %d ms",
+							node_id, PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS),
+					 errdetail("It may still take effect later."),
+					 errhint("Check pgraft.command_status for client_id \"%s\".",
+							 client_id)));
+			return MEMBERSHIP_UNKNOWN;
+		}
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 PGRAFT_MEMBERSHIP_WAIT_POLL_MS,
+						 pgraft_wait_event_membership_change());
+		ResetLatch(MyLatch);
+	}
+}
+
+/*
+ * Add a node to the cluster.  Must be run on the leader; the change reaches
+ * every other node through the raft log.  Returns true once the change has
+ * been applied, false if it failed, and NULL if no outcome was reported in
+ * time.
  */
 Datum
 pgraft_add_node(PG_FUNCTION_ARGS)
 {
-	int32_t		node_id;
-	text	   *address_text;
-	int32_t		port;
+	int32		node_id;
 	char	   *address;
-	pgraft_go_add_peer_func add_peer_func;
-	int			result;
-	int			leader_status;
-	
+	int32		port;
+	membership_outcome outcome;
+
 	/* Declared STRICT; guard anyway in case of an older declaration. */
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
 		PG_RETURN_NULL();
 
 	node_id = PG_GETARG_INT32(0);
-	address_text = PG_GETARG_TEXT_PP(1);
+	address = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	port = PG_GETARG_INT32(2);
-	
-	address = text_to_cstring(address_text);
-	
-	/* Validate parameters */
-	if (node_id < 1 || node_id > 1000) {
-		elog(ERROR, "pgraft: invalid node_id %d, must be between 1 and 1000", node_id);
-		PG_RETURN_BOOL(false);
-	}
 
-	if (!address || strlen(address) == 0) {
-		elog(ERROR, "pgraft: address cannot be empty");
-		PG_RETURN_BOOL(false);
-	}
+	if (node_id < 1 || node_id > 1000)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+	if (address[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: address cannot be empty")));
+	if (strlen(address) >= sizeof(((pgraft_command_t *) NULL)->address))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: address is too long")));
+	if (port < 1024 || port > 65535)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid port %d, must be between 1024 and 65535", port)));
 
-	if (port < 1024 || port > 65535) {
-		elog(ERROR, "pgraft: invalid port %d, must be between 1024 and 65535", port);
-		PG_RETURN_BOOL(false);
-	}
+	outcome = pgraft_run_membership_change(COMMAND_ADD_NODE, node_id, address, port);
+	pfree(address);
 
-	/* Check if Go library is loaded */
-	if (!pgraft_go_is_loaded()) {
-		elog(ERROR, "pgraft: go library not loaded. Initialize cluster first with pgraft_init()");
-		PG_RETURN_BOOL(false);
-	}
-
-	leader_status = pgraft_go_is_leader();
-	if (leader_status < 0)
-	{
-		elog(ERROR, "pgraft: cannot add node - raft consensus not ready");
-		PG_RETURN_BOOL(false);
-	}
-	if (leader_status == 0)
-	{
-		elog(ERROR, "pgraft: cannot add node - this node is not the leader");
-		PG_RETURN_BOOL(false);
-	}
-
-	add_peer_func = pgraft_go_get_add_peer_func();
-	if (add_peer_func == NULL)
-	{
-		elog(ERROR, "pgraft: failed to get add_peer function");
-		PG_RETURN_BOOL(false);
-	}
-
-	result = add_peer_func(node_id, address, port);
-	if (result != 0)
-	{
-		elog(ERROR, "pgraft: failed to add node %d", node_id);
-		PG_RETURN_BOOL(false);
-	}
-    PG_RETURN_BOOL(true);
+	if (outcome == MEMBERSHIP_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(outcome == MEMBERSHIP_APPLIED);
 }
 
 /*
- * Remove node from cluster
+ * Remove a node from the cluster.  Same rules and results as add_node().
  */
 Datum
 pgraft_remove_node(PG_FUNCTION_ARGS)
 {
-	int32_t node_id;
-	pgraft_go_remove_peer_func remove_peer_func;
-	
+	int32		node_id;
+	membership_outcome outcome;
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
 	node_id = PG_GETARG_INT32(0);
-	
-	if (pgraft_core_remove_node(node_id) != 0)
-	{
-		elog(ERROR, "pgraft: failed to remove node from core system");
-        PG_RETURN_BOOL(false);
-    }
+	if (node_id < 1 || node_id > 1000)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
 
-	if (pgraft_go_is_loaded())
-	{
-		remove_peer_func = pgraft_go_get_remove_peer_func();
-		if (remove_peer_func && remove_peer_func(node_id) != 0)
-		{
-			elog(ERROR, "pgraft: failed to remove node from Go library");
-            PG_RETURN_BOOL(false);
-        }
-    }
+	outcome = pgraft_run_membership_change(COMMAND_REMOVE_NODE, node_id, NULL, 0);
 
-    PG_RETURN_BOOL(true);
+	if (outcome == MEMBERSHIP_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(outcome == MEMBERSHIP_APPLIED);
 }
 
 

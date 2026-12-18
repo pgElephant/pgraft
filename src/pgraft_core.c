@@ -495,10 +495,15 @@ pgraft_core_get_shared_memory(void)
 #define PGRAFT_IS_KV_COMMAND(c) \
 	((c)->type == COMMAND_KV_PUT || (c)->type == COMMAND_KV_DELETE)
 
+/* Commands whose kv_client_id is set by the caller and may be looked up */
+#define PGRAFT_HAS_CLIENT_ID(c) \
+	(PGRAFT_IS_KV_COMMAND(c) || \
+	 (c)->type == COMMAND_ADD_NODE || (c)->type == COMMAND_REMOVE_NODE)
+
 /*
- * Find the most recent command whose kv_client_id is client_id, looking at
- * both the pending queue and the status buffer.  Copies it to *cmd and
- * returns true if found.
+ * Find the most recent key/value or membership command whose kv_client_id
+ * is client_id, looking at both the pending queue and the status buffer.
+ * Copies it to *cmd and returns true if found.
  */
 bool
 pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)
@@ -519,7 +524,7 @@ pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)
 		int			idx = (state->status_head + i) % MAX_COMMANDS;
 		pgraft_command_t *c = &state->status_commands[idx];
 
-		if (PGRAFT_IS_KV_COMMAND(c) && c->timestamp > best_id &&
+		if (PGRAFT_HAS_CLIENT_ID(c) && c->timestamp > best_id &&
 			strcmp(c->kv_client_id, client_id) == 0)
 		{
 			best_id = c->timestamp;
@@ -532,7 +537,7 @@ pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)
 		int			idx = (state->command_head + i) % MAX_COMMANDS;
 		pgraft_command_t *c = &state->commands[idx];
 
-		if (PGRAFT_IS_KV_COMMAND(c) && c->timestamp > best_id &&
+		if (PGRAFT_HAS_CLIENT_ID(c) && c->timestamp > best_id &&
 			strcmp(c->kv_client_id, client_id) == 0)
 		{
 			best_id = c->timestamp;
