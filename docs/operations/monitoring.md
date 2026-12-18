@@ -151,40 +151,14 @@ Run it:
 psql -f monitoring.sql >> pgraft_metrics.csv
 ```
 
-## Prometheus Metrics
+## External Monitoring Systems
 
-Enable Prometheus metrics in `postgresql.conf`:
-
-```ini
-pgraft.metrics_enabled = true
-pgraft.metrics_port = 9100
-```
-
-### Available Metrics
-
-Metrics are exposed at `http://node-address:9100/metrics`:
-
-- `pgraft_term`: Current Raft term
-- `pgraft_leader_id`: Current leader ID
-- `pgraft_is_leader`: 1 if leader, 0 if follower
-- `pgraft_log_size`: Number of log entries
-- `pgraft_commit_index`: Last committed index
-- `pgraft_applied_index`: Last applied index
-
-### Grafana Dashboard
-
-Sample Prometheus queries for Grafana:
-
-```promql
-# Leader election frequency
-rate(pgraft_term[5m])
-
-# Cluster has leader (should be 1)
-max(pgraft_is_leader)
-
-# Log lag
-pgraft_log_size - pgraft_commit_index
-```
+pgraft does not expose a Prometheus (or any other HTTP) metrics
+endpoint, and `pgraft.listen_metrics_urls` and `pgraft.metrics` are
+accepted but ignored. To monitor pgraft from Prometheus or a similar
+system, have a SQL exporter poll the functions and views on this page,
+for example `pgraft.is_leader()`, `pgraft.get_term()`,
+`pgraft.get_leader()` and `pgraft.log_get_stats()`.
 
 ## Log Files
 

@@ -1,250 +1,229 @@
 
 # Configuration
 
-This page describes all available configuration parameters for **pgraft**.
+This page lists every configuration parameter pgraft defines. The list
+is taken from the `DefineCustom*Variable` calls in `src/pgraft_guc.c`;
+any `pgraft.*` setting not listed here does not exist, and PostgreSQL
+treats it as an unknown placeholder.
 
-## PostgreSQL Configuration
-
-All pgraft configuration parameters are set in `postgresql.conf`. The extension must be added to `shared_preload_libraries` and PostgreSQL must be restarted for changes to take effect.
+All parameters are set in `postgresql.conf` (or with `ALTER SYSTEM`).
+pgraft must be loaded at server start:
 
 ```ini
 shared_preload_libraries = 'pgraft'
 ```
 
-## Core Cluster Configuration
+This is mandatory. Raft runs only in the pgraft background worker,
+which can be registered only while the server starts; pgraft refuses to
+load any other way.
 
-These parameters define the basic cluster identity and network settings.
+The **Context** column uses PostgreSQL's names:
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `pgraft.cluster_id` | string | "pgraft-cluster" | Cluster identifier - must be same for all nodes |
-| `pgraft.node_id` | int | 1 | Unique node ID (1-based) - must be unique per node |
-| `pgraft.address` | string | "127.0.0.1" | Node listen address for Raft communication |
-| `pgraft.port` | int | 7001 | Raft communication port (not PostgreSQL port) |
-| `pgraft.data_dir` | string | "/tmp/pgraft/${node_id}" | Persistent storage directory |
+- **postmaster**: takes effect only when the server is restarted.
+- **sighup**: can be changed with a configuration reload
+  (`pg_ctl reload` or `SELECT pg_reload_conf()`). Some sighup parameters
+  are nevertheless read only when the worker starts; this is noted for
+  each one.
 
-### Example
+For a minimal working configuration, see the
+[Quick Start](../getting-started/quick-start.md).
+
+## Cluster Membership and Networking
+
+These parameters are used by pgraft and must be set on every node.
+
+| Parameter | Type | Default | Context |
+|-----------|------|---------|---------|
+| `pgraft.name` | string | `default` | postmaster |
+| `pgraft.initial_cluster` | string | `default=http://localhost:2380` | postmaster |
+| `pgraft.initial_cluster_state` | string | `new` | postmaster |
+| `pgraft.initial_cluster_token` | string | `etcd-cluster` | postmaster |
+| `pgraft.listen_peer_urls` | string | `http://localhost:2380` | postmaster |
+| `pgraft.data_dir` | string | `default.etcd` | postmaster |
+
+`pgraft.name`
+:   This member's name. It must appear in `pgraft.initial_cluster` and be
+    unique within the cluster.
+
+`pgraft.initial_cluster`
+:   Comma-separated list of `name=URL` pairs, one per member, for example
+    `node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001`.
+    Each URL must start with `http://` or `https://` and include a port;
+    the URL gives the host and port of that member's raft peer listener.
+    The list must be identical, in the same order, on every node: each
+    member's raft ID is its position in the list (the first member is
+    ID 1). At most 10 members are supported.
+
+`pgraft.initial_cluster_state`
+:   `new` when the node is one of the members that bootstrap a new
+    cluster; `existing` when the node is joining a cluster that is
+    already running (see [Cluster Operations](cluster-operations.md)).
+    Any other value is an error.
+
+`pgraft.initial_cluster_token`
+:   Shared secret for the cluster. It must not be empty and must be the
+    same on every node. Peers authenticate each other with an HMAC
+    handshake keyed by this token, so a node configured with a different
+    token cannot exchange raft messages with the cluster. The token does
+    not encrypt traffic.
+
+`pgraft.listen_peer_urls`
+:   The URL whose host and port the raft peer listener binds to, for
+    example `http://10.0.0.1:7001`. Required. Use a single URL. The port
+    carries raft traffic only and is not the PostgreSQL port.
+
+`pgraft.data_dir`
+:   Directory for this node's raft state (the raft log and snapshots) and
+    the key/value store file. A relative path, including the default,
+    is resolved against the PostgreSQL data directory. Set an absolute
+    path outside the data directory (for example `/var/lib/pgraft`),
+    owned by the operating system user that runs PostgreSQL. Inside the
+    data directory, tools such as `pg_basebackup` would copy one node's
+    raft state to another.
+
+## Raft Timing and Snapshots
+
+| Parameter | Type | Default | Range | Context |
+|-----------|------|---------|-------|---------|
+| `pgraft.election_timeout` | integer (ms) | `1000` | 100 to 30000 | sighup |
+| `pgraft.heartbeat_interval` | integer (ms) | `100` | 10 to 10000 | sighup |
+| `pgraft.snapshot_count` | integer | `10000` | 100 to 1000000 | sighup |
+
+`pgraft.election_timeout`
+:   How long a follower waits without hearing from a leader before it
+    starts an election, in milliseconds.
+
+`pgraft.heartbeat_interval`
+:   How often the leader sends heartbeats, in milliseconds.
+
+`pgraft.snapshot_count`
+:   Number of applied raft entries after which pgraft takes a snapshot
+    and compacts the raft log.
+
+Raft advances in ticks of 100 ms. `election_timeout` and
+`heartbeat_interval` are divided by 100 and rounded down to whole ticks,
+so values below 100 ms, or that are not multiples of 100, do not mean
+what they say: a `heartbeat_interval` below 100 is treated as one tick.
+Keep `election_timeout` about ten times `heartbeat_interval`; pgraft
+warns when it is less than five times. Although these three parameters
+can be changed with a reload, they are read only when the background
+worker starts, so a change takes effect only after a restart.
+
+## Library Location
+
+| Parameter | Type | Default | Context |
+|-----------|------|---------|---------|
+| `pgraft.go_library_path` | string | empty | postmaster |
+
+`pgraft.go_library_path`
+:   Full path of the Go raft library. When empty, pgraft loads
+    `pgraft_go.so` (`pgraft_go.dylib` on macOS) from PostgreSQL's
+    package library directory (`pg_config --pkglibdir`), where
+    `make install` puts it. Set this only if the library lives elsewhere.
+
+## Accepted but Not Used
+
+pgraft takes many of its parameter names from etcd. The following are
+defined, so setting them is not an error, and some are checked for
+format at startup, but pgraft does not otherwise act on them. pgraft
+does not open a client or metrics listener.
+
+| Parameter | Type | Default | Context |
+|-----------|------|---------|---------|
+| `pgraft.initial_advertise_peer_urls` | string | `http://localhost:2380` | postmaster |
+| `pgraft.listen_client_urls` | string | `http://localhost:2379` | postmaster |
+| `pgraft.advertise_client_urls` | string | `http://localhost:2379` | postmaster |
+| `pgraft.listen_metrics_urls` | string | empty | postmaster |
+| `pgraft.metrics` | string | `basic` | sighup |
+| `pgraft.quota_backend_bytes` | integer | `2147483647` (range 1048576 to 2147483647) | sighup |
+| `pgraft.max_request_bytes` | integer | `1572864` (range 1024 to 67108864) | sighup |
+| `pgraft.log_level` | string | `info` | sighup |
+| `pgraft.log_outputs` | string | `default` | sighup |
+| `pgraft.log_package_levels` | string | empty | sighup |
+| `pgraft.max_snapshots` | integer | `5` (range 1 to 100) | sighup |
+| `pgraft.max_wals` | integer | `5` (range 1 to 100) | sighup |
+| `pgraft.auto_compaction_mode` | string | `periodic` | sighup |
+| `pgraft.auto_compaction_retention` | string | `0` | sighup |
+| `pgraft.compaction_batch_limit` | integer | `1000` (range 1 to 10000) | sighup |
+| `pgraft.max_log_entries` | integer | `10000` (range 100 to 1000000) | sighup |
+| `pgraft.batch_size` | integer | `100` (range 1 to 10000) | sighup |
+| `pgraft.max_batch_delay` | integer (ms) | `10` (range 1 to 1000) | sighup |
+
+The working configuration in the Quick Start sets
+`initial_advertise_peer_urls`, `listen_client_urls` and
+`advertise_client_urls` to the node's own address so that the values
+are correct if pgraft starts using them; any well-formed URL works today.
+
+pgraft writes its messages to the PostgreSQL server log. Use the
+server's own logging settings (`log_min_messages` and so on) to control
+them; `pgraft.log_level` has no effect.
+
+## TLS and HTTP Security Settings (Not Implemented)
+
+These parameters are defined for etcd compatibility, but **TLS is not
+implemented**. Setting them does not enable encryption or certificate
+authentication; raft traffic between nodes is always unencrypted.
+Restrict the peer port to the cluster's nodes with a firewall, and
+rely on `pgraft.initial_cluster_token` for peer authentication.
+
+| Parameter | Type | Default | Context |
+|-----------|------|---------|---------|
+| `pgraft.client_cert_auth` | boolean | `off` | postmaster |
+| `pgraft.trusted_ca_file` | string | empty | postmaster |
+| `pgraft.cert_file` | string | empty | postmaster |
+| `pgraft.key_file` | string | empty | postmaster |
+| `pgraft.client_cert_file` | string | empty | postmaster |
+| `pgraft.client_key_file` | string | empty | postmaster |
+| `pgraft.peer_client_cert_auth` | boolean | `off` | postmaster |
+| `pgraft.peer_trusted_ca_file` | string | empty | postmaster |
+| `pgraft.peer_cert_file` | string | empty | postmaster |
+| `pgraft.peer_key_file` | string | empty | postmaster |
+| `pgraft.peer_cert_allowed_cn` | string | empty | postmaster |
+| `pgraft.peer_cert_allowed_hostname` | boolean | `off` | postmaster |
+| `pgraft.cipher_suites` | string | empty | postmaster |
+| `pgraft.cors` | string | empty | postmaster |
+| `pgraft.host_whitelist` | string | empty | postmaster |
+
+## Startup Checks
+
+When the worker starts, pgraft checks the configuration and the worker
+fails to start, with a message in the server log, if:
+
+- `pgraft.initial_cluster_token`, `pgraft.listen_peer_urls` or
+  `pgraft.initial_cluster` is empty;
+- a member of `pgraft.initial_cluster` is not of the form `name=URL`,
+  has an empty name, or has a URL that does not start with `http://` or
+  `https://`;
+- `pgraft.initial_cluster_state` is neither `new` nor `existing`.
+
+## Example
+
+A complete configuration for the first of three nodes:
 
 ```ini
-pgraft.cluster_id = 'production-cluster'
-pgraft.node_id = 1
-pgraft.address = '127.0.0.1'
-pgraft.port = 7001
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
+shared_preload_libraries = 'pgraft'
+
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001'
+pgraft.listen_peer_urls = 'http://10.0.0.1:7001'
+pgraft.initial_advertise_peer_urls = 'http://10.0.0.1:7001'
+pgraft.listen_client_urls = 'http://10.0.0.1:2379'
+pgraft.advertise_client_urls = 'http://10.0.0.1:2379'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'my-cluster'
+pgraft.data_dir = '/var/lib/pgraft'
+
+# Optional; these are the defaults
+pgraft.election_timeout = 1000
+pgraft.heartbeat_interval = 100
+pgraft.snapshot_count = 10000
 ```
 
-!!! warning "Important"
-    - `cluster_id` must be identical on all nodes in the cluster
-    - `node_id` must be unique for each node (1, 2, 3, ...)
-    - `port` is for Raft protocol, not PostgreSQL connections
-
-## Consensus Settings
-
-These parameters control the Raft consensus algorithm behavior.
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `pgraft.election_timeout` | int | 1000 | Election timeout in milliseconds |
-| `pgraft.heartbeat_interval` | int | 100 | Heartbeat interval in milliseconds |
-| `pgraft.snapshot_interval` | int | 10000 | Snapshot frequency (entries) |
-| `pgraft.max_log_entries` | int | 1000 | Log compaction threshold |
-
-### Example
-
-```ini
-pgraft.election_timeout = 1000        # milliseconds
-pgraft.heartbeat_interval = 100       # milliseconds
-pgraft.snapshot_interval = 10000      # entries
-pgraft.max_log_entries = 1000         # compaction threshold
-```
-
-### Tuning Guidelines
-
-**Election Timeout**
-
-- Typical range: 500-5000ms
-- Higher values: More stable but slower failover
-- Lower values: Faster failover but more prone to spurious elections
-- Should be **at least 10x** the heartbeat interval
-
-**Heartbeat Interval**
-
-- Typical range: 50-200ms
-- Determines how often leader sends heartbeats
-- Lower values: Better detection of failures, more network traffic
-- Higher values: Less network traffic, slower failure detection
-
-**Snapshot Interval**
-
-- How many log entries before creating a snapshot
-- Affects recovery time and disk usage
-- Typical range: 1000-100000 entries
-
-**Max Log Entries**
-
-- Threshold for log compaction
-- Prevents unbounded log growth
-- Should be larger than snapshot_interval
-
-## Performance Settings
-
-These parameters control batching and compaction behavior.
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `pgraft.batch_size` | int | 100 | Entry batch size for replication |
-| `pgraft.max_batch_delay` | int | 10 | Max batching delay in milliseconds |
-| `pgraft.compaction_threshold` | int | 10000 | Compaction trigger threshold |
-
-### Example
-
-```ini
-pgraft.batch_size = 100
-pgraft.max_batch_delay = 10           # milliseconds
-pgraft.compaction_threshold = 10000
-```
-
-## Security & Monitoring
-
-Optional security and monitoring features.
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `pgraft.auth_enabled` | bool | false | Enable authentication between nodes |
-| `pgraft.tls_enabled` | bool | false | Enable TLS for inter-node communication |
-| `pgraft.metrics_enabled` | bool | false | Enable Prometheus metrics |
-| `pgraft.metrics_port` | int | 9100 | Metrics server port |
-
-### Example
-
-```ini
-pgraft.auth_enabled = false
-pgraft.tls_enabled = false
-pgraft.metrics_enabled = true
-pgraft.metrics_port = 9100
-```
-
-!!! note "Coming Soon"
-    Authentication and TLS features are planned for future releases.
-
-## Complete Configuration Example
-
-Here's a complete configuration for a production 3-node cluster:
-
-=== "Node 1"
-    ```ini
-    # PostgreSQL settings
-    port = 5432
-    shared_preload_libraries = 'pgraft'
-
-    # Core cluster configuration
-    pgraft.cluster_id = 'prod-cluster'
-    pgraft.node_id = 1
-    pgraft.address = '192.168.1.101'
-    pgraft.port = 7001
-    pgraft.data_dir = '/var/lib/postgresql/pgraft'
-
-    # Consensus settings
-    pgraft.election_timeout = 1000
-    pgraft.heartbeat_interval = 100
-    pgraft.snapshot_interval = 10000
-    pgraft.max_log_entries = 1000
-
-    # Performance settings
-    pgraft.batch_size = 100
-    pgraft.max_batch_delay = 10
-    pgraft.compaction_threshold = 10000
-
-    # Monitoring
-    pgraft.metrics_enabled = true
-    pgraft.metrics_port = 9100
-    ```
-
-=== "Node 2"
-    ```ini
-    # PostgreSQL settings
-    port = 5432
-    shared_preload_libraries = 'pgraft'
-
-    # Core cluster configuration
-    pgraft.cluster_id = 'prod-cluster'
-    pgraft.node_id = 2
-    pgraft.address = '192.168.1.102'
-    pgraft.port = 7002
-    pgraft.data_dir = '/var/lib/postgresql/pgraft'
-
-    # Consensus settings (same as node 1)
-    pgraft.election_timeout = 1000
-    pgraft.heartbeat_interval = 100
-    pgraft.snapshot_interval = 10000
-    pgraft.max_log_entries = 1000
-
-    # Performance settings (same as node 1)
-    pgraft.batch_size = 100
-    pgraft.max_batch_delay = 10
-    pgraft.compaction_threshold = 10000
-
-    # Monitoring
-    pgraft.metrics_enabled = true
-    pgraft.metrics_port = 9100
-    ```
-
-=== "Node 3"
-    ```ini
-    # PostgreSQL settings
-    port = 5432
-    shared_preload_libraries = 'pgraft'
-
-    # Core cluster configuration
-    pgraft.cluster_id = 'prod-cluster'
-    pgraft.node_id = 3
-    pgraft.address = '192.168.1.103'
-    pgraft.port = 7003
-    pgraft.data_dir = '/var/lib/postgresql/pgraft'
-
-    # Consensus settings (same as node 1)
-    pgraft.election_timeout = 1000
-    pgraft.heartbeat_interval = 100
-    pgraft.snapshot_interval = 10000
-    pgraft.max_log_entries = 1000
-
-    # Performance settings (same as node 1)
-    pgraft.batch_size = 100
-    pgraft.max_batch_delay = 10
-    pgraft.compaction_threshold = 10000
-
-    # Monitoring
-    pgraft.metrics_enabled = true
-    pgraft.metrics_port = 9100
-    ```
-
-## Applying Configuration Changes
-
-After modifying `postgresql.conf`:
-
-```bash
-# Restart PostgreSQL
-pg_ctl restart -D /path/to/data
-
-# Or reload (for parameters that support reload)
-pg_ctl reload -D /path/to/data
-```
-
-!!! warning "Restart Required"
-    Most pgraft parameters require a PostgreSQL restart because the extension is loaded via `shared_preload_libraries`.
-
-## Verifying Configuration
-
-After starting PostgreSQL, verify your configuration:
+## Viewing the Current Values
 
 ```sql
--- Check if pgraft is loaded
-SELECT * FROM pg_extension WHERE extname = 'pgraft';
-
--- Get current cluster configuration
-SELECT * FROM pgraft.get_cluster_status();
-
--- Check worker status
-SELECT pgraft.get_worker_state();
+SELECT name, setting, context
+FROM pg_settings
+WHERE name LIKE 'pgraft.%'
+ORDER BY name;
 ```
-

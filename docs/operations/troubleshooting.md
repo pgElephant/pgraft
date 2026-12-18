@@ -110,10 +110,10 @@ telnet 127.0.0.1 7002
 
 ```sql
 -- On each node, check configuration
-SHOW pgraft.cluster_id;  -- Must be same on all nodes
-SHOW pgraft.node_id;     -- Must be unique per node
-SHOW pgraft.address;     -- Node's own address
-SHOW pgraft.port;        -- Raft port (not PostgreSQL port)
+SHOW pgraft.name;                  -- Must be unique and appear in initial_cluster
+SHOW pgraft.initial_cluster;       -- Must be identical, in the same order, on all nodes
+SHOW pgraft.initial_cluster_token; -- Must be the same on all nodes
+SHOW pgraft.listen_peer_urls;      -- This node's raft address (not the PostgreSQL port)
 ```
 
 #### 4. Check Logs
@@ -207,10 +207,10 @@ psql -c "SELECT pgraft.get_worker_state();"
 
 ```sql
 -- On the new node
-SHOW pgraft.cluster_id;  -- Must match existing cluster
-SHOW pgraft.node_id;     -- Must match ID used in pgraft.add_node()
-SHOW pgraft.address;     -- Must match address used in pgraft.add_node()
-SHOW pgraft.port;        -- Must match port used in pgraft.add_node()
+SHOW pgraft.initial_cluster_token; -- Must match the existing cluster
+SHOW pgraft.initial_cluster_state; -- Must be 'existing'
+SHOW pgraft.initial_cluster;       -- Position of this node gives the ID used in pgraft.add_node()
+SHOW pgraft.listen_peer_urls;      -- Host and port must match those used in pgraft.add_node()
 ```
 
 ### Solution
@@ -393,23 +393,14 @@ SELECT * FROM pgraft.log_get_replication_status();
 
 ### Solution
 
-#### 1. Tune Batch Settings
+#### 1. Adjust Snapshot Frequency
 
 ```ini
-# Increase batch size for better throughput
-pgraft.batch_size = 200
-pgraft.max_batch_delay = 20
+# More frequent snapshots keep the raft log shorter (takes effect at restart)
+pgraft.snapshot_count = 5000
 ```
 
-#### 2. Adjust Snapshot Frequency
-
-```ini
-# More frequent snapshots reduce log size
-pgraft.snapshot_interval = 5000
-pgraft.max_log_entries = 500
-```
-
-#### 3. Check System Resources
+#### 2. Check System Resources
 
 ```bash
 # CPU usage

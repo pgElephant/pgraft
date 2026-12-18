@@ -257,20 +257,22 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 
 ## Configuration Parameters
 
-### 1. Network Settings
-- `pgraft.listen_address`: IP address to bind
-- `pgraft.listen_port`: Port for Raft communication
-- `pgraft.peer_timeout`: Network timeout for peer connections
+### 1. Membership and Network Settings
+- `pgraft.name`: This member's name
+- `pgraft.initial_cluster`: All members as `name=http://host:port`; a member's raft ID is its position in this list
+- `pgraft.listen_peer_urls`: Host and port the raft peer listener binds to
+- `pgraft.initial_cluster_token`: Shared token that peers use to authenticate each other
 
 ### 2. Raft Parameters
-- `pgraft.heartbeat_interval`: Heartbeat frequency (ms)
-- `pgraft.election_timeout`: Election timeout range (ms)
-- `pgraft.max_log_entries`: Maximum log entries per batch
+- `pgraft.heartbeat_interval`: Heartbeat frequency (ms, in 100 ms ticks)
+- `pgraft.election_timeout`: Election timeout (ms, in 100 ms ticks)
+- `pgraft.snapshot_count`: Applied entries between snapshots
 
-### 3. Operational Settings
-- `pgraft.cluster_name`: Unique cluster identifier
-- `pgraft.debug_enabled`: Enable debug logging
-- `pgraft.health_period_ms`: Health check frequency
+### 3. Storage
+- `pgraft.data_dir`: Directory for this node's raft state
+
+See the [Configuration](../user-guide/configuration.md) reference for
+every parameter.
 
 ## Monitoring and Observability
 

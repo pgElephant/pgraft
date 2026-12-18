@@ -9,7 +9,7 @@ This guide covers common cluster operations and management tasks for **pgraft**.
 
 Before adding a node:
 
-1. **Node is configured** with matching `cluster_id`
+1. **Node is configured** with the same `pgraft.initial_cluster_token` as the cluster
 2. **PostgreSQL is running** on the new node
 3. **pgraft extension is created** and initialized
 4. **Network connectivity** exists between nodes
@@ -24,11 +24,15 @@ Before adding a node:
 # Edit postgresql.conf
 cat >> $PGDATA/postgresql.conf <<EOF
 shared_preload_libraries = 'pgraft'
-pgraft.cluster_id = 'production-cluster'  # Must match existing cluster
-pgraft.node_id = 4                        # Unique ID
-pgraft.address = '192.168.1.14'
-pgraft.port = 7004
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
+pgraft.name = 'node4'
+pgraft.initial_cluster = 'node1=http://192.168.1.11:7001,node2=http://192.168.1.12:7001,node3=http://192.168.1.13:7001,node4=http://192.168.1.14:7001'
+pgraft.listen_peer_urls = 'http://192.168.1.14:7001'
+pgraft.initial_advertise_peer_urls = 'http://192.168.1.14:7001'
+pgraft.listen_client_urls = 'http://192.168.1.14:2379'
+pgraft.advertise_client_urls = 'http://192.168.1.14:2379'
+pgraft.initial_cluster_state = 'existing'
+pgraft.initial_cluster_token = 'production-cluster'   # Must match the cluster
+pgraft.data_dir = '/var/lib/pgraft'
 EOF
 
 # Restart PostgreSQL
@@ -48,7 +52,7 @@ SELECT pgraft.is_leader();
 -- Should return: t
 
 -- Add the new node
-SELECT pgraft.add_node(4, '192.168.1.14', 7004);
+SELECT pgraft.add_node(4, '192.168.1.14', 7001);
 -- Should return: t
 
 -- Verify node was added
@@ -184,30 +188,20 @@ SELECT pgraft.get_term();
 
 ### Updating GUC Parameters
 
-Most pgraft parameters require a PostgreSQL restart:
+Almost every pgraft parameter has context `postmaster` and takes effect
+only after a restart:
 
 ```bash
-# Edit postgresql.conf
-vim $PGDATA/postgresql.conf
-
-# Change parameters (e.g., election timeout)
-pgraft.election_timeout = 2000
-
-# Restart PostgreSQL
+# Edit postgresql.conf, then
 pg_ctl restart -D $PGDATA
 ```
 
-### Dynamic Parameters
-
-Some parameters can be changed without restart (if supported):
-
-```bash
-# Reload configuration
-pg_ctl reload -D $PGDATA
-```
-
-!!! warning "Restart Required"
-    Currently, most pgraft parameters require a full restart because the extension is loaded via `shared_preload_libraries`.
+`pgraft.election_timeout`, `pgraft.heartbeat_interval` and
+`pgraft.snapshot_count` can be changed with a reload without error, but
+pgraft reads them only when the background worker starts, so they too
+take effect only after a restart. Change raft timing on every node, one
+node at a time. See the [Configuration](configuration.md) reference for
+the context of each parameter.
 
 ## Cluster Maintenance
 
@@ -286,13 +280,13 @@ pg_ctl start -D $PGDATA
 # Configure and start them (see "Adding Nodes" above)
 
 # 2. From leader, add node 4
-psql -c "SELECT pgraft.add_node(4, '192.168.1.14', 7004);"
+psql -c "SELECT pgraft.add_node(4, '192.168.1.14', 7001);"
 
 # 3. Wait for node 4 to sync
 sleep 5
 
 # 4. Add node 5
-psql -c "SELECT pgraft.add_node(5, '192.168.1.15', 7005);"
+psql -c "SELECT pgraft.add_node(5, '192.168.1.15', 7001);"
 
 # 5. Verify all 5 nodes
 psql -c "SELECT * FROM pgraft.get_nodes();"
@@ -328,11 +322,13 @@ psql -c "SELECT * FROM pgraft.get_nodes();"
 
 ### Log Compaction
 
-pgraft automatically compacts logs based on configuration:
+pgraft takes a snapshot and compacts the raft log automatically every
+`pgraft.snapshot_count` applied entries (default 10000), keeping the
+most recent 1000 entries so that a follower that is slightly behind
+can catch up without a full snapshot:
 
 ```ini
-pgraft.snapshot_interval = 10000      # Create snapshot every 10k entries
-pgraft.max_log_entries = 1000         # Compact when exceeds threshold
+pgraft.snapshot_count = 10000
 ```
 
 ### Manual Snapshot

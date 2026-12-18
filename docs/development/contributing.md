@@ -369,7 +369,8 @@ Relevant log output
 
 **Configuration**
 \`\`\`ini
-pgraft.cluster_id = 'test'
+pgraft.name = 'node1'
+pgraft.initial_cluster = '...'
 ...
 \`\`\`
 ```
