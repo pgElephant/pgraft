@@ -219,6 +219,10 @@ type StorageState struct {
 // overhead.
 const maxRaftMessageBytes = 64 << 20 // 64 MiB
 
+// tickInterval is how often tickLoop calls Tick().  The election timeout and
+// heartbeat interval are converted to ticks with it.
+const tickInterval = 100 * time.Millisecond
+
 // Deadlines for peer I/O.  A write with no deadline blocks the single Ready
 // consumer indefinitely when a peer is partitioned but its socket never
 // errors, which stalls the whole node.
@@ -246,7 +250,6 @@ var (
 	// Cluster state and synchronization
 	initialized int32
 	running     int32
-	tickCount   uint64 // Counter for periodic logging
 	raftMutex   sync.RWMutex
 	nodesMutex  sync.RWMutex
 	connections map[uint64]*ManagedConnection
@@ -802,14 +805,16 @@ func pgraft_go_start() C.int {
 	raftCtx, raftCancel = context.WithCancel(context.Background())
 	raftDone = make(chan struct{})
 
-	// Start only the goroutines that need to run continuously
-	// Ticker is now called from C worker thread via pgraft_go_tick()
+	// Start the goroutines that run for as long as raft does: the single
+	// Ready consumer, the single tick source, the receiver that steps
+	// incoming messages and the connection monitor.
 	go raftProcessingLoop()
+	go tickLoop(raftNode, raftCtx, stopChan)
 	go messageReceiver()
 	go connectionMonitor()
 
 	atomic.StoreInt32(&running, 1)
-	logInfo("INFO - Started successfully - Ready processing active, tick will be called from worker")
+	logInfo("raft started: Ready processing and ticking every %v", tickInterval)
 
 	return 0
 }
@@ -1139,9 +1144,9 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 
 	// NOTE: Storage creation moved after Raft ID determination
 
-	// Calculate ticks from millisecond values (etcd-style)
-	// Tick interval is 100ms, so we convert timeouts to ticks
-	tickIntervalMs := 100
+	// Calculate ticks from millisecond values (etcd-style); tickLoop ticks
+	// once every tickInterval.
+	tickIntervalMs := int(tickInterval / time.Millisecond)
 	electionTick := electionTimeout / tickIntervalMs
 	heartbeatTick := heartbeatInterval / tickIntervalMs
 
@@ -1550,8 +1555,8 @@ func pgraft_go_start_background() C.int {
 	// etcd/raft requires EXACTLY ONE consumer of raftNode.Ready() that
 	// persists -> sends -> applies -> Advance() in order, and a single tick
 	// source. That single consumer is raftProcessingLoop()/processReady()
-	// (started by pgraft_go_start), and the single tick source is
-	// pgraft_go_tick() (driven by the C background worker).
+	// and the single tick source is tickLoop(), both started by
+	// pgraft_go_start.
 	//
 	// This function used to additionally launch processRaftReady() (a second
 	// Ready consumer) and processRaftTicker() (a second ticker), which raced
@@ -2005,53 +2010,53 @@ func pgraft_go_free_string(str *C.char) {
 	C.free(unsafe.Pointer(str))
 }
 
-// Main processing loop following etcd-io/raft patterns
-// pgraft_go_tick is called by the PostgreSQL background worker on each iteration
-// This is a non-blocking function that processes one tick of Raft work
+// pgraft_go_tick used to drive raft's logical clock from the background
+// worker's loop.  Ticks now come from tickLoop, a goroutine of their own, so
+// this is a no-op kept because the C side still calls it.  It returns 0 while
+// the internal ticker is running and -1 otherwise.
 //
 //export pgraft_go_tick
 func pgraft_go_tick() C.int {
 	if atomic.LoadInt32(&running) == 0 {
-		// Log periodically (not every call to avoid spam)
-		if tickCount%100 == 0 {
-			logInfo("tick() called but not running (tickCount=%d)", tickCount)
-		}
-		tickCount++
-		return -1 // Not running
+		return -1
 	}
-
-	if raftNode == nil {
-		if tickCount%100 == 0 {
-			logInfo("tick() called but raftNode is nil (tickCount=%d)", tickCount)
-		}
-		tickCount++
-		return -1 // Not initialized
-	}
-
-	// Perform one Raft tick
-	raftNode.Tick()
-
-	// Periodically log status for debugging (every 10 ticks = ~1 second)
-	tickCount++
-	if tickCount%10 == 0 {
-		status := raftNode.Status()
-		logInfo("raft status (tick #%d): state=%s, term=%d, lead=%d",
-			tickCount, status.RaftState.String(), status.Term, status.Lead)
-	}
-
-	// FIX #2: Immediate campaign for single-node clusters (after first tick)
-	if tickCount == 1 {
-		logInfo("First tick received! Checking if single-node...")
-		status := raftNode.Status()
-		isSingleNode := len(status.Config.Voters[0]) == 1
-		logInfo("Is single-node? %v (voters: %d)", isSingleNode, len(status.Config.Voters[0]))
-		if isSingleNode && status.RaftState != raft.StateLeader {
-			logInfo("Single-node cluster detected - calling Campaign() immediately")
-			raftNode.Campaign(raftCtx)
-		}
-	}
-
 	return 0
+}
+
+// tickLoop drives raft's logical clock, one Tick() every tickInterval.
+//
+// electionTick and heartbeatTick are computed from the configured timeouts on
+// the assumption that a tick happens every tickInterval.  Ticking from the
+// background worker's loop broke that assumption whenever the worker was busy
+// (a command, a startup delay): a leader that stops ticking stops sending
+// heartbeats and loses its leadership.  A goroutine of its own keeps ticking
+// whatever the worker is doing.
+func tickLoop(node raft.Node, ctx context.Context, stop <-chan struct{}) {
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+
+	first := true
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-ticker.C:
+			node.Tick()
+
+			// A single-member cluster has nobody to wait for, so campaign
+			// straight away instead of after an election timeout.
+			if first {
+				first = false
+				status := node.Status()
+				if len(status.Config.Voters[0]) == 1 && status.RaftState != raft.StateLeader {
+					logInfo("single-member cluster, campaigning immediately")
+					node.Campaign(ctx)
+				}
+			}
+		}
+	}
 }
 
 // Separate Ready processing loop (etcd/raft recommended pattern)
