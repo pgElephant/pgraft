@@ -56,7 +56,7 @@ jobs:
           Version:        ${{ inputs.version }}
           Release:        ${{ inputs.release }}%{?dist}
           Summary:        PostgreSQL extension with Raft consensus protocol
-          License:        PostgreSQL
+          License:        MIT
           URL:            https://github.com/pgElephant/pgraft
           Source0:        %{name}-%{version}.tar.gz
           

@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- RPM packages declare the project's MIT license; Debian packages include the
+  upstream copyright notice and full license text.
+
 - A failed write of raft state no longer stalls the node for good.  The
   write is retried until it succeeds; it used to be abandoned, after which
   the node persisted, sent and applied nothing until PostgreSQL was

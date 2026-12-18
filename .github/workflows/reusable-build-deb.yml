@@ -75,6 +75,7 @@ jobs:
           sed -i "s/1.0.0/${{ inputs.package_version }}/" debian/changelog
           
           cp ${GITHUB_WORKSPACE}/packaging/deb/compat debian/
+          cp LICENSE debian/copyright
           echo "3.0 (native)" > debian/source/format
           
           echo "Debian files created:"

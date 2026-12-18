@@ -6,7 +6,7 @@ Name:           %{sname}_%{pgmajorversion}
 Version:        2.0.0
 Release:        1%{?dist}
 Summary:        Raft consensus extension for PostgreSQL %{pgmajorversion}
-License:        PostgreSQL
+License:        MIT
 URL:            https://github.com/pgelephant/pgraft
 Source0:        %{sname}-%{version}.tar.gz
 

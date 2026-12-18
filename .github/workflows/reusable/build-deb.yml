@@ -119,18 +119,9 @@ jobs:
       - name: Generate debian/source/format
         run: echo "3.0 (native)" > debian/source/format
       
-      - name: Generate debian/copyright
-        run: |
-          cat > debian/copyright << 'COPYRIGHT_EOF'
-          Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-          Upstream-Name: pgraft
-          Source: https://github.com/pgElephant/pgraft
-          
-          Files: *
-          Copyright: 2024-2025 pgElephant, Inc.
-          License: PostgreSQL
-          COPYRIGHT_EOF
-      
+      - name: Install upstream copyright notice
+        run: cp LICENSE debian/copyright
+
       - name: Build DEB package
         run: |
           dpkg-buildpackage -us -uc -b
