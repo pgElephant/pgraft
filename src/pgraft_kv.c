@@ -667,26 +667,25 @@ pgraft_kv_reset(void)
 int
 pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id)
 {
-	pgraft_cluster_t *cluster_state;
-	bool is_leader = false;
 	COMMAND_TYPE cmd_type;
 	bool queued = false;
-	
-	/* Get cluster state from shared memory */
-	cluster_state = pgraft_core_get_shared_memory();
-	if (!cluster_state) {
-		elog(ERROR, "pgraft_kv: cannot access cluster state");
-		return -1;
-	}
-	
-	/* Refresh cluster state from Go layer before checking leader status */
-	pgraft_update_shared_memory_from_go();
-	
-	/* Check if current node is leader */
-	is_leader = (cluster_state->node_id == cluster_state->leader_id);
-	
-	if (!is_leader) {
-		elog(ERROR, "pgraft_kv: write operations only allowed on leader node (current leader: %lld)", (long long)cluster_state->leader_id);
+
+	/*
+	 * Writes are accepted only on the leader.  pgraft_core_is_leader() reads
+	 * the shared state under its lock and reports false while no leader is
+	 * known; comparing node_id with leader_id directly treated a node whose
+	 * raft had not started (both -1) as the leader.
+	 */
+	if (!pgraft_core_is_leader())
+	{
+		int64_t		leader_id = pgraft_core_get_leader_id();
+
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft_kv: write operations are only allowed on the leader node"),
+				 leader_id > 0 ?
+				 errdetail("The current leader is node %lld.", (long long) leader_id) :
+				 errdetail("No leader is known yet.")));
 		return -1;
 	}
 	

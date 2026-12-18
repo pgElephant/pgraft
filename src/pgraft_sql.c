@@ -607,22 +607,13 @@ pgraft_get_term(PG_FUNCTION_ARGS)
 Datum
 pgraft_is_leader(PG_FUNCTION_ARGS)
 {
-	pgraft_cluster_t cluster_state;
-	pgraft_worker_state_t *worker_state;
-	bool is_leader;
-	
-	is_leader = false;
-	
-	if (pgraft_core_get_cluster_state(&cluster_state) == 0)
-	{
-		worker_state = pgraft_worker_get_state();
-		if (worker_state)
-		{
-			is_leader = (cluster_state.leader_id == (int64_t)worker_state->node_id);
-		}
-	}
-	
-	PG_RETURN_BOOL(is_leader);
+	/*
+	 * pgraft_core_is_leader() reports false while no leader is known.  This
+	 * used to compare the cluster's leader_id with the worker's node_id
+	 * directly, and before raft had started both were 0, so every node
+	 * claimed to be the leader.
+	 */
+	PG_RETURN_BOOL(pgraft_core_is_leader());
 }
 
 /*
