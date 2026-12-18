@@ -89,7 +89,7 @@ pgraft/
 ├── docs/                  # Documentation
 ├── Makefile               # Build system (PGXS)
 ├── pgraft.control         # Extension control file
-├── pgraft--2.0.sql      # SQL definitions
+├── pgraft--3.0.sql      # SQL definitions
 └── pgraft--1.0--2.0.sql # Upgrade script from 1.0
 ```
 

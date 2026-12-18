@@ -6,7 +6,7 @@ SELECT extversion, extnamespace::regnamespace AS schema, extrelocatable
   FROM pg_extension WHERE extname = 'pgraft';
  extversion | schema | extrelocatable 
 ------------+--------+----------------
- 2.0        | pgraft | f
+ 3.0        | pgraft | f
 (1 row)
 
 -- Every member of the extension, with its kind.
@@ -47,7 +47,7 @@ SELECT count(*) AS tables
 SELECT pgraft.get_version();
  get_version 
 -------------
- pgraft-2.0
+ pgraft-3.0
 (1 row)
 
 -- Raft runs only in the background worker; init() reports, never starts it.

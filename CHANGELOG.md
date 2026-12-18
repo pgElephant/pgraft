@@ -8,6 +8,9 @@ version.
 
 ## [Unreleased]
 
+Development of pgraft 3.0.  `main` carries extension version 3.0; 2.0 is
+maintained on the `V2_STABLE` branch.
+
 ## [2.0] - 2026-12-18
 
 Correctness and security release, with one breaking change: every SQL object
