@@ -48,7 +48,9 @@ CREATE TABLE IF NOT EXISTS pgraft.log_index_mapping (
 -- Core Raft Functions
 -- ============================================================================
 
--- Initialize pgraft using GUC variables
+-- Report whether the background worker has initialized raft on this node.
+-- Raft is started only by the pgraft background worker; this function never
+-- starts it and is kept for compatibility with earlier releases.
 CREATE OR REPLACE FUNCTION pgraft.init()
 RETURNS boolean
 LANGUAGE C

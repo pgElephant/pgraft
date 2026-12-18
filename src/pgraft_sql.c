@@ -18,6 +18,8 @@
 #include "utils/typcache.h"
 #include "utils/tuplestore.h"
 #include "utils/guc.h"
+#include "miscadmin.h"
+#include "storage/spin.h"
 
 #include "../include/pgraft.h"
 #include "../include/pgraft_sql.h"
@@ -74,9 +76,21 @@ pgraft_init_from_gucs(void)
 	int			result;
 	int			i;
 	
+	/*
+	 * Raft runs only in the pgraft background worker.  A raft node started
+	 * anywhere else would share the worker's member name, node ID, data
+	 * directory and peer port, giving the cluster two voters with one
+	 * identity.  pgraft_go_is_initialized() below cannot catch that, because
+	 * it only knows about the Go library loaded into the calling process.
+	 */
+	if (MyBackendType != B_BG_WORKER)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pgraft: raft can only be initialized by the pgraft background worker")));
+
 	elog(LOG, "pgraft_init_from_gucs: initializing raft with etcd-style configuration");
-	
-	/* Check if already initialized (background worker may have already done this) */
+
+	/* Check if already initialized in this process */
 	if (pgraft_go_is_initialized())
 	{
 		elog(LOG, "pgraft_init_from_gucs: raft already initialized, skipping");
@@ -273,33 +287,49 @@ pgraft_init_from_gucs(void)
 }
 
 /*
- * SQL wrapper for pgraft_init() - just calls the internal init function
+ * pgraft.init()
+ *
+ * Kept for compatibility only.  Raft is started by the pgraft background
+ * worker from the pgraft.* settings as soon as the server starts; there is
+ * nothing for a SQL session to initialize, and it must not try: a raft node
+ * started in this process would join the cluster as a second member with the
+ * worker's identity.  So this only reports whether the worker has brought
+ * raft up on this node.
  */
 Datum
 pgraft_init(PG_FUNCTION_ARGS)
 {
-	int result;
-	
-	elog(LOG, "pgraft_init: SQL function called");
-	result = pgraft_init_from_gucs();
-	
-	if (result != 0)
-	{
-		elog(WARNING, "pgraft_init: initialization failed");
-		PG_RETURN_BOOL(false);
-	}
-	
-	elog(LOG, "pgraft_init: initialization successful");
-    PG_RETURN_BOOL(true);
+	pgraft_worker_state_t *worker_state;
+	pgraft_cluster_t *cluster;
+	bool		running;
+	bool		initialized;
+
+	worker_state = pgraft_worker_get_state();
+	cluster = pgraft_core_get_shared_memory();
+
+	running = (worker_state->status == WORKER_STATUS_RUNNING);
+
+	SpinLockAcquire(&cluster->mutex);
+	initialized = cluster->initialized;
+	SpinLockRelease(&cluster->mutex);
+
+	if (running && initialized)
+		PG_RETURN_BOOL(true);
+
+	ereport(NOTICE,
+			(errmsg("pgraft: raft has not been initialized by the background worker yet"),
+			 errhint("Raft is started automatically by the pgraft background worker; "
+					 "check pgraft.get_worker_state() and the server log.")));
+	PG_RETURN_BOOL(false);
 }
 
 /*
- * Initialize pgraft using GUC variables (parameterless version)
+ * Older entry point for pgraft.init(); behaves exactly the same and never
+ * starts raft in the calling process.
  */
 Datum
 pgraft_init_guc(PG_FUNCTION_ARGS)
 {
-	/* Same as pgraft_init but uses GUC variables */
 	return pgraft_init(fcinfo);
 }
 
