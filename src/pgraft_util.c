@@ -486,7 +486,7 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	 * keeps it and tries again.
 	 */
 	if (state == NULL)
-		return PGRAFT_APPLY_RETRY;
+		return PGRAFT_ENQUEUE_RETRY;
 
 	/*
 	 * Reject payloads that would not leave room for a NUL terminator.  The
@@ -498,7 +498,7 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	if (data_len > PGRAFT_APPLY_MAX_PAYLOAD)
 	{
 		pg_atomic_fetch_add_u64(&state->apply_dropped_size, 1);
-		return PGRAFT_APPLY_TOO_LARGE;
+		return PGRAFT_ENQUEUE_TOO_LARGE;
 	}
 
 	/* Producer owns apply_write; it only needs to observe the consumer's
@@ -514,7 +514,7 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	if (write_pos - read_pos >= (uint64) MAX_APPLY_ENTRIES)
 	{
 		pg_atomic_fetch_add_u64(&state->apply_dropped_full, 1);
-		return PGRAFT_APPLY_RETRY;
+		return PGRAFT_ENQUEUE_RETRY;
 	}
 
 	entry = &state->apply_queue[write_pos % MAX_APPLY_ENTRIES];
@@ -534,7 +534,7 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 	pg_write_barrier();
 	pg_atomic_write_u64(&state->apply_write, write_pos + 1);
 
-	return PGRAFT_APPLY_ENQUEUED;
+	return PGRAFT_ENQUEUE_OK;
 }
 
 /*
