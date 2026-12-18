@@ -27,9 +27,9 @@
  * Callback from Go when a Raft entry is committed.
  * Enqueues the entry for application by the background worker.
  *
- * Returns PGRAFT_APPLY_ENQUEUED (0) once the entry is in the queue,
- * PGRAFT_APPLY_RETRY (1) when the queue has no room yet and the caller must
- * try again later, and PGRAFT_APPLY_TOO_LARGE (-1) for a payload that can
+ * Returns PGRAFT_ENQUEUE_OK (0) once the entry is in the queue,
+ * PGRAFT_ENQUEUE_RETRY (1) when the queue has no room yet and the caller must
+ * try again later, and PGRAFT_ENQUEUE_TOO_LARGE (-1) for a payload that can
  * never fit.
  *
  * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.

@@ -240,9 +240,9 @@ void		pgraft_mark_command_rejected(const char *client_id, const char *reason);
 #define PGRAFT_APPLY_MAX_PAYLOAD (sizeof(((pgraft_apply_entry_t *) 0)->data) - 1)
 
 /* Results of pgraft_enqueue_apply_entry() */
-#define PGRAFT_APPLY_ENQUEUED	0	/* entry is in the ring */
-#define PGRAFT_APPLY_RETRY		1	/* ring full or no consumer yet: try again */
-#define PGRAFT_APPLY_TOO_LARGE	(-1)	/* payload can never fit */
+#define PGRAFT_ENQUEUE_OK		0	/* entry is in the ring */
+#define PGRAFT_ENQUEUE_RETRY	1	/* ring full or no consumer yet: try again */
+#define PGRAFT_ENQUEUE_TOO_LARGE	(-1)	/* payload can never fit */
 
 /* Apply queue functions (for Raft log replication) */
 int			pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);
