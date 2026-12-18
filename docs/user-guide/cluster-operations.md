@@ -128,7 +128,7 @@ Elections occur when:
 
 - Cluster starts (initial election)
 - Current leader fails
-- Network partition isolates leader
+- Network partition isolates leader (the isolated leader steps down by itself after one election timeout without contact with a majority)
 - Leader explicitly steps down (future feature)
 
 ### Monitoring Elections
@@ -421,6 +421,12 @@ psql -h partition2_node -c "SELECT pgraft.is_leader();"
 
 # Only one will return 't'
 ```
+
+A leader cut off on the minority side does not keep calling itself leader. Once
+an election timeout (`pgraft.election_timeout`) passes without contact with a
+majority it steps down, and from then on `pgraft.is_leader()` returns `f` there
+and `pgraft.get_leader()` reports no leader. Allow for that delay when checking
+straight after creating the partition.
 
 ### Complete Cluster Failure
 
