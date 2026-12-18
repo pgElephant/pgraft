@@ -1,158 +1,140 @@
 
 # Quick Start
 
-Get your first **pgraft** cluster up and running in minutes!
+This page sets up a three-node **pgraft** cluster. It assumes pgraft is
+already [installed](installation.md) on every node, and uses three hosts,
+`10.0.0.1`, `10.0.0.2` and `10.0.0.3`; substitute your own addresses.
 
-## Step 1: Configure PostgreSQL
+Raft runs inside a PostgreSQL background worker that starts with the
+server. The cluster is formed from configuration alone: there is no SQL
+step to initialize raft or to add the initial members.
 
-Add these settings to your `postgresql.conf`:
+## Step 1: Create the State Directory
+
+On every node, create the directory that will hold raft state and give
+it to the operating system user that runs PostgreSQL:
+
+```bash
+sudo mkdir -p /var/lib/pgraft
+sudo chown postgres:postgres /var/lib/pgraft
+sudo chmod 700 /var/lib/pgraft
+```
+
+Keep this directory outside the PostgreSQL data directory, so that tools
+such as `pg_basebackup` do not copy one node's raft state to another.
+The Debian and RPM packages create `/var/lib/pgraft` for you.
+
+## Step 2: Configure PostgreSQL
+
+Add these settings to `postgresql.conf` on **node1**:
 
 ```ini
 shared_preload_libraries = 'pgraft'
 
-# Cluster identification and networking
 pgraft.name = 'node1'
-pgraft.listen_address = '0.0.0.0:7001'
-pgraft.initial_cluster = 'node1=127.0.0.1:7001,node2=127.0.0.1:7002,node3=127.0.0.1:7003'
-
-# Storage location
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
-
-# Consensus settings (optional, these are defaults)
-pgraft.election_timeout = 1000        # milliseconds
-pgraft.heartbeat_interval = 100       # milliseconds
-pgraft.snapshot_interval = 10000      # entries
+pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001'
+pgraft.listen_peer_urls = 'http://10.0.0.1:7001'
+pgraft.initial_advertise_peer_urls = 'http://10.0.0.1:7001'
+pgraft.listen_client_urls = 'http://10.0.0.1:2379'
+pgraft.advertise_client_urls = 'http://10.0.0.1:2379'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'my-cluster'
+pgraft.data_dir = '/var/lib/pgraft'
 ```
 
-!!! tip "Configuration Tips"
-    - `pgraft.name` must be unique for each node and match a name in `initial_cluster`
-    - `pgraft.initial_cluster` must be identical on all nodes
-    - Node IDs are automatically assigned based on position in `initial_cluster`
-    - `listen_address` is for Raft communication (not PostgreSQL port)
+On **node2** and **node3**, use the same settings, changing only
+`pgraft.name` and the four URLs that name the node's own address:
 
-## Step 2: Restart PostgreSQL
+```ini
+# node2
+pgraft.name = 'node2'
+pgraft.listen_peer_urls = 'http://10.0.0.2:7001'
+pgraft.initial_advertise_peer_urls = 'http://10.0.0.2:7001'
+pgraft.listen_client_urls = 'http://10.0.0.2:2379'
+pgraft.advertise_client_urls = 'http://10.0.0.2:2379'
+```
+
+```ini
+# node3
+pgraft.name = 'node3'
+pgraft.listen_peer_urls = 'http://10.0.0.3:7001'
+pgraft.initial_advertise_peer_urls = 'http://10.0.0.3:7001'
+pgraft.listen_client_urls = 'http://10.0.0.3:2379'
+pgraft.advertise_client_urls = 'http://10.0.0.3:2379'
+```
+
+!!! important "Rules for these settings"
+    - `shared_preload_libraries = 'pgraft'` is mandatory. pgraft does not
+      work when loaded any other way.
+    - `pgraft.initial_cluster` must be **identical**, including the order
+      of the members, on every node. Each node's raft ID is its position
+      in this list (the first member is ID 1).
+    - Every URL must start with `http://`. A URL without a scheme is
+      rejected.
+    - `pgraft.name` must match one of the names in `pgraft.initial_cluster`.
+    - `pgraft.listen_peer_urls` is required. The peer port (7001 here) is
+      used only for raft traffic between nodes; it is not the PostgreSQL
+      port.
+    - `pgraft.initial_cluster_token` must be the same on every node.
+
+To try pgraft on a single machine, give each node its own PostgreSQL
+port and data directory, its own `pgraft.data_dir`, and its own peer
+port on `127.0.0.1`, for example
+`node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003`.
+
+The peer port carries raft traffic with no encryption. Allow it through
+the firewall only between the cluster's nodes; see
+[Best Practices](../operations/best-practices.md).
+
+## Step 3: Start PostgreSQL
+
+Start (or restart) PostgreSQL on all three nodes:
 
 ```bash
-# Restart PostgreSQL to load the extension
-pg_ctl restart -D /path/to/data
+pg_ctl -D /path/to/data restart
 ```
 
-## Step 3: Create Extension
+The pgraft background worker starts a few seconds after the server and
+the nodes elect a leader once a majority of them are running.
 
-Connect to PostgreSQL and create the extension:
+## Step 4: Create the Extension
+
+Connect to each node as a superuser and create the extension. This
+installs the SQL functions and views in the `pgraft` schema; it does not
+start or configure raft.
 
 ```sql
--- Create extension (automatically initializes from configuration)
 CREATE EXTENSION pgraft;
 ```
 
-The extension will automatically initialize using the settings from `postgresql.conf`.
+## Step 5: Verify the Cluster
 
-## Step 4: Set Up Additional Nodes
-
-Repeat steps 1-3 on other nodes with different `pgraft.name` values:
-
-**Node 2** (`postgresql.conf`):
-```ini
-pgraft.name = 'node2'
-pgraft.listen_address = '0.0.0.0:7002'
-pgraft.initial_cluster = 'node1=127.0.0.1:7001,node2=127.0.0.1:7002,node3=127.0.0.1:7003'
-```
-
-**Node 3** (`postgresql.conf`):
-```ini
-pgraft.name = 'node3'
-pgraft.listen_address = '0.0.0.0:7003'
-pgraft.initial_cluster = 'node1=127.0.0.1:7001,node2=127.0.0.1:7002,node3=127.0.0.1:7003'
-```
-
-!!! important "Initial Cluster Configuration"
-    The `initial_cluster` string must be **identical** on all nodes. This ensures consistent node ID assignment based on the order in the list.
-
-## Step 5: Verify Cluster Formation
-
-Wait a few seconds for leader election, then check the cluster status:
+On any node:
 
 ```sql
--- Check cluster status
-SELECT * FROM pgraft.get_cluster_status();
-
--- View all nodes (automatically discovered from initial_cluster)
-SELECT * FROM pgraft.get_nodes();
-
--- Check if current node is leader
+-- Is this node the leader? (false on every node until a leader is elected)
 SELECT pgraft.is_leader();
-```
 
-!!! success "Automatic Node Discovery"
-    Nodes are automatically added to the cluster based on the `initial_cluster` configuration. No manual `pgraft.add_node()` calls are needed for initial setup!
+-- Raft ID of the current leader, and the current term
+SELECT pgraft.get_leader(), pgraft.get_term();
 
-## Step 6: Verify Cluster Health
-
-On any node, check the cluster status:
-
-```sql
--- Get cluster status
-SELECT * FROM pgraft.get_cluster_status();
-
--- Get all nodes
+-- Cluster members as this node sees them
 SELECT * FROM pgraft.get_nodes();
 
--- Check worker status
+-- State of the background worker
 SELECT pgraft.get_worker_state();
 ```
 
-??? success "Expected Output"
-    ```sql
-    SELECT * FROM pgraft.get_nodes();
-    
-     node_id |   address   | port | is_leader 
-    ---------+-------------+------+-----------
-           1 | 127.0.0.1   | 7001 | t
-           2 | 127.0.0.1   | 7002 | f
-           3 | 127.0.0.1   | 7003 | f
-    (3 rows)
-    ```
+Exactly one node should report `is_leader()` as true, and all nodes
+should report the same leader and term.
 
-## Quick Health Check
-
-Run this query to quickly verify your cluster is healthy:
-
-```sql
-SELECT 
-    pgraft.is_leader() as is_leader,
-    pgraft.get_term() as term,
-    pgraft.get_leader() as leader_id,
-    pgraft.get_worker_state() as worker;
-```
-
-!!! success "Success"
-    You now have a working pgraft cluster with automatic leader election and log replication!
+If no leader appears, check the PostgreSQL log on each node for lines
+starting with `pgraft:`, and see
+[Troubleshooting](../operations/troubleshooting.md).
 
 ## Next Steps
 
-- [Learn more about configuration options](../user-guide/configuration.md)
-- [Follow the complete tutorial](../user-guide/tutorial.md)
-- [Understand the architecture](../concepts/architecture.md)
-- [Learn about automatic replication](../concepts/automatic-replication.md)
-
-## Using the Test Harness
-
-For testing and development, use the included test harness:
-
-```bash
-cd examples
-
-# Destroy existing cluster
-./run.sh --destroy
-
-# Initialize new cluster
-./run.sh --init
-
-# Check status
-./run.sh --status
-
-# View logs
-tail -f logs/primary1/postgresql.log
-```
-
+- [Configuration reference](../user-guide/configuration.md)
+- [Cluster operations](../user-guide/cluster-operations.md), including
+  adding a node to a running cluster
+- [Architecture](../concepts/architecture.md)

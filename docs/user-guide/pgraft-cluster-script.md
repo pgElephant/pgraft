@@ -46,10 +46,10 @@ The script creates a PostgreSQL cluster with:
 
 ## Installation
 
-The script is located in the `examples/` directory:
+The script is located in the `scripts/` directory:
 
 ```bash
-cd pgraft/examples
+cd pgraft/scripts
 chmod +x pgraft_cluster.py
 ```
 
@@ -159,12 +159,21 @@ Each node is configured with:
 ```ini
 shared_preload_libraries = 'pgraft'
 
-# Node-specific configuration
-pgraft.name = 'primary'  # or 'replica1', 'replica2'
-pgraft.listen_address = '0.0.0.0:7001'  # port varies per node
-pgraft.initial_cluster = 'primary=pgraft-primary:7001,replica1=pgraft-replica1:7002,replica2=pgraft-replica2:7003'
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
+# Node-specific configuration (shown for the primary; the name, ports and
+# host names vary per node)
+pgraft.name = 'primary'
+pgraft.data_dir = '/var/lib/postgresql/pgraft-data'
+pgraft.listen_peer_urls = 'http://0.0.0.0:7001'
+pgraft.listen_client_urls = 'http://0.0.0.0:<metrics port>'
+pgraft.initial_advertise_peer_urls = 'http://pgraft-primary:7001'
+pgraft.advertise_client_urls = 'http://pgraft-primary:<metrics port>'
+pgraft.initial_cluster = 'primary=http://pgraft-primary:7001,replica1=http://pgraft-replica1:7002,replica2=http://pgraft-replica2:7003'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'pgraft-cluster'
 ```
+
+Every URL in `pgraft.initial_cluster` must start with `http://`; the
+script generates them that way.
 
 ---
 
