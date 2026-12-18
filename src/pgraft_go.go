@@ -885,7 +885,8 @@ func pgraft_go_get_nodes() *C.char {
 
 	logInfo("pgraft_go_get_nodes called - initialClusterMembers size: %d", len(initialClusterMembers))
 
-	// Get raft status to check which nodes are active/reachable
+	// Work out which nodes are active.  A node missing from activeNodes is one
+	// this node has no way of observing, and is reported as unknown (null).
 	raftMutex.RLock()
 	var activeNodes map[uint64]bool
 	var isLeader bool
@@ -903,15 +904,23 @@ func pgraft_go_get_nodes() *C.char {
 				activeNodes[id] = id == status.ID || peerHeardRecently(id, now)
 			}
 		} else {
-			// Followers: can't use Progress (only leaders track that)
-			// Instead, mark nodes as active based on whether we've seen them recently
-			// For simplicity, mark the leader and self as active, others unknown
-			if status.Lead != 0 {
-				activeNodes[status.Lead] = true // Leader is definitely active
-				activeNodes[status.ID] = true   // Self is active
-				// Mark other nodes based on Config (members in current configuration)
-				for id := range status.Config.Voters[0] {
+			// A node that is not the leader exchanges messages only with
+			// the leader, apart from votes during an election.  It can
+			// therefore vouch for itself, for any peer it happens to have
+			// heard from within the last election timeout, and against a
+			// leader that has gone silent.  It knows nothing about the
+			// other members, with or without a leader, and must not guess.
+			now := time.Now()
+			activeNodes[status.ID] = true
+			for i := range initialClusterMembers {
+				id := uint64(i + 1)
+				if id == status.ID {
+					continue
+				}
+				if peerHeardRecently(id, now) {
 					activeNodes[id] = true
+				} else if id == status.Lead {
+					activeNodes[id] = false
 				}
 			}
 		}
@@ -924,9 +933,13 @@ func pgraft_go_get_nodes() *C.char {
 	for i, member := range initialClusterMembers {
 		nodeID := uint64(i + 1) // IDs start from 1
 
-		isActive := false
-		if activeNodes != nil {
-			isActive = activeNodes[nodeID]
+		// nil is marshalled as JSON null.  The leader hears from every
+		// member, so a member it has no record of is simply not active.
+		var isActive interface{}
+		if active, known := activeNodes[nodeID]; known {
+			isActive = active
+		} else if isLeader {
+			isActive = false
 		}
 
 		logInfo("adding node to list: name=%s, id=%d, address=%s, active=%v", member.name, nodeID, member.addr, isActive)
