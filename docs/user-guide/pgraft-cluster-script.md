@@ -38,9 +38,11 @@ The script creates a PostgreSQL cluster with:
 
 ## Prerequisites
 
-- **Docker** installed and running
+- **Docker** installed and running in a disposable test environment
+- **Docker image**: `postgres-pgraft:17` with pgraft installed
 - **Python 3** (3.7 or higher)
-- **Network port availability**: 5432-5434 (PostgreSQL), 7001-7003 (Raft)
+- **Available host ports**: 7001–7003 (PostgreSQL), 8001–8003 (Raft),
+  and 9191–9193 (client ports published by the helper)
 
 ---
 
@@ -50,7 +52,7 @@ The script is located in the `scripts/` directory:
 
 ```bash
 cd pgraft/scripts
-chmod +x pgraft_cluster.py
+./pgraft_cluster.py --help
 ```
 
 ---
@@ -63,27 +65,12 @@ chmod +x pgraft_cluster.py
 ./pgraft_cluster.py --docker --init --nodes 3
 ```
 
-This command will:
+The helper uses the existing `postgres-pgraft:17` image; it does not build it.
+It creates the `pgraft-network` Docker network, starts one PostgreSQL primary
+and two streaming replicas, and waits for the pgraft cluster to elect a leader.
 
-1. Build a Docker image with PostgreSQL 17 and pgraft
-2. Create a Docker network (`pgraft-network`)
-3. Start 3 PostgreSQL containers (1 primary + 2 replicas)
-4. Configure streaming replication
-5. Initialize pgraft on all nodes
-6. Wait for Raft leader election
-
-**Expected Output:**
-
-```
-✓ Initializing 1 primary + 2 replicas with pgraft Raft cluster...
-✓ Creating Docker network...
-✓ Building Docker image...
-✓ Starting primary node (pgraft-primary)...
-✓ Configuring replica pgraft-replica1...
-✓ Configuring replica pgraft-replica2...
-✓ Waiting for Raft leader election...
-✓ Cluster initialized successfully!
-```
+Use a disposable Docker environment: initialization removes existing containers
+whose names match `pgraft-`.
 
 ---
 
@@ -130,7 +117,9 @@ Leader: Node 1
 ./pgraft_cluster.py --docker --destroy
 ```
 
-Removes all containers and the Docker network.
+Removes the primary, the first two replicas, and the Docker network for this
+three-node example. It does not remove additional replicas started using a
+larger `--nodes` value.
 
 ---
 
@@ -144,36 +133,28 @@ The script uses `postgres-pgraft:17` image with:
 - pgraft extension pre-installed
 - Required configuration files
 
-### Network Ports
+### Network ports
 
-| Node     | PostgreSQL Port | Raft Port |
-|----------|----------------|-----------|
-| Primary  | 5432           | 7001      |
-| Replica1 | 5433           | 7002      |
-| Replica2 | 5434           | 7003      |
+| Node | PostgreSQL host port | Raft peer port | Client port published by the helper |
+|---|---:|---:|---:|
+| Primary | 7001 | 8001 | 9191 |
+| Replica 1 | 7002 | 8002 | 9192 |
+| Replica 2 | 7003 | 8003 | 9193 |
 
-### pgraft Configuration
+PostgreSQL listens on port 5432 inside each container.
 
-Each node is configured with:
+### pgraft configuration
+
+The helper generates the same ordered membership list on all three nodes:
 
 ```ini
-shared_preload_libraries = 'pgraft'
-
-# Node-specific configuration (shown for the primary; the name, ports and
-# host names vary per node)
-pgraft.name = 'primary'
-pgraft.data_dir = '/var/lib/postgresql/pgraft-data'
-pgraft.listen_peer_urls = 'http://0.0.0.0:7001'
-pgraft.listen_client_urls = 'http://0.0.0.0:<metrics port>'
-pgraft.initial_advertise_peer_urls = 'http://pgraft-primary:7001'
-pgraft.advertise_client_urls = 'http://pgraft-primary:<metrics port>'
-pgraft.initial_cluster = 'primary=http://pgraft-primary:7001,replica1=http://pgraft-replica1:7002,replica2=http://pgraft-replica2:7003'
-pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'pgraft-cluster'
+pgraft.initial_cluster = 'primary=http://pgraft-primary:8001,replica1=http://pgraft-replica1:8002,replica2=http://pgraft-replica2:8003'
 ```
 
-Every URL in `pgraft.initial_cluster` must start with `http://`; the
-script generates them that way.
+Each member URL contains a Docker hostname and a Raft peer port, not the
+PostgreSQL port used by `psql`. Each instance sets its own `pgraft.name`,
+listening and advertised peer/client URLs, and uses a separate container-local
+`/var/lib/postgresql/pgraft-data` directory for Raft state.
 
 ---
 
@@ -273,7 +254,7 @@ docker ps -a
 docker logs pgraft-primary
 
 # Check ports
-netstat -an | grep -E '5432|5433|5434|7001|7002|7003'
+netstat -an | grep -E '700[1-3]|800[1-3]|919[1-3]'
 ```
 
 ### Replication Not Working
