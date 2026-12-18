@@ -143,4 +143,21 @@ int64_t		pgraft_kv_get_last_applied_index(void);
  */
 int			pgraft_kv_advance_applied_index(int64_t log_index);
 
+/*
+ * Raft snapshots of the store.  The image has the same layout as
+ * kv_store.dat, with the snapshot's raft index as its applied index.
+ *
+ * pgraft_kv_serialize_snapshot() returns a malloc'd image of the store as it
+ * stands, recorded as the state at log_index; the caller must ensure that
+ * every entry up to log_index, and nothing after it, has been applied.
+ * Returns NULL (after a WARNING) if memory runs out.
+ *
+ * pgraft_kv_restore_snapshot() replaces the store with an image taken at
+ * log_index and saves it to disk.  It does nothing if the store has already
+ * applied past log_index.  Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED for an
+ * image that is not valid, or PGRAFT_KV_PERSIST_FAILED.
+ */
+char	   *pgraft_kv_serialize_snapshot(int64_t log_index, size_t *len);
+int			pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len);
+
 #endif

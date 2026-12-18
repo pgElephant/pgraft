@@ -118,6 +118,15 @@ extern PGDLLEXPORT unsigned long pgraft_apply_max_payload_from_go(void);
 extern PGDLLEXPORT unsigned long long pgraft_applied_index_from_go(void);
 
 /*
+ * Callbacks from the Go layer for raft snapshots of the state machine: queue
+ * the restore of a received or recovered snapshot, ask the worker to
+ * serialize the state machine at an index, and collect the result.
+ */
+extern PGDLLEXPORT int pgraft_enqueue_snapshot_restore_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
+extern PGDLLEXPORT int pgraft_enqueue_snapshot_take_from_go(unsigned long long raft_index);
+extern PGDLLEXPORT char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len);
+
+/*
  * Note: Key-value operations (put/get/delete) are declared in pgraft_kv.h
  */
 

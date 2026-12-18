@@ -33,6 +33,14 @@ extern unsigned long pgraft_apply_max_payload_from_go(void);
 // raft can be configured with Applied and skip redelivering that history.
 extern unsigned long long pgraft_applied_index_from_go(void);
 
+// Raft snapshots of the state machine (see pgraft_go_callbacks.c): queue the
+// restore of a snapshot image in log order with the committed entries, ask
+// the worker to serialize the state machine once it has applied an index,
+// and collect the image it produced.
+extern int pgraft_enqueue_snapshot_restore_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
+extern int pgraft_enqueue_snapshot_take_from_go(unsigned long long raft_index);
+extern char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len);
+
 typedef struct pgraft_go_cluster_member {
 	char   *name;
 	char   *peer_host;
@@ -177,7 +185,9 @@ type StorageState struct {
 // authentication, so anything that can reach the peer port can send one - and
 // an unbounded make([]byte, msgLen) on a uint32 lets a single frame request up
 // to 4 GiB.  This is comfortably above MaxSizePerMsg (1 MiB) plus protobuf
-// overhead.
+// overhead, and above the largest MsgSnap: a snapshot carries the whole
+// key/value store, which is bounded at 1000 entries and serializes to about
+// 1.3 MiB.
 const maxRaftMessageBytes = 64 << 20 // 64 MiB
 
 // tickInterval is how often tickLoop calls Tick().  The election timeout and
@@ -1634,6 +1644,36 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	// the C layer is the authority for how far we actually got.
 	startApplied := recoverAppliedIndex()
 
+	// If storage holds a snapshot newer than the key/value store - its
+	// kv_store.dat was lost, or is older than a snapshot received from the
+	// leader - restore the store from the snapshot before anything is
+	// replayed.  The restore goes into the apply queue ahead of every entry
+	// raft is about to hand out, so the worker carries it out first, and the
+	// node resumes at the snapshot's index.
+	snap, err := raftStorage.Snapshot()
+	if err != nil {
+		logError("cannot read the raft snapshot: %v", err)
+		return -1
+	}
+	if !raft.IsEmptySnap(snap) {
+		snapshotLastIndex = snap.Metadata.Index
+		if snap.Metadata.Index > startApplied {
+			if len(snap.Data) == 0 {
+				logWarning("the raft snapshot at index %d carries no state machine data "+
+					"(it was written by an older release), so the key/value store, at "+
+					"index %d, cannot be restored from it", snap.Metadata.Index, startApplied)
+			} else if !queueSnapshotRestore(snap, false) {
+				logError("cannot queue the restore of the raft snapshot at index %d",
+					snap.Metadata.Index)
+				return -1
+			} else {
+				logInfo("restoring the key/value store, at index %d, from the raft "+
+					"snapshot at index %d", startApplied, snap.Metadata.Index)
+				startApplied = snap.Metadata.Index
+			}
+		}
+	}
+
 	if startApplied > hardState.Commit {
 		// Never claim to have applied more than is committed: raft panics
 		// if Applied is beyond its commit index.
@@ -2269,9 +2309,20 @@ func processReady(rd raft.Ready) {
 		debugLog("Sent %d messages", len(rd.Messages))
 	}
 
-	// 5a. Apply the snapshot to the state machine (advance appliedIndex).
+	// 5a. Apply the snapshot to the state machine.  The restore is queued
+	//     ahead of this Ready's committed entries, which all come after the
+	//     snapshot, and behind every entry queued before; appliedIndex then
+	//     moves to the snapshot's index, so no entry it covers is queued
+	//     afterwards.
 	if !raft.IsEmptySnap(rd.Snapshot) {
+		if !queueSnapshotRestore(rd.Snapshot, true) {
+			logInfo("stopping with a snapshot not yet applied, not advancing")
+			return
+		}
 		atomic.StoreUint64(&appliedIndex, rd.Snapshot.Metadata.Index)
+		if rd.Snapshot.Metadata.Index > snapshotLastIndex {
+			snapshotLastIndex = rd.Snapshot.Metadata.Index
+		}
 		logInfo("Snapshot applied, appliedIndex updated to %d", rd.Snapshot.Metadata.Index)
 	}
 
@@ -2637,6 +2688,49 @@ func enqueueForApply(entry raftpb.Entry) bool {
 		case <-raftCtx.Done():
 			return false
 		case <-stopChan:
+			return false
+		case <-time.After(applyRetryDelay):
+		}
+	}
+}
+
+// queueSnapshotRestore hands a snapshot's state machine image to the C apply
+// queue, in order with the committed entries.  With wait set it waits for
+// room as enqueueForApply does, and returns false only if the node is shut
+// down first; without it, it tries once.
+//
+// A snapshot with no data was written before snapshots carried the state
+// machine.  It holds nothing to restore, and the store is left as it is
+// rather than emptied.
+func queueSnapshotRestore(snap raftpb.Snapshot, wait bool) bool {
+	index := snap.Metadata.Index
+	if len(snap.Data) == 0 {
+		logWarning("raft snapshot at index %d carries no state machine data "+
+			"(it was written by an older release); the key/value store is "+
+			"left as it is", index)
+		return true
+	}
+
+	// The worker frees the copy once it has restored from it.
+	data := C.CBytes(snap.Data)
+	for {
+		rc := C.pgraft_enqueue_snapshot_restore_from_go(C.ulonglong(index),
+			(*C.char)(data), C.ulong(len(snap.Data)))
+		if int(rc) == applyEnqueued {
+			logInfo("queued the restore of the state machine from the snapshot "+
+				"at index %d (%d bytes)", index, len(snap.Data))
+			return true
+		}
+		if !wait {
+			C.free(data)
+			return false
+		}
+		select {
+		case <-raftCtx.Done():
+			C.free(data)
+			return false
+		case <-stopChan:
+			C.free(data)
 			return false
 		case <-time.After(applyRetryDelay):
 		}
@@ -3370,15 +3464,47 @@ func currentConfState() (raftpb.ConfState, bool) {
 	return confState, len(confState.Voters) > 0
 }
 
-// maybeCompactLog snapshots the state machine and truncates the log behind it
-// once snapshotThreshold entries have been applied since the last snapshot.
+// Snapshots of the state machine are taken by the background worker, which
+// applies entries asynchronously: when raft's appliedIndex reaches M, the
+// key/value store may still be some way behind.  So a snapshot is not taken
+// at appliedIndex directly.  Instead a request is put in the apply queue
+// right behind entry M; the worker reaches it with exactly the entries up to
+// M applied, serializes the store and hands the image back, and the next
+// Ready turns it into a raft snapshot at M with the configuration as it was
+// at M, and compacts the log behind it.
+//
+// snapshotRequestIndex is the index of the request outstanding, or 0, and
+// snapshotRequestConf the configuration at that index.  Both are used only by
+// the Ready-processing goroutine.
+var (
+	snapshotRequestIndex uint64
+	snapshotRequestConf  raftpb.ConfState
+)
+
+// maybeCompactLog turns a state machine image the worker produced into a
+// snapshot and compacts the log behind it, and asks for a new image once
+// snapshotThreshold entries have been applied since the last snapshot.
 //
 // Called only from processReady (the single Ready consumer), so it needs no
 // locking of its own beyond what the storage provides.
 func maybeCompactLog() {
+	collectSnapshot()
+	requestSnapshotIfDue()
+}
+
+// requestSnapshotIfDue asks the worker for an image of the state machine at
+// the current applied index, if a snapshot is due.
+func requestSnapshotIfDue() {
 	applied := atomic.LoadUint64(&appliedIndex)
 
 	if snapshotThreshold == 0 || applied < snapshotLastIndex+snapshotThreshold {
+		return
+	}
+
+	// One request at a time.  One the worker has not answered by the time
+	// another snapshotThreshold entries have been applied (it could not
+	// allocate the image, say) is given up on, and a new one made.
+	if snapshotRequestIndex != 0 && applied < snapshotRequestIndex+snapshotThreshold {
 		return
 	}
 
@@ -3388,12 +3514,45 @@ func maybeCompactLog() {
 		return
 	}
 
-	snapshot, err := raftStorage.CreateSnapshot(applied, &confState, nil)
+	// The request must follow every entry up to applied in the queue, and
+	// it does: processReady has queued them all by now.  If the queue is
+	// full, ask again after the next Ready.
+	if int(C.pgraft_enqueue_snapshot_take_from_go(C.ulonglong(applied))) != applyEnqueued {
+		return
+	}
+	snapshotRequestIndex = applied
+	snapshotRequestConf = confState
+	debugLog("asked for a state machine image at index %d", applied)
+}
+
+// collectSnapshot takes the state machine image the worker produced, if any,
+// stores it as a raft snapshot and compacts the log behind it.
+func collectSnapshot() {
+	var cIndex C.ulonglong
+	var cLen C.ulong
+
+	p := C.pgraft_take_snapshot_from_go(&cIndex, &cLen)
+	if p == nil {
+		return
+	}
+	data := C.GoBytes(unsafe.Pointer(p), C.int(cLen))
+	C.free(unsafe.Pointer(p))
+	index := uint64(cIndex)
+
+	if index != snapshotRequestIndex {
+		debugLog("discarding a state machine image at index %d, superseded", index)
+		return
+	}
+	confState := snapshotRequestConf
+	snapshotRequestIndex = 0
+
+	snapshot, err := raftStorage.CreateSnapshot(index, &confState, data)
 	if err != nil {
+		// A newer snapshot, received from the leader, is already in place.
 		if err == raft.ErrSnapOutOfDate {
 			return
 		}
-		logError("failed to create snapshot at index %d: %v", applied, err)
+		logError("failed to create snapshot at index %d: %v", index, err)
 		return
 	}
 
@@ -3404,7 +3563,9 @@ func maybeCompactLog() {
 	replicationState.replicationMutex.Unlock()
 
 	// Keep a small tail of entries so a slightly lagging follower can still be
-	// caught up with an append rather than a full snapshot transfer.
+	// caught up with an append rather than a full snapshot transfer.  The log
+	// is never compacted beyond the snapshot, which is what the state
+	// machine image covers.
 	const keepEntries = 1000
 
 	if snapshot.Metadata.Index > keepEntries {
@@ -3414,60 +3575,12 @@ func maybeCompactLog() {
 			logError("failed to compact log to index %d: %v", compactIndex, err)
 			return
 		}
-		logInfo("snapshotted at index %d and compacted log to %d",
-			snapshot.Metadata.Index, compactIndex)
+		logInfo("snapshotted at index %d (%d bytes of state) and compacted log to %d",
+			snapshot.Metadata.Index, len(data), compactIndex)
 	} else {
-		logInfo("snapshotted at index %d", snapshot.Metadata.Index)
+		logInfo("snapshotted at index %d (%d bytes of state)",
+			snapshot.Metadata.Index, len(data))
 	}
-}
-
-//export pgraft_go_create_snapshot
-func pgraft_go_create_snapshot() *C.char {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if raftNode == nil {
-		return C.CString("")
-	}
-
-	// Snapshot at the applied index with the configuration raft actually holds.
-	// Using committedIndex (read non-atomically) and a hand-built voter list
-	// from getClusterNodes() could both claim to have applied entries we have
-	// not, and record a voter set that does not match reality.
-	confState, ok := currentConfState()
-	if !ok {
-		recordError(fmt.Errorf("cannot snapshot: no configuration known yet"))
-		return C.CString("")
-	}
-
-	snapshot, err := raftStorage.CreateSnapshot(atomic.LoadUint64(&appliedIndex),
-		&confState, nil)
-
-	if err != nil {
-		recordError(fmt.Errorf("failed to create snapshot: %w", err))
-		return C.CString("")
-	}
-
-	// Update replication state
-	replicationState.replicationMutex.Lock()
-	replicationState.lastSnapshotIndex = snapshot.Metadata.Index
-	replicationState.replicationMutex.Unlock()
-
-	// Serialize snapshot for return
-	snapshotData, err := json.Marshal(map[string]interface{}{
-		"index":     snapshot.Metadata.Index,
-		"term":      snapshot.Metadata.Term,
-		"data":      string(snapshot.Data),
-		"timestamp": time.Now().Unix(),
-	})
-
-	if err != nil {
-		recordError(fmt.Errorf("failed to marshal snapshot: %w", err))
-		return C.CString("")
-	}
-
-	logInfo("created snapshot at index %d", snapshot.Metadata.Index)
-	return C.CString(string(snapshotData))
 }
 
 // requestReconnect enqueues a reconnection request without ever blocking the

@@ -626,6 +626,134 @@ pgraft_kv_get_stats(pgraft_kv_counters_t *stats)
 }
 
 /*
+ * Largest image the store can produce: the header, a full entry array and
+ * the CRC.  About 1.3 MB.
+ */
+#define PGRAFT_KV_IMAGE_MAX \
+	(sizeof(pgraft_kv_file_header) + \
+	 sizeof(((pgraft_kv_store_t *) 0)->entries) + sizeof(pg_crc32c))
+
+/*
+ * Write an image of the store into buf, which must hold PGRAFT_KV_IMAGE_MAX
+ * bytes, and return its length.  The image is kv_store.dat's layout: a
+ * header, the entries in use and a CRC of both.  It is taken under the store
+ * lock, so it is consistent.  If applied_index is not negative it is recorded
+ * as the image's applied index instead of the store's own.
+ */
+static size_t
+pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index, char *buf)
+{
+	pgraft_kv_file_header hdr;
+	size_t		entries_len;
+	pg_crc32c	crc;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic = PGRAFT_KV_FILE_MAGIC;
+	hdr.version = PGRAFT_KV_FILE_VERSION;
+	hdr.entry_size = sizeof(pgraft_kv_entry_t);
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) store->num_entries;
+	memcpy(buf + sizeof(hdr), store->entries, entries_len);
+	hdr.num_entries = store->num_entries;
+	hdr.total_operations = store->total_operations;
+	hdr.last_applied_index = store->last_applied_index;
+	hdr.puts = store->puts;
+	hdr.deletes = store->deletes;
+	hdr.gets = store->gets;
+	LWLockRelease(store->lock);
+
+	if (applied_index >= 0)
+		hdr.last_applied_index = applied_index;
+	memcpy(buf, &hdr, sizeof(hdr));
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, buf, sizeof(hdr) + entries_len);
+	FIN_CRC32C(crc);
+	memcpy(buf + sizeof(hdr) + entries_len, &crc, sizeof(crc));
+
+	return sizeof(hdr) + entries_len + sizeof(crc);
+}
+
+/*
+ * Check an image of the store and return its header in *hdr and its entries
+ * in *entries (pointing into image).  On failure, a WARNING naming "what" is
+ * emitted and false returned.
+ */
+static bool
+pgraft_kv_parse_image(const char *image, size_t len, const char *what,
+					  pgraft_kv_file_header *hdr, const char **entries)
+{
+	size_t		entries_len;
+	pg_crc32c	crc;
+	pg_crc32c	image_crc;
+
+	if (len < sizeof(*hdr))
+	{
+		elog(WARNING, "pgraft_kv: %s is truncated", what);
+		return false;
+	}
+	memcpy(hdr, image, sizeof(*hdr));
+
+	/*
+	 * Validate the header before trusting it; in particular num_entries
+	 * drives every later loop over the fixed-size entries[] array.
+	 */
+	if (hdr->magic != PGRAFT_KV_FILE_MAGIC ||
+		hdr->version != PGRAFT_KV_FILE_VERSION ||
+		hdr->entry_size != sizeof(pgraft_kv_entry_t) ||
+		hdr->num_entries < 0 ||
+		hdr->num_entries > (int32) lengthof(((pgraft_kv_store_t *) 0)->entries))
+	{
+		elog(WARNING, "pgraft_kv: %s is not a valid key/value store image", what);
+		return false;
+	}
+
+	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) hdr->num_entries;
+	if (len != sizeof(*hdr) + entries_len + sizeof(crc))
+	{
+		elog(WARNING, "pgraft_kv: %s has the wrong length (%zu bytes, expected %zu)",
+			 what, len, sizeof(*hdr) + entries_len + sizeof(crc));
+		return false;
+	}
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, image, sizeof(*hdr) + entries_len);
+	FIN_CRC32C(crc);
+	memcpy(&image_crc, image + sizeof(*hdr) + entries_len, sizeof(image_crc));
+	if (!EQ_CRC32C(crc, image_crc))
+	{
+		elog(WARNING, "pgraft_kv: checksum mismatch in %s", what);
+		return false;
+	}
+
+	*entries = image + sizeof(*hdr);
+	return true;
+}
+
+/*
+ * Replace the contents of the store with a parsed image.  Caller holds the
+ * store lock exclusively.
+ */
+static void
+pgraft_kv_install_image_locked(pgraft_kv_store_t *store,
+							   const pgraft_kv_file_header *hdr,
+							   const char *entries)
+{
+	memset(store->entries, 0, sizeof(store->entries));
+	memcpy(store->entries, entries,
+		   sizeof(pgraft_kv_entry_t) * (size_t) hdr->num_entries);
+	store->num_entries = hdr->num_entries;
+	store->total_operations = hdr->total_operations;
+	store->last_applied_index = hdr->last_applied_index;
+	store->puts = hdr->puts;
+	store->deletes = hdr->deletes;
+	store->gets = hdr->gets;
+	pg_atomic_write_u64(&store->last_applied_atomic,
+						(uint64) hdr->last_applied_index);
+}
+
+/*
  * Save key/value store to disk for persistence
  *
  * Returns 0 on success, -1 (after a WARNING) on failure.
@@ -634,14 +762,11 @@ int
 pgraft_kv_save_to_disk(const char *path)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	pgraft_kv_entry_t *snapshot;
-	pgraft_kv_file_header hdr;
+	char	   *image;
+	size_t		image_len;
 	char		tmppath[MAXPGPATH];
 	char		dirpath[MAXPGPATH];
-	pg_crc32c	crc;
-	size_t		entries_len;
 	int			fd;
-	int			num_entries;
 	int			result = -1;
 
 	if (!store || !path)
@@ -649,40 +774,17 @@ pgraft_kv_save_to_disk(const char *path)
 
 	snprintf(tmppath, sizeof(tmppath), "%s.tmp", path);
 
+	image = palloc(PGRAFT_KV_IMAGE_MAX);
+
 	/*
 	 * Serialize writers for the whole snapshot-and-write sequence; otherwise
 	 * two writers could take their snapshots in one order and rename them in
-	 * the other, leaving the older state on disk.
+	 * the other, leaving the older state on disk.  The image is taken under
+	 * the store lock, which is released before any file I/O.
 	 */
 	LWLockAcquire(store->persist_lock, LW_EXCLUSIVE);
 
-	/*
-	 * Take a consistent snapshot of the counters and of the entries in use
-	 * under the store lock, then release it before doing any file I/O.
-	 */
-	memset(&hdr, 0, sizeof(hdr));
-	hdr.magic = PGRAFT_KV_FILE_MAGIC;
-	hdr.version = PGRAFT_KV_FILE_VERSION;
-	hdr.entry_size = sizeof(pgraft_kv_entry_t);
-
-	snapshot = palloc(sizeof(pgraft_kv_entry_t) * lengthof(store->entries));
-
-	LWLockAcquire(store->lock, LW_SHARED);
-	num_entries = store->num_entries;
-	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) num_entries;
-	memcpy(snapshot, store->entries, entries_len);
-	hdr.num_entries = num_entries;
-	hdr.total_operations = store->total_operations;
-	hdr.last_applied_index = store->last_applied_index;
-	hdr.puts = store->puts;
-	hdr.deletes = store->deletes;
-	hdr.gets = store->gets;
-	LWLockRelease(store->lock);
-
-	INIT_CRC32C(crc);
-	COMP_CRC32C(crc, &hdr, sizeof(hdr));
-	COMP_CRC32C(crc, snapshot, entries_len);
-	FIN_CRC32C(crc);
+	image_len = pgraft_kv_build_image(store, -1, image);
 
 	/* Create pgraft.data_dir if raft has not done so yet. */
 	strlcpy(dirpath, path, sizeof(dirpath));
@@ -700,10 +802,7 @@ pgraft_kv_save_to_disk(const char *path)
 	}
 
 	errno = 0;
-	if (write(fd, &hdr, sizeof(hdr)) != (ssize_t) sizeof(hdr) ||
-		(entries_len > 0 &&
-		 write(fd, snapshot, entries_len) != (ssize_t) entries_len) ||
-		write(fd, &crc, sizeof(crc)) != (ssize_t) sizeof(crc))
+	if (write(fd, image, image_len) != (ssize_t) image_len)
 	{
 		if (errno == 0)
 			errno = ENOSPC;
@@ -745,10 +844,10 @@ pgraft_kv_save_to_disk(const char *path)
 
 done:
 	LWLockRelease(store->persist_lock);
-	pfree(snapshot);
+	pfree(image);
 
 	if (result == 0)
-		elog(DEBUG1, "pgraft_kv: saved store to disk (%d entries)", num_entries);
+		elog(DEBUG1, "pgraft_kv: saved store to disk (%zu bytes)", image_len);
 	return result;
 }
 
@@ -763,10 +862,9 @@ pgraft_kv_load_from_disk(const char *path)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	pgraft_kv_file_header hdr;
-	pg_crc32c	crc;
-	pg_crc32c	file_crc;
-	size_t		entries_len;
-	char	   *entries;
+	const char *entries;
+	char	   *image;
+	char		what[MAXPGPATH + 2];
 	int			fd;
 	struct stat st;
 
@@ -784,67 +882,128 @@ pgraft_kv_load_from_disk(const char *path)
 	}
 
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-		read(fd, &hdr, sizeof(hdr)) != (ssize_t) sizeof(hdr))
-	{
-		CloseTransientFile(fd);
-		elog(WARNING, "pgraft_kv: could not read header of \"%s\", ignoring it", path);
-		return -1;
-	}
-
-	/*
-	 * Validate the header before trusting it; in particular num_entries
-	 * drives every later loop over the fixed-size entries[] array.
-	 */
-	if (hdr.magic != PGRAFT_KV_FILE_MAGIC ||
-		hdr.version != PGRAFT_KV_FILE_VERSION ||
-		hdr.entry_size != sizeof(pgraft_kv_entry_t) ||
-		hdr.num_entries < 0 ||
-		hdr.num_entries > (int32) lengthof(store->entries))
+		st.st_size > (off_t) PGRAFT_KV_IMAGE_MAX)
 	{
 		CloseTransientFile(fd);
 		elog(WARNING, "pgraft_kv: \"%s\" is not a valid key/value store file, ignoring it", path);
 		return -1;
 	}
 
-	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) hdr.num_entries;
-	entries = palloc(entries_len > 0 ? entries_len : 1);
-
-	if ((entries_len > 0 && read(fd, entries, entries_len) != (ssize_t) entries_len) ||
-		read(fd, &file_crc, sizeof(file_crc)) != (ssize_t) sizeof(file_crc))
+	image = palloc((size_t) st.st_size + 1);
+	if (read(fd, image, (size_t) st.st_size) != (ssize_t) st.st_size)
 	{
 		CloseTransientFile(fd);
-		pfree(entries);
-		elog(WARNING, "pgraft_kv: \"%s\" is truncated, ignoring it", path);
+		pfree(image);
+		elog(WARNING, "pgraft_kv: could not read \"%s\", ignoring it", path);
 		return -1;
 	}
 	CloseTransientFile(fd);
 
-	INIT_CRC32C(crc);
-	COMP_CRC32C(crc, &hdr, sizeof(hdr));
-	COMP_CRC32C(crc, entries, entries_len);
-	FIN_CRC32C(crc);
-	if (!EQ_CRC32C(crc, file_crc))
+	snprintf(what, sizeof(what), "\"%s\"", path);
+	if (!pgraft_kv_parse_image(image, (size_t) st.st_size, what, &hdr, &entries))
 	{
-		pfree(entries);
-		elog(WARNING, "pgraft_kv: checksum mismatch in \"%s\", ignoring it", path);
+		pfree(image);
 		return -1;
 	}
 
 	/* Only called at startup, before any other process can see the store. */
-	memset(store->entries, 0, sizeof(store->entries));
-	memcpy(store->entries, entries, entries_len);
-	store->num_entries = hdr.num_entries;
-	store->total_operations = hdr.total_operations;
-	store->last_applied_index = hdr.last_applied_index;
-	store->puts = hdr.puts;
-	store->deletes = hdr.deletes;
-	store->gets = hdr.gets;
-	pg_atomic_write_u64(&store->last_applied_atomic, (uint64) hdr.last_applied_index);
+	pgraft_kv_install_image_locked(store, &hdr, entries);
 
-	pfree(entries);
+	pfree(image);
 
 	elog(LOG, "pgraft_kv: loaded store from \"%s\" (%d entries)", path, hdr.num_entries);
 	return 0;
+}
+
+/*
+ * Serialize the store for a raft snapshot at log_index.
+ *
+ * Called by the background worker when it reaches the snapshot request that
+ * the Go layer placed in the apply ring right after entry log_index, so every
+ * entry up to log_index has been applied and none after it.  The store lock
+ * is held while the image is taken, so it is consistent even with readers
+ * running; the worker is the only writer.
+ *
+ * The buffer is malloc'd, not palloc'd: it is handed to the Go layer, which
+ * frees it.
+ */
+char *
+pgraft_kv_serialize_snapshot(int64_t log_index, size_t *len)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	char	   *image;
+
+	if (!store || !len || log_index < 0)
+		return NULL;
+
+	image = malloc(PGRAFT_KV_IMAGE_MAX);
+	if (image == NULL)
+	{
+		elog(WARNING, "pgraft_kv: out of memory serializing a snapshot at index " INT64_FORMAT,
+			 log_index);
+		return NULL;
+	}
+
+	*len = pgraft_kv_build_image(store, log_index, image);
+	return image;
+}
+
+/*
+ * Replace the store with the image of a raft snapshot taken at log_index.
+ *
+ * This is how a node that has fallen behind the leader's compacted log, or
+ * lost its kv_store.dat, gets the state the compacted entries produced.  The
+ * store is replaced as a whole, its applied index becomes exactly log_index,
+ * and it is saved to disk before returning.
+ *
+ * A store that has already applied beyond log_index is left alone: it holds
+ * a later state that already includes the snapshot's.  One at exactly
+ * log_index is saved again, in case an earlier attempt replaced it in memory
+ * but failed to persist it.
+ */
+int
+pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_file_header hdr;
+	const char *entries;
+	char		what[64];
+	int64_t		current;
+
+	if (!store || !image)
+		return PGRAFT_KV_REJECTED;
+
+	snprintf(what, sizeof(what), "raft snapshot at index " INT64_FORMAT, log_index);
+	if (!pgraft_kv_parse_image(image, len, what, &hdr, &entries))
+		return PGRAFT_KV_REJECTED;
+
+	if (hdr.last_applied_index != log_index)
+	{
+		elog(WARNING, "pgraft_kv: %s records applied index " INT64_FORMAT,
+			 what, (int64_t) hdr.last_applied_index);
+		return PGRAFT_KV_REJECTED;
+	}
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	current = store->last_applied_index;
+	if (current < log_index)
+		pgraft_kv_install_image_locked(store, &hdr, entries);
+	LWLockRelease(store->lock);
+
+	if (current > log_index)
+	{
+		elog(LOG, "pgraft_kv: not restoring %s: the store has already applied up to index " INT64_FORMAT,
+			 what, current);
+		return PGRAFT_KV_OK;
+	}
+
+	if (pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
+		return PGRAFT_KV_PERSIST_FAILED;
+
+	if (current < log_index)
+		elog(LOG, "pgraft_kv: restored the store from %s (%d entries, previously at index " INT64_FORMAT ")",
+			 what, hdr.num_entries, current);
+	return PGRAFT_KV_OK;
 }
 
 /*

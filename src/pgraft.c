@@ -503,6 +503,74 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 #define PGRAFT_APPLY_RETRY_MIN_MS	500
 #define PGRAFT_APPLY_RETRY_MAX_MS	30000
 
+/*
+ * Carry out one slot of the apply ring.  Returns a PGRAFT_APPLY_* code.
+ *
+ * Snapshots travel through the ring with the entries so that they are
+ * ordered with them: a restore is carried out after every entry raft
+ * committed before the snapshot reached this node and before any entry
+ * after it, and a snapshot is taken with exactly the entries up to its
+ * index applied.
+ */
+static int
+pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
+{
+	int			rc;
+
+	switch (slot->kind)
+	{
+		case PGRAFT_APPLY_KIND_SNAPSHOT_RESTORE:
+
+			/*
+			 * An image that is not valid is not skipped: carrying on without
+			 * the state it holds would leave this node diverged for good.  It
+			 * is retried, with a WARNING each time, so the problem is visible.
+			 */
+			rc = pgraft_kv_restore_snapshot((int64_t) slot->raft_index,
+											slot->snapshot, slot->data_len);
+			if (rc != PGRAFT_KV_OK)
+				return PGRAFT_APPLY_RETRY;
+			free(slot->snapshot);
+			slot->snapshot = NULL;
+			pgraft_record_applied_index(slot->raft_index);
+			return PGRAFT_APPLY_OK;
+
+		case PGRAFT_APPLY_KIND_SNAPSHOT_TAKE:
+			{
+				char	   *image;
+				size_t		len;
+
+				/*
+				 * Failing to take a snapshot only delays log compaction, so
+				 * it is not retried here; the Go layer asks again later.
+				 */
+				image = pgraft_kv_serialize_snapshot((int64_t) slot->raft_index, &len);
+				if (image != NULL)
+					pgraft_snapshot_offer(slot->raft_index, image, len);
+				return PGRAFT_APPLY_OK;
+			}
+
+		default:
+
+			/*
+			 * An entry the store has already applied must not be applied
+			 * again; that happens only to entries a restored snapshot already
+			 * covers.  Applying entries in order means everything at or below
+			 * the store's applied index is done with.
+			 */
+			if ((int64_t) slot->raft_index <= pgraft_kv_get_last_applied_index())
+			{
+				elog(DEBUG1, "pgraft: skipping raft entry " UINT64_FORMAT
+					 ", already reflected in the key/value store",
+					 slot->raft_index);
+				return PGRAFT_APPLY_OK;
+			}
+			return pgraft_apply_entry_to_postgres(slot->raft_index,
+												  slot->data,
+												  slot->data_len);
+	}
+}
+
 static void
 pgraft_worker_apply_committed(void)
 {
@@ -542,9 +610,7 @@ pgraft_worker_apply_committed(void)
 		MemoryContextSwitchTo(apply_ctx);
 		PG_TRY();
 		{
-			rc = pgraft_apply_entry_to_postgres(pending.raft_index,
-												pending.data,
-												pending.data_len);
+			rc = pgraft_worker_apply_slot(&pending);
 		}
 		PG_CATCH();
 		{
