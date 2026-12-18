@@ -64,8 +64,14 @@ jobs:
 
       # The Go layer on its own, with the race detector: the raft goroutines,
       # the tick goroutine and the cgo entry points share state.
+      # The C functions the Go layer calls are provided by the PostgreSQL
+      # module that loads it, so a stand-alone test binary has to be linked
+      # with them unresolved; the tests do not call them.  macOS gets the
+      # same effect from the #cgo darwin LDFLAGS line in pgraft_go.go.
       - name: Go tests
         working-directory: src
+        env:
+          CGO_LDFLAGS: -Wl,--unresolved-symbols=ignore-all
         run: go test -race -count=1 pgraft_go.go wal_test.go
 
       # A single node with pgraft preloaded, for the SQL-level tests.
