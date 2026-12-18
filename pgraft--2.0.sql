@@ -494,20 +494,20 @@ CROSS JOIN pgraft.get_cluster_status() c
 ORDER BY n.node_id;
 
 -- View that matches 'etcdctl endpoint status' output format, for this node.
--- pgraft does not track a database size or its own uptime.
+-- The SQL state does not expose the last Raft log index, a database size,
+-- or this node's uptime.
 CREATE OR REPLACE VIEW pgraft.endpoint_status AS
 SELECT
     current_setting('pgraft.advertise_client_urls', true) AS "endpoint",
     CASE WHEN pgraft.is_leader() THEN 'true' ELSE 'false' END AS "isLeader",
     c.current_term::text AS "raftTerm",
-    l.last_index::text AS "raftIndex",
+    NULL::text AS "raftIndex",
     pgraft.get_applied_index()::text AS "raftAppliedIndex",
     NULL::text AS "dbSize",
     NULLIF(c.leader_id, 0)::text AS "leader",
     NULL::text AS "leaderIndex",
     NULL::text AS "uptime"
-FROM pgraft.get_cluster_status() c
-CROSS JOIN pgraft.log_get_stats() l;
+FROM pgraft.get_cluster_status() c;
 
 -- View that matches 'etcdctl endpoint health' output format, for this node:
 -- healthy when its worker is running and it knows a leader.
@@ -527,10 +527,9 @@ SELECT
     cs.num_nodes::text AS "memberCount",
     NULLIF(cs.leader_id, 0)::text AS "leader",
     cs.current_term::text AS "raftTerm",
-    l.last_index::text AS "raftIndex",
+    NULL::text AS "raftIndex",
     pgraft.get_applied_index()::text AS "raftAppliedIndex"
-FROM pgraft.get_cluster_status() cs
-CROSS JOIN pgraft.log_get_stats() l;
+FROM pgraft.get_cluster_status() cs;
 
 -- View that matches etcd cluster member details
 CREATE OR REPLACE VIEW pgraft.member_details AS

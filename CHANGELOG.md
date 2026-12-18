@@ -79,6 +79,9 @@ libraries must be reloaded together), but callers have to be updated too.
 - Spinlocks are no longer held while logging or copying large structures.
 - Ordinary roles can use the `pgraft` schema, so the read-only functions and
   views granted to `PUBLIC` are actually reachable.
+- `raftIndex` in `pgraft.endpoint_status` and `pgraft.cluster_info` is NULL
+  instead of the last index of the unrelated log kept by
+  `pgraft.log_append()`.  `raftAppliedIndex` is unchanged.
 
 ### Fixed - data durability and Raft safety
 
