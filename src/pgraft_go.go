@@ -1322,9 +1322,16 @@ func pgraft_go_get_nodes() *C.char {
 		}
 	}
 
-	nodesList := make([]map[string]interface{}, 0, len(ids))
+	// Keep the same field order as the previous JSON map encoding.
+	type memberJSON struct {
+		Active  *bool  `json:"active"`
+		Address string `json:"address"`
+		ID      uint64 `json:"id"`
+		Name    string `json:"name"`
+	}
+	nodesList := make([]memberJSON, len(ids))
 	nodesMutex.RLock()
-	for _, id := range ids {
+	for i, id := range ids {
 		// Members from initial_cluster have the name given there; members
 		// added later are known by ID and address only.
 		name := ""
@@ -1332,21 +1339,12 @@ func pgraft_go_get_nodes() *C.char {
 			name = initial[id-1].name
 		}
 
-		// nil is marshalled as JSON null.  The leader hears from every
-		// member, so a member it has no record of is simply not active.
-		var isActive interface{}
-		if active, known := activeNodes[id]; known {
-			isActive = active
-		} else if isLeader {
-			isActive = false
+		nodesList[i] = memberJSON{Address: nodes[id], ID: id, Name: name}
+		// nil is marshalled as JSON null. A leader reports a member it
+		// cannot observe as inactive.
+		if active, known := activeNodes[id]; known || isLeader {
+			nodesList[i].Active = &active
 		}
-
-		nodesList = append(nodesList, map[string]interface{}{
-			"id":      id,
-			"name":    name,
-			"address": nodes[id],
-			"active":  isActive,
-		})
 	}
 	nodesMutex.RUnlock()
 

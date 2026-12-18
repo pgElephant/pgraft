@@ -232,6 +232,9 @@ libraries must be reloaded together), but callers have to be updated too.
   node with no leader reported every member, itself included, as inactive.
 - WAL entries are encoded directly into the write buffer instead of through
   a separately allocated buffer per entry.  The on-disk format is unchanged.
+- `pgraft.get_nodes_from_raft()` encodes each member with a typed structure
+  instead of a map, so polling it allocates far less.  Its output is
+  unchanged.
 
 ### Fixed - build and tools
 - A parallel `make install` no longer copies the Go library before PGXS has
