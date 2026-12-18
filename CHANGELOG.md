@@ -234,6 +234,8 @@ libraries must be reloaded together), but callers have to be updated too.
 ### Fixed - build and tools
 - A parallel `make install` no longer copies the Go library before PGXS has
   created the library directory.
+- `make uninstall` removes the Go library along with the extension's other
+  files.
 
 ### Known limitations
 
