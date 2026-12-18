@@ -72,7 +72,7 @@ jobs:
         working-directory: src
         env:
           CGO_LDFLAGS: -Wl,--unresolved-symbols=ignore-all
-        run: go test -race -count=1 pgraft_go.go wal_test.go
+        run: go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go
 
       # A single node with pgraft preloaded, for the SQL-level tests.
       - name: Start a single-node server
