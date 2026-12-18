@@ -2194,7 +2194,7 @@ func processReady(rd raft.Ready) {
 	// 4. Send outgoing messages.
 	logInfo("About to send %d messages...", len(rd.Messages))
 	for _, msg := range rd.Messages {
-		sendMessage(msg)
+		deliverMessage(msg)
 	}
 	if len(rd.Messages) > 0 {
 		logInfo("Sent %d messages", len(rd.Messages))
@@ -3569,15 +3569,46 @@ func requestReconnect(nodeID uint64) {
 	}
 }
 
-// sendMessage sends a Raft message to a peer
-func sendMessage(msg raftpb.Message) {
+// deliverMessage sends a raft message and tells raft how it went.
+//
+// raft has to hear about failures.  A follower that was sent a snapshot stays
+// in the snapshot state, with replication to it paused, until raft is told
+// the snapshot finished or failed; nothing else ends that state short of a
+// leadership change.  ReportUnreachable lets raft drop a follower it cannot
+// reach back to probing instead of streaming appends into the void.
+func deliverMessage(msg raftpb.Message) {
+	err := sendMessage(msg)
+
+	if msg.To == raftConfig.ID {
+		return
+	}
+	if err != nil {
+		debugLog("cannot send %s to node %d: %v", msg.Type, msg.To, err)
+		raftNode.ReportUnreachable(msg.To)
+	}
+	if msg.Type == raftpb.MsgSnap {
+		if err != nil {
+			logWarning("snapshot at index %d could not be sent to node %d: %v",
+				msg.Snapshot.Metadata.Index, msg.To, err)
+			raftNode.ReportSnapshot(msg.To, raft.SnapshotFailure)
+		} else {
+			logInfo("sent snapshot at index %d to node %d",
+				msg.Snapshot.Metadata.Index, msg.To)
+			raftNode.ReportSnapshot(msg.To, raft.SnapshotFinish)
+		}
+	}
+}
+
+// sendMessage sends a Raft message to a peer, returning an error if it could
+// not be written to the peer's connection.
+func sendMessage(msg raftpb.Message) error {
 	logInfo("Sending message to node %d: type=%s", msg.To, msg.Type)
 
 	// Avoid sending messages to self
 	if msg.To == raftConfig.ID {
 		logInfo("Skipping sending message to self (node %d)", msg.To)
 		raftNode.Step(raftCtx, msg) // Process message locally for self
-		return
+		return nil
 	}
 
 	nodesMutex.RLock()
@@ -3586,7 +3617,7 @@ func sendMessage(msg raftpb.Message) {
 
 	if !ok {
 		logWarning("Attempted to send message to unknown node %d", msg.To)
-		return
+		return fmt.Errorf("no address known for node %d", msg.To)
 	}
 
 	connMutex.RLock()
@@ -3597,13 +3628,13 @@ func sendMessage(msg raftpb.Message) {
 		// Connection doesn't exist or is closed, request a reconnection.
 		logInfo("Connection to node %d (%s) not found or closed. Requesting reconnection.", msg.To, address)
 		requestReconnect(msg.To)
-		return
+		return fmt.Errorf("not connected to node %d", msg.To)
 	}
 
 	data, err := msg.Marshal()
 	if err != nil {
 		logError("Failed to marshal Raft message for node %d: %v", msg.To, err)
-		return
+		return err
 	}
 
 	managedConn.Mutex.Lock() // Protect writes to this specific connection
@@ -3624,7 +3655,7 @@ func sendMessage(msg raftpb.Message) {
 		delete(connections, msg.To)
 		connMutex.Unlock()
 		requestReconnect(msg.To)
-		return
+		return err
 	}
 
 	// Then send the message data
@@ -3635,12 +3666,13 @@ func sendMessage(msg raftpb.Message) {
 		delete(connections, msg.To)
 		connMutex.Unlock()
 		requestReconnect(msg.To)
-		return
+		return err
 	}
 
 	managedConn.LastActivity = time.Now()
 	atomic.AddInt64(&messagesProcessed, 1)
 	debugLog("Sent message to node %d (type=%s, from=%d, term=%d)", msg.To, msg.Type.String(), msg.From, msg.Term)
+	return nil
 }
 
 // processIncomingMessages processes messages from the message channel
