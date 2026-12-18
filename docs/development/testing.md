@@ -9,8 +9,8 @@ Four workflows in `.github/workflows` build and test pgraft:
 
 | Workflow | Runs on | What it does |
 |---|---|---|
-| **CI** (`ci.yml`) | every push to `main` and `V*_STABLE`, every pull request | lints the workflows and shell scripts; runs the Go tests with the race detector; on PostgreSQL 14 to 18 builds pgraft and runs the regression, upgrade and three-node cluster tests; builds and tests on macOS; builds one DEB and one RPM package and tests them installed |
-| **Packages** (`packages.yml`) | called by CI and Release, or by hand | makes the source tarball and builds DEB packages for Ubuntu 22.04 and 24.04 and RPM packages for Enterprise Linux 8 and 9, for PostgreSQL 14 to 18 on amd64 and arm64; each package is installed in a clean container and the regression tests run against it |
+| **CI** (`ci.yml`) | every push to `main` and `V*_STABLE`, every pull request | lints the workflows and shell scripts; runs the Go tests with the race detector; on PostgreSQL 15 to 18 builds pgraft and runs the regression, upgrade and three-node cluster tests; builds and tests on macOS; builds one DEB and one RPM package and tests them installed |
+| **Packages** (`packages.yml`) | called by CI and Release, or by hand | makes the source tarball and builds DEB packages for Ubuntu 22.04 and 24.04 and RPM packages for Enterprise Linux 8 and 9, for PostgreSQL 15 to 18 on amd64 and arm64; each package is installed in a clean container and the regression tests run against it |
 | **Release** (`release.yml`) | a pushed `vX.Y` tag, or by hand | checks that the tag, `pgraft.control`, the RPM spec and `CHANGELOG.md` agree on the version, builds every package, and attaches them with the source tarball and `SHA256SUMS` to the GitHub release |
 | **Docs** (`docs.yml`) | changes to the documentation | builds this site with `mkdocs build --strict`, and publishes it from `main` |
 

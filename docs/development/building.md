@@ -6,7 +6,7 @@ This guide covers building pgraft from source for development and contributing.
 
 Ensure you have all required dependencies:
 
-- **PostgreSQL 14 – 18**: With development headers
+- **PostgreSQL 15 – 18**: With development headers
 - **Go 1.23+**: For Raft implementation
 - **GCC or Clang**: C compiler
 - **Make** and **pkg-config**: Build system

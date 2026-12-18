@@ -10,7 +10,7 @@ PostgreSQL packages of the PostgreSQL Global Development Group
 | DEB | Ubuntu 22.04, 24.04; amd64, arm64 | `postgresql-18-pgraft_2.0-1~noble_amd64.deb` | `/usr/lib/postgresql/18`, `/usr/share/postgresql/18` |
 | RPM | Enterprise Linux 8, 9; x86_64, aarch64 | `pgraft_18-2.0-1.el9.x86_64.rpm` | `/usr/pgsql-18` |
 
-Each release on GitHub carries these packages for PostgreSQL 14 to 18, the
+Each release on GitHub carries these packages for PostgreSQL 15 to 18, the
 source tarball `pgraft-2.0.tar.gz`, and `SHA256SUMS`.
 
 ## Installing

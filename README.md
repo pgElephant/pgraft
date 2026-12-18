@@ -5,7 +5,7 @@
 **Raft consensus for distributed PostgreSQL clusters**
 
 [![CI](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%20%E2%80%93%2018-336791.svg?logo=postgresql&logoColor=white)](https://postgresql.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%E2%80%93%2018-336791.svg?logo=postgresql&logoColor=white)](https://postgresql.org/)
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg?logo=go&logoColor=white)](https://golang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-336791.svg)](https://pgelephant.github.io/pgraft/)
@@ -42,12 +42,12 @@ PostgreSQL by a background worker — no external agents or dependencies.
 
 | Platform | PostgreSQL | Status |
 |---|---|:---:|
-| Linux — RHEL / Rocky / AlmaLinux | 14 – 18 | Supported |
-| Linux — Ubuntu / Debian | 14 – 18 | Supported |
-| macOS | 14 – 18 | Supported |
+| Linux — RHEL / Rocky / AlmaLinux | 15 – 18 | Supported |
+| Linux — Ubuntu / Debian | 15 – 18 | Supported |
+| macOS | 15 – 18 | Supported |
 
 > [!NOTE]
-> CI builds and smoke-tests every push against PostgreSQL 14 through 18.
+> CI builds and smoke-tests every push against PostgreSQL 15 through 18.
 > Official release packages are published for 16, 17 and 18; 14 and 15 are
 > build-from-source.
 
@@ -59,7 +59,7 @@ PostgreSQL by a background worker — no external agents or dependencies.
 <summary><strong>From source</strong></summary>
 
 ```bash
-# Prerequisites: PostgreSQL 14+, Go 1.23+, json-c, pkg-config
+# Prerequisites: PostgreSQL 15+, Go 1.23+, json-c, pkg-config
 git clone https://github.com/pgelephant/pgraft.git
 cd pgraft
 make
@@ -79,7 +79,7 @@ sudo make install PG_CONFIG=/usr/pgsql-17/bin/pg_config
 <summary><strong>Pre-built packages</strong></summary>
 
 Each [release](https://github.com/pgElephant/pgraft/releases) has packages
-for PostgreSQL 14 to 18 from the PGDG repositories: DEBs for Ubuntu 22.04
+for PostgreSQL 15 to 18 from the PGDG repositories: DEBs for Ubuntu 22.04
 and 24.04, RPMs for Enterprise Linux 8 and 9, on amd64 and arm64.
 
 ```bash

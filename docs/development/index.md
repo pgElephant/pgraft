@@ -48,7 +48,7 @@ as described in [Testing](testing.md).
 ### Development Environment
 
 **Prerequisites:**
-- PostgreSQL 14 – 18 with development headers
+- PostgreSQL 15 – 18 with development headers
 - Go 1.23+
 - GCC or Clang
 - Make and pkg-config
@@ -209,7 +209,7 @@ func ProcessRaftMessage(msg raftpb.Message) error {
 ## Testing Guidelines
 
 See [Testing](testing.md). In short: CI builds pgraft against
-PostgreSQL 14 to 18 and smoke-tests the extension; `make installcheck`
+PostgreSQL 15 to 18 and smoke-tests the extension; `make installcheck`
 runs the SQL regression tests listed in the Makefile against a running
 server with pgraft preloaded; and cluster behaviour (elections,
 failover, partitions) is tested by hand on a multi-node setup.

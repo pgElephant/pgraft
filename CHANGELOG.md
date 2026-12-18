@@ -218,10 +218,10 @@ libraries must be reloaded together), but callers have to be updated too.
   iterated array indices as if they were node IDs and fell back to a hardcoded
   `{1, 2, 3}` voter set.
 - CI builds with the Go version `src/go.mod` names, runs regression,
-  upgrade and three-node cluster tests on PostgreSQL 14 through 18, and also
+  upgrade and three-node cluster tests on PostgreSQL 15 through 18, and also
   builds and tests on macOS.  The build no longer needs network access
   beyond the Go module cache.
-- Packages are built for PostgreSQL 14 through 18 from the PGDG
+- Packages are built for PostgreSQL 15 through 18 from the PGDG
   repositories: DEBs for Ubuntu 22.04 and 24.04 and RPMs for Enterprise
   Linux 8 and 9, on amd64 and arm64.  Each is installed in a clean
   container and tested there, and a pushed release tag builds them all and
@@ -246,6 +246,9 @@ libraries must be reloaded together), but callers have to be updated too.
 - `pgraft.get_command_status()` copies only the fields it returns while it
   holds the worker's spinlock, rather than whole command records with their
   payloads.
+- PostgreSQL 14 is no longer supported: it reached the end of its community
+  support in November 2026, and the PGDG repositories no longer carry it for
+  every platform.  pgraft 2.0 supports PostgreSQL 15 through 18.
 
 ### Fixed - build and tools
 - A parallel `make install` no longer copies the Go library before PGXS has

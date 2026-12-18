@@ -19,7 +19,7 @@ This tutorial will walk you through setting up a complete **pgraft** cluster fro
 ### System Requirements
 
 - **Operating System**: Linux or macOS
-- **PostgreSQL**: Version 14 to 18
+- **PostgreSQL**: Version 15 to 18
 - **Go**: Version 1.23 or higher
 - **Memory**: Minimum 2GB RAM per node
 - **Disk**: Minimum 10GB free space per node

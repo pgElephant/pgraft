@@ -23,7 +23,7 @@ Follow the [Building from Source](building.md) guide to set up your development 
 
 ### Prerequisites
 
-- PostgreSQL 14 – 18
+- PostgreSQL 15 – 18
 - Go 1.23+
 - GCC/Clang
 - Make

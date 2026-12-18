@@ -1,6 +1,6 @@
 # pgraft tests
 
-CI runs these suites on PostgreSQL 14 to 18 (see
+CI runs these suites on PostgreSQL 15 to 18 (see
 `.github/workflows/ci.yml`), and the regression tests again against every
 package it builds. Run them locally after `make install`.
 

@@ -5,7 +5,7 @@ This page describes how to build and install **pgraft** from source.
 
 ## Prerequisites
 
-- **PostgreSQL** 14, 15, 16, 17 or 18, with its server development
+- **PostgreSQL** 15, 16, 17 or 18, with its server development
   files (`pg_config` and the server headers)
 - **Go** 1.23 or later, with cgo enabled
 - A C compiler, `make` and `pkg-config`
