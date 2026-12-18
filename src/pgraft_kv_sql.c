@@ -95,7 +95,7 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 						 PGRAFT_KV_WAIT_POLL_MS,
-						 PG_WAIT_EXTENSION);
+						 pgraft_wait_event_kv_apply());
 		ResetLatch(MyLatch);
 	}
 }

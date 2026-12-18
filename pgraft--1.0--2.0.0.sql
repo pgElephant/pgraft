@@ -280,6 +280,46 @@ RETURNS TABLE(
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_queue_status';
 
+-- Commands waiting in the worker's queue (queued = true) and the commands it
+-- processed most recently, with their outcome.  status is one of pending,
+-- processing, proposed (handed to raft), applied (committed and applied on
+-- this node) or failed.  key and client_id are set for kv_put and kv_delete.
+CREATE OR REPLACE FUNCTION pgraft.get_command_status()
+RETURNS TABLE(
+    command_id bigint,
+    command_type text,
+    status text,
+    queued boolean,
+    node_id integer,
+    key text,
+    client_id text,
+    error_message text
+)
+LANGUAGE C
+AS 'pgraft', 'pgraft_get_command_status_sql';
+
+-- Health of the path that applies committed raft entries on this node.
+-- Counters are since server start.  retry_index is the entry the worker is
+-- retrying after a failure (NULL if none); no later entry is applied until it
+-- succeeds.
+CREATE OR REPLACE FUNCTION pgraft.get_apply_queue_stats(
+    OUT queue_depth bigint,
+    OUT queue_capacity integer,
+    OUT entries_enqueued bigint,
+    OUT entries_dequeued bigint,
+    OUT dropped_queue_full bigint,
+    OUT dropped_too_large bigint,
+    OUT dropped_no_worker bigint,
+    OUT entries_rejected bigint,
+    OUT last_applied_index bigint,
+    OUT retry_index bigint,
+    OUT retry_attempts bigint,
+    OUT command_queue_depth integer
+)
+RETURNS record
+LANGUAGE C
+AS 'pgraft', 'pgraft_get_apply_queue_stats';
+
 -- ============================================================================
 -- Key/Value Store Functions (etcd-like interface)
 -- ============================================================================
@@ -483,6 +523,14 @@ SELECT
 FROM pgraft.log_get_stats() l
 CROSS JOIN pgraft.get_cluster_status() c;
 
+-- Command outcomes; see pgraft.get_command_status().
+CREATE OR REPLACE VIEW pgraft.command_status AS
+SELECT * FROM pgraft.get_command_status();
+
+-- Apply path health; see pgraft.get_apply_queue_stats().
+CREATE OR REPLACE VIEW pgraft.apply_queue_status AS
+SELECT * FROM pgraft.get_apply_queue_stats();
+
 -- ============================================================================
 -- etcd-compatible Views
 -- ============================================================================
@@ -616,6 +664,8 @@ REVOKE ALL ON FUNCTION pgraft.get_version() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_term() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_queue_status() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.get_command_status() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.get_apply_queue_stats() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_applied_index() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_get_entry(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_get_stats() FROM PUBLIC;
@@ -634,6 +684,8 @@ GRANT EXECUTE ON FUNCTION pgraft.get_version() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_term() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_queue_status() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.get_command_status() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.get_apply_queue_stats() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_applied_index() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.log_get_entry(bigint) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.log_get_stats() TO PUBLIC;
@@ -657,4 +709,6 @@ GRANT SELECT ON pgraft.endpoint_status TO PUBLIC;
 GRANT SELECT ON pgraft.endpoint_health TO PUBLIC;
 GRANT SELECT ON pgraft.cluster_info TO PUBLIC;
 GRANT SELECT ON pgraft.member_details TO PUBLIC;
+GRANT SELECT ON pgraft.command_status TO PUBLIC;
+GRANT SELECT ON pgraft.apply_queue_status TO PUBLIC;
 

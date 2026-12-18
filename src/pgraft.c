@@ -57,6 +57,7 @@ static int pgraft_log_commit_system(int log_index);
 static int pgraft_log_apply_system(int log_index);
 static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
 static void pgraft_worker_apply_committed(void);
+static void pgraft_worker_report_drops(pgraft_worker_state_t *state);
 /* Function declaration moved to header */
 
 /* Extension cleanup function */
@@ -533,6 +534,7 @@ pgraft_worker_apply_committed(void)
 	static int	attempts = 0;
 	static MemoryContext apply_ctx = NULL;
 	MemoryContext loop_ctx = CurrentMemoryContext;
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
 
 	/* Per-attempt memory, reset after every attempt, failed or not. */
 	if (apply_ctx == NULL)
@@ -579,6 +581,10 @@ pgraft_worker_apply_committed(void)
 
 		if (rc != PGRAFT_APPLY_RETRY)
 		{
+			if (rc == PGRAFT_APPLY_REJECTED)
+				pg_atomic_fetch_add_u64(&state->apply_rejected_total, 1);
+			pg_atomic_write_u64(&state->apply_retry_index, 0);
+			pg_atomic_write_u64(&state->apply_retry_attempts, 0);
 			if (attempts > 1)
 				elog(LOG, "pgraft: raft entry " UINT64_FORMAT " %s after %d attempts",
 					 pending.raft_index,
@@ -591,6 +597,8 @@ pgraft_worker_apply_committed(void)
 		retry_delay_ms = (retry_delay_ms == 0) ? PGRAFT_APPLY_RETRY_MIN_MS :
 			Min(retry_delay_ms * 2, PGRAFT_APPLY_RETRY_MAX_MS);
 		retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), retry_delay_ms);
+		pg_atomic_write_u64(&state->apply_retry_index, pending.raft_index);
+		pg_atomic_write_u64(&state->apply_retry_attempts, (uint64) attempts);
 		ereport(WARNING,
 				(errmsg("pgraft: could not apply raft entry " UINT64_FORMAT ", retrying in %d ms",
 						pending.raft_index, retry_delay_ms),
@@ -598,6 +606,75 @@ pgraft_worker_apply_committed(void)
 						   attempts)));
 		return;
 	}
+}
+
+/*
+ * Report the entries the Go producer had to discard and move them into the
+ * running totals shown by pgraft.get_apply_queue_stats().
+ *
+ * pgraft_apply_queue_report_drops() reset the producer's counters after
+ * logging them, so the counts were lost to anything but the server log.
+ * Each counter is decremented by what was read (the producer only ever
+ * increments it, so nothing it adds meanwhile is lost) and only then added
+ * to the total, so a concurrent reader never sees the sum go down.
+ */
+static void
+pgraft_worker_report_drops(pgraft_worker_state_t *state)
+{
+	uint64		full;
+	uint64		size;
+
+	full = pg_atomic_read_u64(&state->apply_dropped_full);
+	if (full > 0)
+	{
+		pg_atomic_fetch_sub_u64(&state->apply_dropped_full, (int64) full);
+		pg_atomic_fetch_add_u64(&state->apply_dropped_full_total, (int64) full);
+		elog(WARNING, "pgraft: apply queue full, dropped " UINT64_FORMAT
+			 " committed entries (queue capacity %d)", full, MAX_APPLY_ENTRIES);
+	}
+
+	size = pg_atomic_read_u64(&state->apply_dropped_size);
+	if (size > 0)
+	{
+		pg_atomic_fetch_sub_u64(&state->apply_dropped_size, (int64) size);
+		pg_atomic_fetch_add_u64(&state->apply_dropped_size_total, (int64) size);
+		elog(WARNING, "pgraft: dropped " UINT64_FORMAT
+			 " committed entries whose payload exceeded %zu bytes",
+			 size, sizeof(state->apply_queue[0].data) - 1);
+	}
+}
+
+/*
+ * Wait events.  PostgreSQL 17 lets an extension register named events,
+ * which pg_stat_activity then shows instead of the generic "Extension".
+ * The id is looked up once per process.
+ */
+uint32
+pgraft_wait_event_worker_main(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftWorkerMain");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
+uint32
+pgraft_wait_event_kv_apply(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftKvApply");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
 }
 
 /*
@@ -816,7 +893,7 @@ pgraft_main(Datum main_arg)
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 						 PGRAFT_WORKER_NAP_MS,
-						 PG_WAIT_EXTENSION);
+						 pgraft_wait_event_worker_main());
 		ResetLatch(MyLatch);
 
 		sleep_count++;
@@ -830,7 +907,7 @@ pgraft_main(Datum main_arg)
 		if (sleep_count >= PGRAFT_WORKER_REPORT_TICKS)
 		{
 			sleep_count = 0;
-			pgraft_apply_queue_report_drops();
+			pgraft_worker_report_drops(state);
 			elog(DEBUG1, "pgraft: background worker running (applied through " UINT64_FORMAT ")",
 				 pgraft_get_applied_index());
 		}
@@ -894,6 +971,11 @@ pgraft_worker_init_shared_memory(void)
 		pg_atomic_init_u64(&g_worker_state->apply_dropped_size, 0);
 		pg_atomic_init_u64(&g_worker_state->apply_dropped_detached, 0);
 		pg_atomic_init_u64(&g_worker_state->last_applied_index, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_dropped_full_total, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_dropped_size_total, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_rejected_total, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_retry_index, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_retry_attempts, 0);
 
 		elog(LOG, "pgraft: worker state shared memory initialized");
 	}
