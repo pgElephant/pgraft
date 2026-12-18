@@ -1,0 +1,214 @@
+# Build the source tarball and the DEB and RPM packages, install each package
+# in a clean container, and smoke-test the installed files.  CI calls this with a single combination, Release with all of them;
+# it can also be run by hand.
+
+name: Packages
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git revision to package (default the triggering commit)
+        type: string
+        default: ''
+      postgresql:
+        description: PostgreSQL major versions, as a JSON list
+        type: string
+        default: '["14", "15", "16", "17", "18"]'
+      ubuntu:
+        description: Ubuntu releases for DEB packages, as a JSON list
+        type: string
+        default: '["22.04", "24.04"]'
+      el:
+        description: Enterprise Linux releases for RPM packages, as a JSON list
+        type: string
+        default: '["8", "9"]'
+      arch:
+        description: Architectures, as a JSON list of amd64 and arm64
+        type: string
+        default: '["amd64", "arm64"]'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git revision to package (default the selected branch)
+        type: string
+        default: ''
+      postgresql:
+        description: PostgreSQL major versions, as a JSON list
+        type: string
+        default: '["14", "15", "16", "17", "18"]'
+      ubuntu:
+        description: Ubuntu releases for DEB packages, as a JSON list
+        type: string
+        default: '["22.04", "24.04"]'
+      el:
+        description: Enterprise Linux releases for RPM packages, as a JSON list
+        type: string
+        default: '["8", "9"]'
+      arch:
+        description: Architectures, as a JSON list of amd64 and arm64
+        type: string
+        default: '["amd64", "arm64"]'
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Source tarball
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.tarball.outputs.version }}
+    steps:
+      - name: Check out ${{ inputs.ref || 'the sources' }}
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Make the tarball
+        id: tarball
+        run: |
+          tarball=$(packaging/source-tarball.sh HEAD dist)
+          version=$(basename "$tarball" .tar.gz)
+          echo "version=${version#pgraft-}" >> "$GITHUB_OUTPUT"
+          tar -tzf "$tarball" | head -n 5
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: source
+          path: dist/pgraft-*.tar.gz
+          if-no-files-found: error
+
+  deb:
+    name: DEB (Ubuntu ${{ matrix.ubuntu }}, PostgreSQL ${{ matrix.postgresql }}, ${{ matrix.arch }})
+    needs: source
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ubuntu:${{ matrix.ubuntu }}
+    strategy:
+      fail-fast: false
+      matrix:
+        postgresql: ${{ fromJSON(inputs.postgresql) }}
+        ubuntu: ${{ fromJSON(inputs.ubuntu) }}
+        arch: ${{ fromJSON(inputs.arch) }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgresql }}/bin/pg_config
+    steps:
+      # PostgreSQL from apt.postgresql.org, set up by the script that
+      # Ubuntu's postgresql-common ships for the purpose.  No cluster is
+      # created on installation; the tests make their own.
+      - name: Install PostgreSQL ${{ matrix.postgresql }} and the build tools
+        run: |
+          apt-get update -q
+          apt-get install -q -y --no-install-recommends \
+            ca-certificates curl git gnupg postgresql-common
+          /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sed -i 's/^#* *create_main_cluster.*/create_main_cluster = false/' \
+            /etc/postgresql-common/createcluster.conf
+          apt-get install -q -y --no-install-recommends \
+            build-essential debhelper dpkg-dev libjson-c-dev pkg-config \
+            postgresql-${{ matrix.postgresql }} \
+            postgresql-server-dev-${{ matrix.postgresql }}
+
+      # The packaging and the tests come from this workflow's revision, the
+      # sources from the tarball.
+      - name: Check out the packaging and tests
+        uses: actions/checkout@v7
+
+      - name: Install Go
+        run: .github/scripts/install-go.sh
+
+      - name: Download the source tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: dist
+
+      - name: Build the package
+        run: |
+          packaging/deb/build.sh dist/pgraft-${{ needs.source.outputs.version }}.tar.gz \
+            ${{ matrix.postgresql }} packages
+
+      - name: Install the package
+        run: |
+          apt-get install -q -y ./packages/*.deb
+          dpkg -L postgresql-${{ matrix.postgresql }}-pgraft
+
+      - name: Smoke test of the installed package
+        run: test/single-node.sh
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: deb-ubuntu${{ matrix.ubuntu }}-pg${{ matrix.postgresql }}-${{ matrix.arch }}
+          path: packages/*.deb
+          if-no-files-found: error
+
+  rpm:
+    name: RPM (EL ${{ matrix.el }}, PostgreSQL ${{ matrix.postgresql }}, ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }})
+    needs: source
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: rockylinux/rockylinux:${{ matrix.el }}
+    strategy:
+      fail-fast: false
+      matrix:
+        postgresql: ${{ fromJSON(inputs.postgresql) }}
+        el: ${{ fromJSON(inputs.el) }}
+        arch: ${{ fromJSON(inputs.arch) }}
+    env:
+      PG_CONFIG: /usr/pgsql-${{ matrix.postgresql }}/bin/pg_config
+    steps:
+      # PostgreSQL from the PGDG yum repository.  Its -devel packages need
+      # CodeReady Builder (crb on EL 9, powertools on EL 8).
+      - name: Install PostgreSQL ${{ matrix.postgresql }} and the build tools
+        run: |
+          dnf install -q -y dnf-plugins-core epel-release git rpm-build
+          if [ "${{ matrix.el }}" = 8 ]; then
+            dnf config-manager --set-enabled powertools
+          else
+            dnf config-manager --set-enabled crb
+          fi
+          dnf install -q -y \
+            "https://download.postgresql.org/pub/repos/yum/reporpms/EL-${{ matrix.el }}-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm"
+          dnf -q -y module disable postgresql
+          dnf install -q -y postgresql${{ matrix.postgresql }}-server
+
+      # The packaging and the tests come from this workflow's revision, the
+      # sources from the tarball.
+      - name: Check out the packaging and tests
+        uses: actions/checkout@v7
+
+      - name: Install the build dependencies
+        run: |
+          dnf builddep -q -y --define "pgmajorversion ${{ matrix.postgresql }}" \
+            packaging/rpm/pgraft.spec
+
+      - name: Install Go
+        run: .github/scripts/install-go.sh
+
+      - name: Download the source tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: dist
+
+      - name: Build the package
+        run: |
+          packaging/rpm/build.sh dist/pgraft-${{ needs.source.outputs.version }}.tar.gz \
+            ${{ matrix.postgresql }} packages
+
+      - name: Install the package
+        run: |
+          dnf install -q -y ./packages/*.rpm
+          rpm -ql pgraft_${{ matrix.postgresql }}
+
+      - name: Smoke test of the installed package
+        run: test/single-node.sh
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: rpm-el${{ matrix.el }}-pg${{ matrix.postgresql }}-${{ matrix.arch }}
+          path: packages/*.rpm
+          if-no-files-found: error

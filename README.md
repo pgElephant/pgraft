@@ -57,17 +57,20 @@ sudo make install
 
 #### Pre-built Packages
 
-Download from [Releases](https://github.com/pgelephant/pgraft/releases):
+The [pgraft 1.0 release](https://github.com/pgElephant/pgraft/releases/tag/v1.0)
+has packages for PostgreSQL 14 to 18 from the PGDG repositories: DEBs for
+Ubuntu 22.04 and 24.04, RPMs for Enterprise Linux 8 and 9, on amd64 and
+arm64.
 
-**RPM (RHEL/Rocky/AlmaLinux):**
 ```bash
-sudo dnf install pgraft_17-1.0-1.el9.x86_64.rpm
+# Enterprise Linux (RHEL, Rocky, AlmaLinux)
+sudo dnf install ./pgraft_18-1.0-1.el9.x86_64.rpm
+
+# Ubuntu
+sudo apt install ./postgresql-18-pgraft_1.0-1~noble_amd64.deb
 ```
 
-**DEB (Ubuntu/Debian):**
-```bash
-sudo apt install ./postgresql-17-pgraft_1.0-1_amd64.deb
-```
+See [packaging/README.md](packaging/README.md) for how they are built.
 
 📖 **[Complete Installation Guide →](https://pgelephant.github.io/pgraft/getting-started/installation/)**
 

@@ -1,80 +1,60 @@
-%global pgmajorversion 17
+# Build with: rpmbuild --define "pgmajorversion 18" -bb pgraft.spec
+# (packaging/rpm/build.sh does this from a source tarball).
+%{!?pgmajorversion:%global pgmajorversion 18}
 %global pginstdir /usr/pgsql-%{pgmajorversion}
 %global sname pgraft
+
+# The Go library is linked with -s -w, so there is no debug information to
+# split out.
+%global debug_package %{nil}
 
 Name:           %{sname}_%{pgmajorversion}
 Version:        1.0
 Release:        1%{?dist}
-Summary:        Raft consensus extension for PostgreSQL %{pgmajorversion}
-License:        PostgreSQL
-URL:            https://github.com/pgelephant/pgraft
-Source0:        %{sname}-%{version}.tar.gz
+Summary:        Raft consensus for PostgreSQL %{pgmajorversion}
+License:        MIT
+URL:            https://github.com/pgElephant/pgraft
+Source0:        https://github.com/pgElephant/pgraft/releases/download/v%{version}/%{sname}-%{version}.tar.gz
 
+# The Go library needs Go 1.23 or later, from PATH: the go command that
+# distributions ship is often older (packaging/README.md explains).
 BuildRequires:  postgresql%{pgmajorversion}-devel
-BuildRequires:  golang >= 1.18
 BuildRequires:  gcc
 BuildRequires:  make
+BuildRequires:  pkgconfig
 BuildRequires:  json-c-devel
 
 Requires:       postgresql%{pgmajorversion}-server
-Requires:       json-c
 
 %description
-pgraft is a PostgreSQL extension implementing Raft consensus for automatic
-leader election, log replication, and split-brain prevention.
+pgraft runs the Raft consensus algorithm inside PostgreSQL, in a background
+worker: leader election among a group of servers, a replicated log, and a
+replicated key/value store that SQL functions read and write.
 
-Features:
-- Automatic leader election using Raft consensus
-- Fast failover detection (2-second timeout)
-- Split-brain prevention via quorum
-- Key-value store with strong consistency
-- Background worker for Raft processing
-- Integration with pgbalancer for automatic failover
+This package is built for PostgreSQL %{pgmajorversion}.  pgraft must be
+listed in shared_preload_libraries.
 
 %prep
-%setup -q -n %{sname}-%{version}
+%autosetup -n %{sname}-%{version}
 
 %build
-cd src
-export CGO_ENABLED=1
-export GOCACHE=%{_builddir}/go-cache
-mkdir -p ${GOCACHE}
-go build -buildmode=c-shared -o pgraft_go.so pgraft_go.go
-cd ..
-
-export PATH=%{pginstdir}/bin:$PATH
-make USE_PGXS=1
+export GOFLAGS=-buildvcs=false
+export GOCACHE=%{_builddir}/%{sname}-%{version}/.gocache
+%make_build PG_CONFIG=%{pginstdir}/bin/pg_config with_llvm=no
 
 %install
-rm -rf %{buildroot}
-export PATH=%{pginstdir}/bin:$PATH
-make USE_PGXS=1 DESTDIR=%{buildroot} install
-
-install -d -m 700 %{buildroot}%{_sharedstatedir}/pgraft
-
-%clean
-rm -rf %{buildroot}
-
-%post
-echo "pgraft %{version} installed for PostgreSQL %{pgmajorversion}"
-echo "Enable with: psql -c 'CREATE EXTENSION pgraft;'"
+%make_install PG_CONFIG=%{pginstdir}/bin/pg_config with_llvm=no
+install -d -m 700 %{buildroot}%{_sharedstatedir}/%{sname}
 
 %files
-%doc README.md
 %license LICENSE
+%doc README.md CHANGELOG.md
 %{pginstdir}/lib/pgraft.so
 %{pginstdir}/lib/pgraft_go.so
 %{pginstdir}/share/extension/pgraft.control
-%{pginstdir}/share/extension/pgraft--*.sql
-%{pginstdir}/lib/bitcode/pgraft.index.bc
-%{pginstdir}/lib/bitcode/pgraft/
-%dir %attr(700,postgres,postgres) %{_sharedstatedir}/pgraft
+%{pginstdir}/share/extension/pgraft--1.0.sql
+%dir %attr(700,postgres,postgres) %{_sharedstatedir}/%{sname}
 
 %changelog
-* Thu Oct 24 2024 pgElephant Team <team@pgelephant.org> - 1.0-1
-- Initial release
-- Raft consensus implementation
-- Automatic leader election
-- Fast failover (2s timeout)
-- Integration with pgbalancer
-
+* Wed Oct 29 2025 pgElephant Team <team@pgelephant.org> - 1.0-1
+- pgraft 1.0.

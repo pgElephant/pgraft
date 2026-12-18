@@ -1,0 +1,120 @@
+# Lint, a build and smoke test on every supported PostgreSQL and on macOS,
+# and one DEB and one RPM package built and tested the way Release builds
+# them all.  pgraft 1.0 has no regression suite; test/smoke.sh checks that
+# the library loads and the extension installs.
+
+name: CI
+
+on:
+  push:
+    branches: [main, 'V*_STABLE']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      # A fixed shellcheck, so that its findings do not change with the runner
+      # image; actionlint also runs it on every run: block.
+      - name: Install shellcheck
+        run: |
+          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz |
+            tar -xJ --strip-components=1 -C "$RUNNER_TEMP" shellcheck-v0.12.0/shellcheck
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
+
+      - name: shellcheck
+        run: |
+          shellcheck --version | head -n 2
+          git ls-files -z '*.sh' | xargs -0 shellcheck
+
+  test:
+    name: PostgreSQL ${{ matrix.postgresql }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        postgresql: ['14', '15', '16', '17', '18']
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgresql }}/bin/pg_config
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Install PostgreSQL ${{ matrix.postgresql }}
+        run: |
+          sudo apt-get install -q -y --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -q -y --no-install-recommends \
+            libjson-c-dev \
+            postgresql-${{ matrix.postgresql }} \
+            postgresql-server-dev-${{ matrix.postgresql }}
+
+      - name: Build
+        run: make -j "$(nproc)"
+
+      # sudo does not pass PG_CONFIG on; without it, make would install into
+      # whichever PostgreSQL the runner image has on its PATH.
+      - name: Install
+        run: sudo make install PG_CONFIG="$PG_CONFIG"
+
+      - name: Smoke test
+        run: test/single-node.sh
+
+  macos:
+    name: macOS (PostgreSQL 18)
+    runs-on: macos-15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Install PostgreSQL 18
+        run: |
+          brew install postgresql@18 json-c pkg-config
+          echo "PG_CONFIG=$(brew --prefix postgresql@18)/bin/pg_config" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: make -j "$(sysctl -n hw.ncpu)"
+
+      - name: Install
+        run: make install
+
+      - name: Smoke test
+        run: test/single-node.sh
+
+  packages:
+    name: Packages
+    uses: ./.github/workflows/packages.yml
+    with:
+      postgresql: '["18"]'
+      ubuntu: '["24.04"]'
+      el: '["9"]'
+      arch: '["amd64"]'

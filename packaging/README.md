@@ -1,74 +1,66 @@
-# pgraft Package Building
+# Packaging pgraft 1.0
 
-Automated RPM and DEB package building via GitHub Actions.
+pgraft is packaged as one package per PostgreSQL major version, for the
+PostgreSQL packages of the PostgreSQL Global Development Group
+([apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt) and
+[yum.postgresql.org](https://yum.postgresql.org/)).
 
-## Quick Start
+| Format | Platforms | Package | Installs into |
+|---|---|---|---|
+| DEB | Ubuntu 22.04, 24.04; amd64, arm64 | `postgresql-18-pgraft_1.0-1~noble_amd64.deb` | `/usr/lib/postgresql/18`, `/usr/share/postgresql/18` |
+| RPM | Enterprise Linux 8, 9; x86_64, aarch64 | `pgraft_18-1.0-1.el9.x86_64.rpm` | `/usr/pgsql-18` |
 
-Packages are built automatically on:
-- Push to `main` or `develop`
-- Git tags (e.g., `v1.0`)
-- Manual trigger via GitHub Actions UI
+The [pgraft 1.0 release](https://github.com/pgElephant/pgraft/releases/tag/v1.0)
+carries these packages for PostgreSQL 14 to 18, the source tarball
+`pgraft-1.0.tar.gz`, and `SHA256SUMS`.
 
-## Download Packages
-
-1. Go to [Actions tab](../../actions)
-2. Select latest successful build
-3. Download artifacts:
-   - `rpm-pg16`, `rpm-pg17`, `rpm-pg18`
-   - `deb-pg16`, `deb-pg17`, `deb-pg18`
-
-## Package Details
-
-### RPM (RHEL/CentOS/Fedora)
-- **Name**: `pgraft_17-1.0-1.el9.x86_64.rpm`
-- **Requires**: `postgresql17-server`, `json-c`
-- **Install**: `sudo dnf install pgraft_17-*.rpm`
-- **Path**: `/usr/pgsql-17/lib/pgraft*.so`
-
-### DEB (Ubuntu/Debian)
-- **Name**: `postgresql-17-pgraft_1.0-1_amd64.deb`
-- **Depends**: `postgresql-17`, `libjson-c5`
-- **Install**: `sudo dpkg -i postgresql-17-pgraft_*.deb`
-- **Path**: `/usr/lib/postgresql/17/lib/pgraft*.so`
-
-## Structure
-
-```
-packaging/
-├── rpm/
-│   └── pgraft.spec              # RPM specification
-├── deb/
-│   ├── control.template         # DEB metadata
-│   ├── rules.template           # Build rules
-│   ├── changelog.template       # Changelog
-│   └── compat                   # Debhelper v10
-├── docker/
-│   └── Dockerfile.centos9       # RPM builder (for testing)
-└── scripts/
-    └── verify-package.sh        # Package verification
-```
-
-## Local Testing
+## Installing
 
 ```bash
-# Verify package
-./scripts/verify-package.sh path/to/package.rpm rpm
-./scripts/verify-package.sh path/to/package.deb deb
+# Ubuntu
+sudo apt install ./postgresql-18-pgraft_1.0-1~noble_amd64.deb
+
+# Enterprise Linux
+sudo dnf install ./pgraft_18-1.0-1.el9.x86_64.rpm
 ```
 
-## Supported PostgreSQL Versions
+The package depends on the matching PostgreSQL server package and creates
+`/var/lib/pgraft`, owned by `postgres` with mode 700.  Then add `pgraft`
+to `shared_preload_libraries`, restart PostgreSQL and run
+`CREATE EXTENSION pgraft`.
 
-| Version | RPM | DEB | Status |
-|---------|-----|-----|--------|
-| PG 16   | ✅  | ✅  | Tested |
-| PG 17   | ✅  | ✅  | Tested |
-| PG 18   | ✅  | ✅  | Tested |
+## How the packages are built
 
-## Trigger Manual Build
+The [Packages workflow](../.github/workflows/packages.yml) builds every
+package in a clean container from the source tarball, installs it there,
+and runs `test/smoke.sh` against the installed files: the library loads,
+the extension installs, and both report version 1.0.
+[Release](../.github/workflows/release.yml) runs it for the `v1.0` tag and
+attaches the result to the release; CI runs it for one DEB and one RPM on
+every change to this branch.
+
+The same scripts build packages locally:
+
+| Script | Does |
+|---|---|
+| `source-tarball.sh [REV [OUTDIR]]` | `pgraft-VERSION.tar.gz` from a git revision |
+| `deb/build.sh TARBALL PG_MAJOR OUTDIR` | the DEB, with `dpkg-buildpackage` |
+| `rpm/build.sh TARBALL PG_MAJOR OUTDIR` | the RPM, with `rpmbuild` |
 
 ```bash
-gh workflow run build-packages.yml
+tarball=$(packaging/source-tarball.sh)
+packaging/deb/build.sh "$tarball" 18 dist     # on Ubuntu
+packaging/rpm/build.sh "$tarball" 18 dist     # on Enterprise Linux
 ```
 
-Or use GitHub UI: Actions → Build Packages → Run workflow
+The Go library needs Go 1.23 or later, which is newer than the `golang-go`
+of both Ubuntu releases, so neither package declares Go as a build
+dependency: the build uses the `go` command on `PATH`, and CI installs it
+from go.dev with `.github/scripts/install-go.sh`.  The Go modules are
+downloaded during the build.
 
+## Rebuilding the release packages
+
+Run the Release workflow by hand on `V1_STABLE` with the tag `v1.0`.  With
+`publish` unset it only builds and tests; with it set it replaces the
+release's files and leaves its text alone.

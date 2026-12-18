@@ -1,0 +1,113 @@
+# Build every package for a release tag and attach them, with the source
+# tarball and SHA256SUMS, to the GitHub release.
+#
+# Pushing a tag vX.Y runs it.  To rebuild the packages of an existing tag, run
+# it by hand on the branch the tag belongs to (V1_STABLE for v1.0) with
+# publish unset to only build, or set to replace the release's files; the
+# release text is kept.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, e.g. v2.0
+        type: string
+        required: true
+      publish:
+        description: Attach the packages to the release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  check:
+    name: Check versions
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check out the packaging
+        uses: actions/checkout@v7
+
+      - name: Check out the tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: tag
+
+      # The tag, the extension, the RPM spec and the changelog must all name
+      # the same version.
+      - name: Compare versions
+        id: check
+        run: |
+          version=$(sed -n "s/^default_version *= *'\([^']*\)'.*/\1/p" tag/pgraft.control)
+          spec=$(sed -n 's/^Version: *//p' packaging/rpm/pgraft.spec)
+          echo "tag $TAG, pgraft.control $version, pgraft.spec $spec"
+          [ "$TAG" = "v$version" ] || { echo "::error::$TAG does not match default_version $version"; exit 1; }
+          [ "$spec" = "$version" ] || { echo "::error::pgraft.spec has Version $spec, not $version"; exit 1; }
+          grep -q "^## \[$version\]" tag/CHANGELOG.md || { echo "::error::CHANGELOG.md has no $version section"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  packages:
+    name: Packages
+    needs: check
+    uses: ./.github/workflows/packages.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+
+  publish:
+    name: Publish
+    needs: [check, packages]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Download the packages
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      # A new release gets its notes from the version's CHANGELOG section;
+      # an existing one keeps its text and only has its files replaced.
+      - name: Create or update the release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            awk -v v="$VERSION" '
+              $0 ~ "^## \\[" v "\\]" { on = 1; next }
+              on && /^## \[/ { exit }
+              on { print }
+            ' CHANGELOG.md > notes.md
+            gh release create "$TAG" dist/* --verify-tag \
+              --title "pgraft $VERSION" --notes-file notes.md
+          fi
