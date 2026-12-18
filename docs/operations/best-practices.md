@@ -125,11 +125,13 @@ SELECT pgraft.is_leader();
 -- 2. If not leader, find and connect to leader
 SELECT pgraft.get_leader();
 
--- 3. Add node
-SELECT pgraft.add_node(4, '192.168.1.14', 7004);
+-- 3. Add node 4, after starting it with
+--    pgraft.initial_cluster_state = 'existing' (see Cluster Operations)
+SELECT pgraft.add_node(4, '192.168.1.14', 7001);
 ```
 
 **Best practice:** Add one node at a time, wait for it to catch up before adding next.
+See [Cluster Operations](../user-guide/cluster-operations.md#adding-a-node).
 
 ### Removing Nodes
 
@@ -229,17 +231,18 @@ cp $PGDATA/postgresql.conf /backup/
 
 **Scenario: Total cluster loss**
 
-1. **Restore one node from backup**
-2. **Initialize new cluster:**
-```sql
-CREATE EXTENSION pgraft;
-SELECT pgraft.init();
-```
-3. **Add other nodes:**
-```sql
-SELECT pgraft.add_node(2, '192.168.1.12', 7002);
-SELECT pgraft.add_node(3, '192.168.1.13', 7003);
-```
+1. **Restore PostgreSQL** on each node from backup.
+2. **Start a fresh raft cluster:** stop PostgreSQL on every node, empty
+   `pgraft.data_dir` on every node, and make sure every node has the
+   same `pgraft.initial_cluster` and `pgraft.initial_cluster_state = 'new'`.
+3. **Start PostgreSQL on all nodes.** The nodes form a new cluster from
+   `pgraft.initial_cluster` and elect a leader; no SQL step is needed.
+
+Do not restart a single node with an empty `pgraft.data_dir` while the
+rest of the cluster keeps its raft state: as in etcd, a member that has
+lost its state should be removed with `pgraft.remove_node()` and then
+added back as a new member with `pgraft.initial_cluster_state =
+'existing'` and `pgraft.add_node()`.
 
 ## Security
 

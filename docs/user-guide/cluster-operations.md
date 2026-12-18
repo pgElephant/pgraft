@@ -3,26 +3,39 @@
 
 This guide covers common cluster operations and management tasks for **pgraft**.
 
-## Adding Nodes
+## Forming the Initial Cluster
+
+The initial members are not added with SQL. Every node lists all the
+initial members in `pgraft.initial_cluster` and sets
+`pgraft.initial_cluster_state = 'new'`; when the servers start, the
+pgraft background workers form the cluster and elect a leader. See the
+[Quick Start](../getting-started/quick-start.md).
+
+`shared_preload_libraries = 'pgraft'` is mandatory. Raft runs only in
+the background worker. `pgraft.init()` is kept for compatibility: it
+does not start raft, and only reports whether the worker has
+initialized it.
+
+## Adding a Node
+
+Use this procedure to add a member to a cluster that is already
+running.
 
 ### Prerequisites
 
-Before adding a node:
-
-1. **Node is configured** with the same `pgraft.initial_cluster_token` as the cluster
-2. **PostgreSQL is running** on the new node
-3. **pgraft extension is created** and initialized
-4. **Network connectivity** exists between nodes
-5. **You are on the leader node**
+1. The new node has pgraft [installed](../getting-started/installation.md).
+2. It uses the same `pgraft.initial_cluster_token` as the cluster.
+3. The leader and the new node can reach each other's raft peer ports.
+4. The cluster has a leader, and you can connect to it.
 
 ### Step-by-Step
 
-**1. Prepare the new node:**
+**1. Configure the new node** (node4 at 192.168.1.14 in this example).
+Its `pgraft.initial_cluster` lists the current members in their
+existing order followed by the new member at the end, and
+`pgraft.initial_cluster_state` is `existing`:
 
-```bash
-# On the new node (e.g., Node 4)
-# Edit postgresql.conf
-cat >> $PGDATA/postgresql.conf <<EOF
+```ini
 shared_preload_libraries = 'pgraft'
 pgraft.name = 'node4'
 pgraft.initial_cluster = 'node1=http://192.168.1.11:7001,node2=http://192.168.1.12:7001,node3=http://192.168.1.13:7001,node4=http://192.168.1.14:7001'
@@ -32,50 +45,63 @@ pgraft.listen_client_urls = 'http://192.168.1.14:2379'
 pgraft.advertise_client_urls = 'http://192.168.1.14:2379'
 pgraft.initial_cluster_state = 'existing'
 pgraft.initial_cluster_token = 'production-cluster'   # Must match the cluster
-pgraft.data_dir = '/var/lib/pgraft'
-EOF
-
-# Restart PostgreSQL
-pg_ctl restart -D $PGDATA
-
-# Initialize pgraft
-psql -c "CREATE EXTENSION pgraft;"
-psql -c "SELECT pgraft.init();"
+pgraft.data_dir = '/var/lib/pgraft'                   # Must be empty
 ```
 
-**2. Add node from leader:**
+The new node's raft ID is its position in that list, 4 here.
+
+**2. Add the node on the leader:**
 
 ```sql
--- On the current leader
--- First, verify you are the leader
+-- Confirm this node is the leader
 SELECT pgraft.is_leader();
 -- Should return: t
 
--- Add the new node
+-- Raft ID, host and raft peer port of the new node
+-- (the peer port, not the PostgreSQL port)
 SELECT pgraft.add_node(4, '192.168.1.14', 7001);
 -- Should return: t
-
--- Verify node was added
-SELECT * FROM pgraft.get_nodes();
 ```
 
-**3. Verify on all nodes:**
+`pgraft.add_node()` waits until the membership change has been
+committed by the cluster before it returns.
+
+**3. Start PostgreSQL on the new node**, and create the extension there
+if its database does not have it yet:
 
 ```bash
-# Check on all nodes that they see the new node
-for port in 5432 5433 5434; do
-    echo "Node on port $port:"
-    psql -p $port -c "SELECT * FROM pgraft.get_nodes();"
+pg_ctl start -D $PGDATA
+psql -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+```
+
+The new node joins as a follower and receives the raft log from the
+leader.
+
+**4. Verify on all nodes:**
+
+```bash
+for host in 192.168.1.11 192.168.1.12 192.168.1.13 192.168.1.14; do
+    echo "Node $host:"
+    psql -h $host -c "SELECT * FROM pgraft.get_nodes();"
 done
 ```
 
+**5. Keep the configuration consistent.** On the existing nodes, append
+the new member to the end of `pgraft.initial_cluster` so that the list
+is the same everywhere. Appending changes no existing member's ID. Never
+reorder the list or insert a member in the middle: that changes the IDs
+of the members after it.
+
 ### Important Notes
 
-!!! warning "Leader Only"
-    Nodes can ONLY be added from the leader. Attempting to add from a follower will fail with: "Cannot add node - this node is not the leader"
+!!! warning "Leader only, one at a time"
+    Run `pgraft.add_node()` and `pgraft.remove_node()` on the leader only;
+    on a follower they fail. Make one membership change at a time, and
+    wait for each to complete before starting the next.
 
 !!! info "Automatic Replication"
-    When you add a node on the leader, the configuration change automatically replicates to ALL nodes in the cluster. You do not need to run the command on each node.
+    The membership change is replicated to all nodes by raft. You do not
+    need to run the command on each node.
 
 ## Removing Nodes
 
@@ -276,16 +302,16 @@ pg_ctl start -D $PGDATA
 **Steps:**
 
 ```bash
-# 1. Prepare nodes 4 and 5
-# Configure and start them (see "Adding Nodes" above)
+# 1. Configure nodes 4 and 5 with initial_cluster_state = 'existing'
+#    (see "Adding a Node" above)
 
-# 2. From leader, add node 4
+# 2. From the leader, add node 4, then start it
 psql -c "SELECT pgraft.add_node(4, '192.168.1.14', 7001);"
 
-# 3. Wait for node 4 to sync
-sleep 5
+# 3. Wait for node 4 to catch up (compare log_get_stats() on the leader
+#    and on node 4)
 
-# 4. Add node 5
+# 4. Add node 5, then start it
 psql -c "SELECT pgraft.add_node(5, '192.168.1.15', 7001);"
 
 # 5. Verify all 5 nodes
@@ -441,10 +467,11 @@ SELECT pgraft.get_leader();
 
 Key operations:
 
-- **Add node**: `pgraft.add_node()` on leader
+- **Form the cluster**: `pgraft.initial_cluster` in `postgresql.conf` on every node
+- **Add node to a running cluster**: `pgraft.add_node()` on leader
 - **Remove node**: `pgraft.remove_node()` on leader
 - **Monitor**: `pgraft.get_cluster_status()`, `pgraft.get_nodes()`
 - **Verify leader**: `pgraft.is_leader()`, `pgraft.get_leader()`
 
-Remember: All configuration changes happen on the leader and automatically replicate to followers!
+Remember: membership changes after the initial setup happen on the leader and are replicated to the followers automatically.
 

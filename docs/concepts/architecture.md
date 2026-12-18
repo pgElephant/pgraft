@@ -79,22 +79,16 @@ sequenceDiagram
     participant N2 as Node 2
     participant N3 as Node 3
     
-    U->>N1: SELECT pgraft.init()
-    N1->>N1: Start background worker
-    N1->>N1: Initialize Raft node
-    N1->>N1: Start network server
-    
-    U->>N2: SELECT pgraft.add_node('node2:5433')
-    N1->>N2: Connect to node 2
-    N2->>N2: Start background worker
-    N2->>N2: Join cluster
-    
-    U->>N3: SELECT pgraft.add_node('node3:5433')
-    N1->>N3: Connect to node 3
-    N3->>N3: Start background worker
-    N3->>N3: Join cluster
-    
-    Note over N1,N3: Cluster formed with 3 nodes
+    U->>N1: Start PostgreSQL (pgraft preloaded)
+    U->>N2: Start PostgreSQL (pgraft preloaded)
+    U->>N3: Start PostgreSQL (pgraft preloaded)
+    N1->>N1: Worker reads initial_cluster, starts raft
+    N2->>N2: Worker reads initial_cluster, starts raft
+    N3->>N3: Worker reads initial_cluster, starts raft
+    N1->>N2: Peer handshake (initial_cluster_token)
+    N1->>N3: Peer handshake (initial_cluster_token)
+    N2->>N3: Peer handshake (initial_cluster_token)
+    Note over N1,N3: Election; cluster formed with 3 nodes
 ```
 
 ### 2. Leader Election Process

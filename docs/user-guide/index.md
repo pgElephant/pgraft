@@ -16,12 +16,18 @@ This section contains detailed documentation for operating pgraft clusters, from
 
 ## Quick Links
 
+**Setting up:** pgraft is configured entirely in `postgresql.conf`.
+`shared_preload_libraries = 'pgraft'` is mandatory; raft runs in a
+background worker that starts with the server, and the initial members
+come from `pgraft.initial_cluster`. There is no SQL step to start raft
+or to add the initial members. See the
+[Quick Start](../getting-started/quick-start.md).
+
 **Common Tasks:**
-- **Initialize a node**: `SELECT pgraft.init();`
 - **Check if leader**: `SELECT pgraft.is_leader();`
-- **Add a node**: `SELECT pgraft.add_node(node_id, address, port);`
 - **Get cluster status**: `SELECT * FROM pgraft.get_cluster_status();`
 - **View all nodes**: `SELECT * FROM pgraft.get_nodes();`
+- **Add a node to a running cluster**: `SELECT pgraft.add_node(node_id, host, peer_port);` on the leader (see [Cluster Operations](cluster-operations.md#adding-a-node))
 
 **Key Configuration Parameters:**
 - `pgraft.name` — This member's name; must appear in `pgraft.initial_cluster`
@@ -33,16 +39,18 @@ This section contains detailed documentation for operating pgraft clusters, from
 
 **Common Patterns:**
 
-Three-node cluster setup:
-```sql
--- On each node
-CREATE EXTENSION pgraft;
-SELECT pgraft.init();
-
--- On leader (after 10 seconds)
-SELECT pgraft.add_node(2, '192.168.1.12', 7002);
-SELECT pgraft.add_node(3, '192.168.1.13', 7003);
+Three-node cluster setup, on each node:
+```ini
+# postgresql.conf (node1; change the name and own address on each node)
+shared_preload_libraries = 'pgraft'
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://192.168.1.11:7001,node2=http://192.168.1.12:7001,node3=http://192.168.1.13:7001'
+pgraft.listen_peer_urls = 'http://192.168.1.11:7001'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'my-cluster'
+pgraft.data_dir = '/var/lib/pgraft'
 ```
+then restart PostgreSQL and run `CREATE EXTENSION pgraft;`.
 
 Health check:
 ```sql
@@ -56,7 +64,7 @@ SELECT
 ## Best Practices
 
 1. **Use odd number of nodes** (3, 5, or 7) for optimal fault tolerance
-2. **Always add nodes from the leader** — Configuration replicates automatically
+2. **Add nodes to a running cluster from the leader, one at a time** — The membership change replicates automatically
 3. **Monitor continuously** — Track leader, term, and worker status
 4. **Test failover scenarios** before going to production
 5. **Use fast storage** — SSD or NVMe recommended

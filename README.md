@@ -134,8 +134,8 @@ pgraft.initial_cluster_token = 'pgraft-cluster-1'
 # Local Raft transport endpoint
 pgraft.listen_peer_urls = 'http://0.0.0.0:7001'
 
-# Persistent storage for logs, snapshots, and HardState
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
+# Persistent storage for raft state; keep it outside the PostgreSQL data directory
+pgraft.data_dir = '/var/lib/pgraft'
 
 # Consensus timing (optional)
 pgraft.election_timeout = 1000     # milliseconds
@@ -146,7 +146,10 @@ pgraft.heartbeat_interval = 100    # milliseconds
 > - `pgraft.name` must be unique and match a member name in `pgraft.initial_cluster`.
 > - `pgraft.initial_cluster` and `pgraft.initial_cluster_token` must be **identical** on all nodes.
 > - Node IDs are assigned automatically from each member's position in `initial_cluster`.
-> - Changes to `shared_preload_libraries` require a PostgreSQL restart.
+> - `shared_preload_libraries = 'pgraft'` is mandatory: raft runs only in the
+>   background worker, and pgraft refuses to load any other way. Changing it
+>   requires a PostgreSQL restart.
+> - Every peer URL must start with `http://`.
 
 See the [configuration reference](https://pgelephant.github.io/pgraft/user-guide/configuration/)
 for the full list of parameters.
@@ -155,8 +158,12 @@ for the full list of parameters.
 
 ## Quick start
 
-Create the extension on each node — the cluster forms automatically from the
-`initial_cluster` configuration:
+Start (or restart) PostgreSQL on every node. The pgraft background worker
+starts raft from the configuration above and the nodes elect a leader; no SQL
+call is needed to initialize raft or to add the initial members.
+`pgraft.init()` is kept only for compatibility and does not start raft.
+
+Then create the extension on each node to get the SQL interface:
 
 ```sql
 CREATE EXTENSION pgraft;
@@ -226,10 +233,17 @@ SELECT pgraft.kv_delete('app/config');                             -- leader onl
 
 ### Dynamic membership
 
+The initial members come from `pgraft.initial_cluster`. To add a member
+to a running cluster, start it with `pgraft.initial_cluster_state =
+'existing'` (its `pgraft.initial_cluster` lists the current members
+followed by itself), then run on the leader:
+
 ```sql
-SELECT pgraft.add_node(4, '10.0.1.14', 7004);   -- leader only
+SELECT pgraft.add_node(4, '10.0.1.14', 7001);   -- raft ID, host, raft peer port; leader only
 SELECT pgraft.remove_node(4);                     -- leader only
 ```
+
+Both wait until the membership change is committed. Make one change at a time.
 
 > [!WARNING]
 > Write operations — `pgraft.kv_put`, `pgraft.kv_delete`, `pgraft.add_node` and

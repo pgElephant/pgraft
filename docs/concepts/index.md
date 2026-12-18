@@ -65,12 +65,12 @@ pgraft uses the **Raft consensus algorithm** to ensure all nodes agree on the cl
 │         PostgreSQL Process              │
 ├─────────────────────────────────────────┤
 │  SQL Interface (C)                      │
-│  ├─ pgraft.init()                       │
-│  ├─ pgraft.add_node()                   │
+│  ├─ pgraft.add_node() / remove_node()   │
+│  ├─ pgraft.kv_put() / kv_get()          │
 │  └─ pgraft.get_cluster_status()         │
 ├─────────────────────────────────────────┤
 │  Background Worker (C)                  │
-│  └─ Drives Raft ticks every 100ms       │
+│  └─ Starts raft from postgresql.conf    │
 ├─────────────────────────────────────────┤
 │  Go Raft Engine (Go)                    │
 │  └─ etcd-io/raft implementation         │
