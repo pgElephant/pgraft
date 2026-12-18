@@ -3,11 +3,12 @@
 All notable changes to pgraft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and releases are numbered MAJOR.MINOR (1.0, 2.0), the same as the extension
+version.
 
 ## [Unreleased]
 
-## [1.0.0] - 2024-01-XX
+## [1.0] - 2025-10-29
 
 ### Added
 - Initial release of pgraft
@@ -34,4 +35,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Production-ready quality and testing
 
 [Unreleased]: https://github.com/pgElephant/pgraft/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0.0
+[1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0.0

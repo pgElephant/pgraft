@@ -10,7 +10,7 @@
    - Click "Run workflow"
 
 2. **Fill in parameters**:
-   - Version: `1.0.0` (your package version)
+   - Version: `1.0` (your package version)
    - PostgreSQL Version: Select from dropdown (17, 16, 15, 14)
    - Release: `1` (package release number)
 
@@ -49,7 +49,7 @@ rpmdev-setuptree
 cp pgraft.spec ~/rpmbuild/SPECS/
 
 # Create source tarball
-tar czf ~/rpmbuild/SOURCES/pgraft-1.0.0.tar.gz .
+tar czf ~/rpmbuild/SOURCES/pgraft-1.0.tar.gz .
 
 # Build RPM
 rpmbuild -ba ~/rpmbuild/SPECS/pgraft.spec
@@ -83,17 +83,17 @@ ls ../postgresql-17-pgraft_*.deb
 
 ```bash
 # Install package
-sudo rpm -ivh pgraft-1.0.0-1.el9.x86_64.rpm
+sudo rpm -ivh pgraft-1.0-1.el9.x86_64.rpm
 
 # Or with yum/dnf
-sudo dnf install ./pgraft-1.0.0-1.el9.x86_64.rpm
+sudo dnf install ./pgraft-1.0-1.el9.x86_64.rpm
 ```
 
 ### DEB-based Systems
 
 ```bash
 # Install package
-sudo dpkg -i postgresql-17-pgraft_1.0.0-1_amd64.deb
+sudo dpkg -i postgresql-17-pgraft_1.0-1_amd64.deb
 
 # Fix dependencies if needed
 sudo apt-get install -f
@@ -189,7 +189,7 @@ gh run download <run-id>
 
 # Trigger workflow
 gh workflow run build-packages.yml \
-  -f version=1.0.0 \
+  -f version=1.0 \
   -f pg_version=17 \
   -f release=1
 

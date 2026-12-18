@@ -829,7 +829,7 @@ func cleanup_pgraft() {
 
 //export pgraft_go_version
 func pgraft_go_version() *C.char {
-	return C.CString("1.0.0")
+	return C.CString("1.0")
 }
 
 //export pgraft_go_test

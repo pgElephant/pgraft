@@ -3,7 +3,7 @@
 %global sname pgraft
 
 Name:           %{sname}_%{pgmajorversion}
-Version:        1.0.0
+Version:        1.0
 Release:        1%{?dist}
 Summary:        Raft consensus extension for PostgreSQL %{pgmajorversion}
 License:        PostgreSQL
@@ -71,7 +71,7 @@ echo "Enable with: psql -c 'CREATE EXTENSION pgraft;'"
 %dir %attr(700,postgres,postgres) %{_sharedstatedir}/pgraft
 
 %changelog
-* Thu Oct 24 2024 pgElephant Team <team@pgelephant.org> - 1.0.0-1
+* Thu Oct 24 2024 pgElephant Team <team@pgelephant.org> - 1.0-1
 - Initial release
 - Raft consensus implementation
 - Automatic leader election

@@ -645,7 +645,7 @@ pgraft_get_version(PG_FUNCTION_ARGS)
         }
     }
     
-    PG_RETURN_TEXT_P(cstring_to_text("pgraft-1.0.0"));
+    PG_RETURN_TEXT_P(cstring_to_text("pgraft-1.0"));
 }
 
 /*

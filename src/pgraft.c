@@ -51,7 +51,7 @@ void _PG_fini(void);
 PG_MODULE_MAGIC;
 
 /* Extension version */
-#define PGRAFT_VERSION "1.0.0"
+#define PGRAFT_VERSION "1.0"
 
 /* Shared memory request hook (PG15+) */
 #if PG_VERSION_NUM >= 150000

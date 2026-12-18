@@ -6,7 +6,7 @@ Automated RPM and DEB package building via GitHub Actions.
 
 Packages are built automatically on:
 - Push to `main` or `develop`
-- Git tags (e.g., `v1.0.0`)
+- Git tags (e.g., `v1.0`)
 - Manual trigger via GitHub Actions UI
 
 ## Download Packages
@@ -20,13 +20,13 @@ Packages are built automatically on:
 ## Package Details
 
 ### RPM (RHEL/CentOS/Fedora)
-- **Name**: `pgraft_17-1.0.0-1.el9.x86_64.rpm`
+- **Name**: `pgraft_17-1.0-1.el9.x86_64.rpm`
 - **Requires**: `postgresql17-server`, `json-c`
 - **Install**: `sudo dnf install pgraft_17-*.rpm`
 - **Path**: `/usr/pgsql-17/lib/pgraft*.so`
 
 ### DEB (Ubuntu/Debian)
-- **Name**: `postgresql-17-pgraft_1.0.0-1_amd64.deb`
+- **Name**: `postgresql-17-pgraft_1.0-1_amd64.deb`
 - **Depends**: `postgresql-17`, `libjson-c5`
 - **Install**: `sudo dpkg -i postgresql-17-pgraft_*.deb`
 - **Path**: `/usr/lib/postgresql/17/lib/pgraft*.so`

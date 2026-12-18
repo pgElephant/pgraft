@@ -61,12 +61,12 @@ Download from [Releases](https://github.com/pgelephant/pgraft/releases):
 
 **RPM (RHEL/Rocky/AlmaLinux):**
 ```bash
-sudo dnf install pgraft_17-1.0.0-1.el9.x86_64.rpm
+sudo dnf install pgraft_17-1.0-1.el9.x86_64.rpm
 ```
 
 **DEB (Ubuntu/Debian):**
 ```bash
-sudo apt install ./postgresql-17-pgraft_1.0.0-1_amd64.deb
+sudo apt install ./postgresql-17-pgraft_1.0-1_amd64.deb
 ```
 
 📖 **[Complete Installation Guide →](https://pgelephant.github.io/pgraft/getting-started/installation/)**
@@ -478,7 +478,7 @@ cd examples
 
 ## Project Status
 
-**Current Version:** 1.0.0  
+**Current Version:** 1.0  
 **Status:** ✅ Production Ready
 
 ### Quality Standards

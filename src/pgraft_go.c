@@ -682,7 +682,7 @@ static int
 pgraft_go_check_version(void)
 {
 	const char *version;
-	char *expected_version = "1.0.0";
+	char *expected_version = "1.0";
 	
 	if (pgraft_go_version_ptr == NULL)
 	{
