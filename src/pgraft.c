@@ -16,6 +16,8 @@
 #include "storage/shmem.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
+#include "storage/fd.h"
+#include "lib/stringinfo.h"
 #include "utils/elog.h"
 #include "utils/builtins.h"
 #include "postmaster/bgworker.h"
@@ -237,6 +239,41 @@ pgraft_register_worker(void)
 }
 
 /*
+ * Exit callback for the background worker.
+ *
+ * Once the worker is gone nothing keeps the leader and term in shared memory
+ * or in cluster_state.json current, yet SQL functions would go on reporting
+ * them.  Clear the shared state and remove the file, so that a dead worker's
+ * last leader is not reported as the current one.
+ */
+static void
+pgraft_worker_on_exit(int code, Datum arg)
+{
+	pgraft_cluster_t *cluster;
+	const char *data_dir;
+	char		filepath[MAXPGPATH];
+
+	(void) code;
+	(void) arg;
+
+	cluster = pgraft_core_get_shared_memory();
+	SpinLockAcquire(&cluster->mutex);
+	cluster->leader_id = -1;
+	cluster->initialized = false;
+	strlcpy(cluster->state, "stopped", sizeof(cluster->state));
+	SpinLockRelease(&cluster->mutex);
+
+	pgraft_worker_get_state()->status = WORKER_STATUS_STOPPED;
+
+	data_dir = GetConfigOption("pgraft.data_dir", false, false);
+	if (data_dir)
+	{
+		snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
+		(void) unlink(filepath);
+	}
+}
+
+/*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
  */
@@ -271,6 +308,9 @@ pgraft_main(Datum main_arg)
 	 * in place first.
 	 */
 	state = pgraft_worker_get_state();
+
+	/* Withdraw what this worker published if it exits for any reason. */
+	on_shmem_exit(pgraft_worker_on_exit, (Datum) 0);
 	pgraft_apply_queue_attach(state);
 
 	/* Wait for PostgreSQL to be fully ready before initializing Raft */
@@ -907,47 +947,95 @@ pgraft_write_state_to_file(int64_t leader_id, int32_t term, int64_t node_id)
 }
 
 /*
+ * Read the whole cluster_state.json file written by the worker.
+ *
+ * Returns a palloc'd, NUL-terminated copy of its contents, or NULL if the
+ * file cannot be read.  The file has no fixed size (the nodes array grows
+ * with the membership and host name lengths), so it is read in full rather
+ * than line by line into a fixed buffer.
+ */
+char *
+pgraft_read_state_file(void)
+{
+	char		filepath[MAXPGPATH];
+	const char *data_dir;
+	FILE	   *fp;
+	StringInfoData buf;
+	char		chunk[4096];
+	size_t		n;
+
+	data_dir = GetConfigOption("pgraft.data_dir", false, false);
+	if (!data_dir)
+		data_dir = "pgraft-data";
+
+	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
+
+	fp = AllocateFile(filepath, "r");
+	if (fp == NULL)
+		return NULL;			/* not written yet */
+
+	initStringInfo(&buf);
+	while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0)
+		appendBinaryStringInfo(&buf, chunk, (int) n);
+
+	if (ferror(fp))
+	{
+		FreeFile(fp);
+		pfree(buf.data);
+		return NULL;
+	}
+	FreeFile(fp);
+
+	return buf.data;
+}
+
+/*
  * Read cluster state from persistence file
- * Returns 0 on success, -1 on failure
+ *
+ * Returns 0 on success, -1 if the file is missing, unparsable or stale.
+ *
+ * The worker rewrites the file every half second while it runs, so a file
+ * whose updated_at is more than a few election timeouts old was left behind
+ * by a worker that is no longer running, and the leader it names cannot be
+ * trusted.  Ignoring it makes callers report "no leader" instead of a leader
+ * that may have been gone for hours.
  */
 int
 pgraft_read_state_from_file(int64_t *leader_id, int32_t *term, int64_t *node_id)
 {
-	char filepath[MAXPGPATH];
-	FILE *fp;
-	const char *data_dir;
-	char line[256];
-	int fields_read = 0;
-	
-	/* Get pgraft data directory from GUC */
-	data_dir = GetConfigOption("pgraft.data_dir", false, false);
-	if (!data_dir)
-		data_dir = "pgraft-data";
-	
-	/* Construct file path */
-	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
-	
-	/* Open file */
-	fp = fopen(filepath, "r");
-	if (!fp)
+	char	   *content;
+	int64_t		file_leader = 0;
+	int32_t		file_term = 0;
+	int64_t		file_node = 0;
+	int64_t		updated_at = 0;
+	int64_t		max_age;
+	int64_t		age;
+	int			rc;
+
+	content = pgraft_read_state_file();
+	if (content == NULL)
+		return -1;
+
+	rc = pgraft_json_parse_state_file(content, &file_leader, &file_term,
+									  &file_node, &updated_at, NULL);
+	pfree(content);
+	if (rc != 0)
+		return -1;
+
+	/* Five election timeouts, but never less than five seconds. */
+	max_age = Max((int64_t) 5, ((int64_t) pgraft_guc_election_timeout * 5 + 999) / 1000);
+	age = (int64_t) time(NULL) - updated_at;
+	if (age > max_age)
 	{
-		return -1;  /* File doesn't exist yet */
+		elog(DEBUG1, "pgraft: ignoring cluster state file last updated %lld seconds ago",
+			 (long long) age);
+		return -1;
 	}
-	
-	/* Parse simple JSON */
-	while (fgets(line, sizeof(line), fp) != NULL)
-	{
-		if (sscanf(line, "  \"leader_id\": %lld,", (long long*)leader_id) == 1)
-			fields_read++;
-		else if (sscanf(line, "  \"term\": %d,", term) == 1)
-			fields_read++;
-		else if (sscanf(line, "  \"node_id\": %lld,", (long long*)node_id) == 1)
-			fields_read++;
-	}
-	
-	fclose(fp);
-	
-	return (fields_read >= 3) ? 0 : -1;
+
+	*leader_id = file_leader;
+	*term = file_term;
+	*node_id = file_node;
+	return 0;
 }
 
 /*

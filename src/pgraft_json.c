@@ -541,6 +541,80 @@ pgraft_json_create_key_list(pgraft_kv_store_t *store, char *json_buffer, size_t 
 }
 
 /*
+ * Parse the cluster_state.json file written by the background worker.
+ *
+ * Any output pointer may be NULL.  *nodes_json, when requested, receives a
+ * palloc'd copy of the "nodes" array (or NULL when the file has none).
+ * Returns 0 when leader_id, term, node_id and updated_at were all present,
+ * -1 otherwise.
+ */
+int
+pgraft_json_parse_state_file(const char *content, int64_t *leader_id,
+							 int32_t *term, int64_t *node_id,
+							 int64_t *updated_at, char **nodes_json)
+{
+	struct json_object *root;
+	struct json_object *obj;
+	int			found = 0;
+
+	if (nodes_json)
+		*nodes_json = NULL;
+	if (content == NULL)
+		return -1;
+
+	root = json_tokener_parse(content);
+	if (root == NULL)
+		return -1;
+	if (!json_object_is_type(root, json_type_object))
+	{
+		json_object_put(root);
+		return -1;
+	}
+
+	if (json_object_object_get_ex(root, "leader_id", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (leader_id)
+			*leader_id = json_object_get_int64(obj);
+		found++;
+	}
+	if (json_object_object_get_ex(root, "term", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (term)
+			*term = (int32_t) json_object_get_int64(obj);
+		found++;
+	}
+	if (json_object_object_get_ex(root, "node_id", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (node_id)
+			*node_id = json_object_get_int64(obj);
+		found++;
+	}
+	if (json_object_object_get_ex(root, "updated_at", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (updated_at)
+			*updated_at = json_object_get_int64(obj);
+		found++;
+	}
+	if (nodes_json &&
+		json_object_object_get_ex(root, "nodes", &obj) &&
+		json_object_is_type(obj, json_type_array))
+	{
+		const char *s = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+
+		if (s)
+			*nodes_json = pstrdup(s);
+	}
+
+	json_object_put(root);
+
+	return (found == 4) ? 0 : -1;
+}
+
+/*
  * Parse log entry from JSON using json-c library
  */
 PgRaftLogEntry *
