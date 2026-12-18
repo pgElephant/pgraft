@@ -3,8 +3,8 @@
 
 #include "postgres.h"
 #include "storage/shmem.h"
+#include "port/atomics.h"
 #include "storage/lwlock.h"
-#include "storage/spin.h"
 
 /* Key/Value operation types */
 typedef enum pgraft_kv_op_type
@@ -40,12 +40,35 @@ typedef struct pgraft_kv_store
 	int64_t		deletes;			/* Number of DELETE operations */
 	int64_t		gets;				/* Number of GET operations */
 	
-	/* Mutex for thread safety */
-	slock_t		mutex;
+	/*
+	 * Protects everything above.  An LWLock rather than a spinlock: lookups
+	 * scan up to 1000 entries, which is far more than the few instructions a
+	 * spinlock may be held for.
+	 */
+	LWLock	   *lock;
 
 	/* Serializes writers of the on-disk copy (see pgraft_kv_save_to_disk) */
 	LWLock	   *persist_lock;
+
+	/*
+	 * Copy of last_applied_index that can be read without a lock, so that it
+	 * is safe to read from any thread (the Go layer reads it).
+	 */
+	pg_atomic_uint64 last_applied_atomic;
 } pgraft_kv_store_t;
+
+/* Store counters, for the statistics functions */
+typedef struct pgraft_kv_counters
+{
+	int32_t		num_entries;
+	int32_t		active_entries;
+	int32_t		deleted_entries;
+	int64_t		total_operations;
+	int64_t		last_applied_index;
+	int64_t		puts;
+	int64_t		deletes;
+	int64_t		gets;
+} pgraft_kv_counters_t;
 
 /* Log entry for key/value operations */
 typedef struct pgraft_kv_log_entry
@@ -90,7 +113,7 @@ int			pgraft_kv_load_from_disk(const char *path);
 int			pgraft_kv_save_to_disk_default(void);
 
 /* Key/Value statistics and monitoring */
-int			pgraft_kv_get_stats(pgraft_kv_store_t *stats);
+int			pgraft_kv_get_stats(pgraft_kv_counters_t *stats);
 void		pgraft_kv_list_keys(char *keys_json, size_t json_size);
 
 /* Key/Value cleanup and maintenance */

@@ -110,8 +110,9 @@ pgraft_shmem_request_hook(void)
 	/* Request shared memory for background worker state */
 	RequestAddinShmemSpace(sizeof(pgraft_worker_state_t));
 	
-	/* LWLocks for the key/value store */
-	RequestNamedLWLockTranche("pgraft_kv", 1);
+	/* LWLocks for the key/value store and the shared-memory log */
+	RequestNamedLWLockTranche("pgraft_kv", 2);
+	RequestNamedLWLockTranche("pgraft_log", 1);
 
 	elog(LOG, "pgraft: shared memory request hook completed");
 }
@@ -195,7 +196,8 @@ _PG_init(void)
 	RequestAddinShmemSpace(sizeof(pgraft_log_state_t));
 	RequestAddinShmemSpace(sizeof(pgraft_kv_store_t));
 	RequestAddinShmemSpace(sizeof(pgraft_worker_state_t));
-	RequestNamedLWLockTranche("pgraft_kv", 1);
+	RequestNamedLWLockTranche("pgraft_kv", 2);
+	RequestNamedLWLockTranche("pgraft_log", 1);
 	elog(LOG, "pgraft: shared memory requested (PG < 15)");
 #endif
 

@@ -29,7 +29,7 @@ int pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_ty
 char *pgraft_json_get_string_field(const char *json_data, const char *field);
 
 /* Create KV stats JSON using json-c library */
-int pgraft_json_create_kv_stats(pgraft_kv_store_t *stats, char *json_buffer, size_t buffer_size);
+int pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size_t buffer_size);
 
 /* Create key list JSON array using json-c library */
 int pgraft_json_create_key_list(pgraft_kv_store_t *store, char *json_buffer, size_t buffer_size);
