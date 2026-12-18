@@ -45,7 +45,7 @@ pgraft_kv_replicate_put(const char *key, const char *value, const char *client_i
 		return -1;
 	}
 	
-	elog(INFO, "pgraft_kv: replicating PUT operation: %s", json_data);
+	elog(DEBUG1, "pgraft_kv: replicating PUT operation: %s", json_data);
 	
 	/* Queue the operation for the background worker to process through Raft */
 	result = pgraft_kv_queue_operation(PGRAFT_KV_PUT, key, value, client_id);
@@ -73,7 +73,7 @@ pgraft_kv_replicate_delete(const char *key, const char *client_id)
 		return -1;
 	}
 	
-	elog(INFO, "pgraft_kv: replicating DELETE operation: %s", json_data);
+	elog(DEBUG1, "pgraft_kv: replicating DELETE operation: %s", json_data);
 	
 	/* Queue the operation for the background worker to process through Raft */
 	result = pgraft_kv_queue_operation(PGRAFT_KV_DELETE, key, NULL, client_id);
@@ -291,6 +291,35 @@ pgraft_kv_find_entry_index(const char *key)
 }
 
 /*
+ * Remove deleted entries, keeping the order of the remaining ones.  Deletes
+ * no longer leave tombstones behind, but a store saved by an older release
+ * can still contain some.  Caller must hold the store lock.  Returns the
+ * number of entries reclaimed.
+ */
+static int
+pgraft_kv_compact_locked(pgraft_kv_store_t *store)
+{
+	int			i;
+	int			j = 0;
+	int			removed;
+
+	for (i = 0; i < store->num_entries; i++)
+	{
+		if (store->entries[i].deleted)
+			continue;
+		if (i != j)
+			store->entries[j] = store->entries[i];
+		j++;
+	}
+	removed = store->num_entries - j;
+	if (removed > 0)
+		memset(&store->entries[j], 0, sizeof(pgraft_kv_entry_t) * removed);
+	store->num_entries = j;
+
+	return removed;
+}
+
+/*
  * PUT operation - store or update a key/value pair
  */
 int
@@ -339,11 +368,14 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	}
 	else
 	{
-		/* Create new entry */
-		if (store->num_entries >= 1000)
+		/* Create new entry, reclaiming leftover tombstones if full */
+		if (store->num_entries >= (int32) lengthof(store->entries))
+			(void) pgraft_kv_compact_locked(store);
+		if (store->num_entries >= (int32) lengthof(store->entries))
 		{
 			SpinLockRelease(&store->mutex);
-			elog(ERROR, "pgraft_kv: key/value store is full (1000 entries)");
+			elog(ERROR, "pgraft_kv: key/value store is full (%d entries)",
+				 (int) lengthof(store->entries));
 			return -1;
 		}
 		
@@ -430,14 +462,22 @@ pgraft_kv_get(const char *key, char *value, size_t value_size, int64_t *version)
 }
 
 /*
- * DELETE operation - mark a key as deleted
+ * DELETE operation - remove a key
+ *
+ * Returns 0 if the key was removed, 1 if it did not exist (which is not an
+ * error when applying a replicated delete: the result is the same on every
+ * node), -1 on invalid input.
+ *
+ * The entry is removed outright rather than marked deleted.  Tombstones were
+ * never reclaimed automatically and still counted toward the entry limit, so
+ * a store that had seen enough deletes refused every new key on every node.
  */
 int
 pgraft_kv_delete(const char *key, int64_t log_index)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	pgraft_kv_entry_t *entry;
 	int entry_index;
+	int last;
 	
 	if (!store || !key)
 	{
@@ -449,26 +489,34 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	
 	entry_index = pgraft_kv_find_entry_index(key);
 	
-	if (entry_index < 0)
+	if (entry_index >= 0)
 	{
-		SpinLockRelease(&store->mutex);
-		elog(DEBUG1, "pgraft_kv: Key '%s' not found for deletion", key);
-		return -1;  /* Key not found */
+		/* Fill the hole with the last entry. */
+		last = store->num_entries - 1;
+		if (entry_index != last)
+			store->entries[entry_index] = store->entries[last];
+		memset(&store->entries[last], 0, sizeof(pgraft_kv_entry_t));
+		store->num_entries--;
+		store->deletes++;
+		store->total_operations++;
 	}
 	
-	entry = &store->entries[entry_index];
-	entry->deleted = true;
-	entry->updated_at = GetCurrentTimestamp();
-	entry->log_index = log_index;
-	entry->version++;
-	
-	store->deletes++;
-	store->total_operations++;
-	/* Advance only; see the matching comment in pgraft_kv_put(). */
+	/*
+	 * Advance only; see the matching comment in pgraft_kv_put().  A
+	 * replicated delete of a missing key has still been applied.
+	 */
 	if ((uint64) log_index > (uint64) store->last_applied_index)
 		store->last_applied_index = log_index;
 	
 	SpinLockRelease(&store->mutex);
+	
+	if (entry_index < 0)
+	{
+		elog(DEBUG1, "pgraft_kv: key '%s' not found for deletion", key);
+		if (log_index > 0)
+			pgraft_kv_save_to_disk(pgraft_kv_persist_path());
+		return 1;
+	}
 	
 	/* Persist to disk */
 	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
@@ -758,49 +806,58 @@ pgraft_kv_list_keys(char *keys_json, size_t json_size)
 
 /*
  * Compact the store by removing deleted entries
+ *
+ * Deletes remove entries outright, so this only reclaims tombstones left in a
+ * store saved by an older release.  It does not change the store's contents,
+ * so running it on one node does not make that node diverge.
  */
 void
 pgraft_kv_compact(void)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	int i, j = 0;
+	int			removed;
+	int			remaining;
 	
 	if (!store)
 		return;
 	
 	SpinLockAcquire(&store->mutex);
-	
-	/* Move non-deleted entries to the beginning */
-	for (i = 0; i < store->num_entries; i++)
-	{
-		if (!store->entries[i].deleted)
-		{
-			if (i != j)
-			{
-				memcpy(&store->entries[j], &store->entries[i], sizeof(pgraft_kv_entry_t));
-			}
-			j++;
-		}
-	}
-	
-	/* Clear the rest */
-	for (i = j; i < store->num_entries; i++)
-	{
-		memset(&store->entries[i], 0, sizeof(pgraft_kv_entry_t));
-	}
-	
-	store->num_entries = j;
-	
+	removed = pgraft_kv_compact_locked(store);
+	remaining = store->num_entries;
 	SpinLockRelease(&store->mutex);
 	
 	/* Persist the compacted store */
-	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
+	if (removed > 0)
+		pgraft_kv_save_to_disk(pgraft_kv_persist_path());
 	
-	elog(INFO, "pgraft_kv: compacted store to %d active entries", j);
+	elog(DEBUG1, "pgraft_kv: compacted store to %d entries (%d reclaimed)",
+		 remaining, removed);
+}
+
+/*
+ * Raise an error if raft is running on this node.
+ *
+ * Operations that change only this node's copy of the store, bypassing the
+ * raft log, would make it diverge from the rest of the cluster; while raft is
+ * running every change must go through it.
+ */
+void
+pgraft_kv_check_local_write_allowed(const char *funcname)
+{
+	if (pgraft_worker_get_state()->status == WORKER_STATUS_RUNNING)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("%s changes only this node's key/value store and cannot be used while raft is running",
+						funcname),
+				 errhint("Use pgraft.kv_put() and pgraft.kv_delete(), which replicate through raft.")));
 }
 
 /*
  * Reset the store
+ *
+ * Clears this node's copy and its applied index, so that raft re-applies the
+ * retained log when the worker next starts.  Local only; callers must check
+ * pgraft_kv_check_local_write_allowed() first.
  */
 void
 pgraft_kv_reset(void)
@@ -825,7 +882,7 @@ pgraft_kv_reset(void)
 	/* Persist the now empty store */
 	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
 	
-	elog(INFO, "pgraft_kv: store reset");
+	elog(LOG, "pgraft_kv: store reset");
 }
 
 /*
@@ -873,7 +930,7 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 		return -1;
 	}
 	
-	elog(INFO, "pgraft_kv: operation queued for Raft replication (type=%d, key=%s)", op_type, key);
+	elog(DEBUG1, "pgraft_kv: operation queued for Raft replication (type=%d, key=%s)", op_type, key);
 	return 0;
 }
 

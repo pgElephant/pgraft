@@ -395,6 +395,7 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 {
 	char *key = NULL;
 	char *value = NULL;
+	char *client_id = NULL;
 	int op_type = -1;
 	int result = 0;
 	
@@ -405,6 +406,7 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 		elog(WARNING, "pgraft: failed to parse KV operation JSON");
 		return -1;
 	}
+	client_id = pgraft_json_get_string_field(json_data, "client_id");
 	
 	/*
 	 * Apply the operation to the local KV store.
@@ -438,7 +440,13 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 				break;
 			}
 			result = pgraft_kv_delete_local(key, (int64_t) raft_index);
-			if (result == 0)
+			if (result > 0)
+			{
+				/* Key was not there: the same no-op on every node. */
+				elog(DEBUG1, "pgraft: KV DELETE for missing key '%s'", key);
+				result = 0;
+			}
+			else if (result == 0)
 				elog(DEBUG1, "pgraft: applied KV DELETE for key '%s'", key);
 			else
 				elog(WARNING, "pgraft: failed to apply KV DELETE for key '%s' (error %d)",
@@ -451,9 +459,17 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 			break;
 	}
 	
+	/*
+	 * Let a backend waiting in pgraft.kv_put()/kv_delete() on this node know
+	 * that its entry has been committed and applied.
+	 */
+	if (result == 0 && client_id != NULL)
+		pgraft_mark_command_applied(client_id);
+	
 	/* Clean up allocated strings */
 	if (key) pfree(key);
 	if (value) pfree(value);
+	if (client_id) pfree(client_id);
 	
 	return result;
 }

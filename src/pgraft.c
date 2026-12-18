@@ -1367,6 +1367,9 @@ pgraft_kv_put_local_func(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		PG_RETURN_NULL();
 	
+	/* A local write would make this node diverge from the cluster. */
+	pgraft_kv_check_local_write_allowed("pgraft.kv_put_local()");
+	
 	key_text = PG_GETARG_TEXT_PP(0);
 	value_text = PG_GETARG_TEXT_PP(1);
 	key = text_to_cstring(key_text);
@@ -1392,6 +1395,9 @@ pgraft_kv_delete_local_func(PG_FUNCTION_ARGS)
 	/* Declared STRICT; guard anyway in case of an older declaration. */
 	if (PG_ARGISNULL(0))
 		PG_RETURN_NULL();
+	
+	/* A local write would make this node diverge from the cluster. */
+	pgraft_kv_check_local_write_allowed("pgraft.kv_delete_local()");
 	
 	key_text = PG_GETARG_TEXT_PP(0);
 	key = text_to_cstring(key_text);

@@ -85,6 +85,7 @@ void		pgraft_kv_list_keys(char *keys_json, size_t json_size);
 /* Key/Value cleanup and maintenance */
 void		pgraft_kv_compact(void);
 void		pgraft_kv_reset(void);
+void		pgraft_kv_check_local_write_allowed(const char *funcname);
 
 /* Key/Value replication operations */
 int			pgraft_kv_replicate_put(const char *key, const char *value, const char *client_id);

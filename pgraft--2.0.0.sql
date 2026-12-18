@@ -486,7 +486,10 @@ SELECT
 -- Key/Value Store Functions (etcd-like interface)
 -- ============================================================================
 
--- PUT operation - store a key/value pair
+-- PUT operation - store a key/value pair, replicated through raft.  Waits
+-- for the write to be committed and applied on this node: returns true once
+-- it has been, false if it failed, and NULL (with a WARNING) if it was not
+-- confirmed within 10 seconds; see pgraft.command_status.
 CREATE OR REPLACE FUNCTION pgraft.kv_put(key text, value text)
 RETURNS boolean
 LANGUAGE C
@@ -500,7 +503,8 @@ LANGUAGE C
 STRICT
 AS 'pgraft', 'pgraft_kv_get_sql';
 
--- DELETE operation - delete a key
+-- DELETE operation - delete a key, replicated through raft.  Returns like
+-- pgraft.kv_put().
 CREATE OR REPLACE FUNCTION pgraft.kv_delete(key text)
 RETURNS boolean
 LANGUAGE C
@@ -535,13 +539,16 @@ RETURNS TABLE(
 LANGUAGE C
 AS 'pgraft', 'pgraft_kv_get_stats_table';
 
--- COMPACT operation - remove deleted entries and optimize storage
+-- COMPACT operation - reclaim deleted entries left by older releases.  Does
+-- not change the store's contents.
 CREATE OR REPLACE FUNCTION pgraft.kv_compact()
 RETURNS boolean
 LANGUAGE C
 AS 'pgraft', 'pgraft_kv_compact_sql';
 
--- RESET operation - clear all data (use with caution!)
+-- RESET operation - clear this node's copy of the store and its applied
+-- index, so that raft re-applies its retained log.  Local only, and refused
+-- while raft is running on this node.
 CREATE OR REPLACE FUNCTION pgraft.kv_reset()
 RETURNS boolean
 LANGUAGE C
@@ -578,7 +585,8 @@ LANGUAGE C
 STRICT
 AS 'pgraft', 'pgraft_replicate_entry_func';
 
--- Local KV operations (used by apply callback, no Raft replication)
+-- Local KV operations: change only this node's store, bypassing raft.  For
+-- offline repair only; refused while raft is running on this node.
 CREATE OR REPLACE FUNCTION pgraft.kv_put_local(key text, value text)
 RETURNS boolean
 LANGUAGE C
