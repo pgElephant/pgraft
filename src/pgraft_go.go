@@ -1335,27 +1335,39 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	peerActivityWindow = time.Duration(electionTick*tickIntervalMs) * time.Millisecond
 	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
 
+	// With pgraft.initial_cluster_state = 'existing' this node is joining a
+	// cluster that is already running.  It must not bootstrap a cluster of
+	// its own: it starts with empty state and no configuration, and waits
+	// for the leader, where pgraft.add_node() has been run for it, to send
+	// it the log (or a snapshot) with the configuration in it.
+	joining := !isRestart && config.initial_cluster_state == 0
+
 	// A new cluster is bootstrapped with one configuration change per member
 	// of initial_cluster, in ID order so every member builds the same log,
 	// and each carrying the member's address like any later change does.
 	var peers []raft.Peer
-	if !isRestart {
+	if !isRestart && !joining {
 		for i, member := range clusterMembers {
 			peers = append(peers, raft.Peer{ID: uint64(i + 1), Context: []byte(member.addr)})
 		}
 	}
 
-	node, err := startRaftNode(raftConfig, isRestart, peers)
+	node, err := startRaftNode(raftConfig, isRestart || joining, peers)
 	if err != nil {
 		logError("cannot start raft node %d: %v", thisNodeRaftID, err)
 		return -1
 	}
 	raftNode = node
-	if isRestart {
+	switch {
+	case isRestart:
 		logInfo("node %d ('%s') restarted from persistent state (term=%d, commit=%d)",
 			thisNodeRaftID, nodeName, hardState.Term, hardState.Commit)
-	} else {
-		logInfo("node %d ('%s') started with %d peers from initial_cluster",
+	case joining:
+		logInfo("node %d ('%s') is joining an existing cluster; it takes part once "+
+			"pgraft.add_node(%d, ...) has been run on the leader",
+			thisNodeRaftID, nodeName, thisNodeRaftID)
+	default:
+		logInfo("node %d ('%s') bootstrapped a new cluster with %d members from initial_cluster",
 			thisNodeRaftID, nodeName, len(peers))
 	}
 
@@ -1375,11 +1387,6 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	atomic.StoreUint64(&committedIndex, hardState.Commit)
 
 	logInfo("INFO - Raft node initialized, goroutines will be started separately via pgraft_go_start()")
-
-	// Note: Campaign will be triggered automatically based on cluster size and initial_cluster_state
-	if !isRestart {
-		logInfo("INFO - New cluster node initialized with %d peers from initial_cluster", len(peers))
-	}
 
 	atomic.StoreInt32(&initialized, 1)
 	logInfo("Node %d initialized successfully with etcd-style configuration (cluster: %s)", nodeID, clusterID)
