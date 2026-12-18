@@ -157,7 +157,22 @@ pgraft_shmem_startup_hook(void)
 void
 _PG_init(void)
 {
-	elog(INFO, "pgraft: initializing extension version %s", PGRAFT_VERSION);
+	/*
+	 * pgraft needs shared memory and a background worker, and both can only
+	 * be set up while the postmaster is loading shared_preload_libraries.
+	 * Loaded any later (CREATE EXTENSION, LOAD, a function call) there is no
+	 * shared memory to attach to, and registering a dynamic worker from here
+	 * only produced a chain of workers, each loading the library, registering
+	 * yet another worker and then failing, until max_worker_processes was
+	 * exhausted.  Refuse instead, and say what to do about it.
+	 */
+	if (!process_shared_preload_libraries_in_progress)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft must be loaded via shared_preload_libraries"),
+				 errhint("Add pgraft to shared_preload_libraries in postgresql.conf and restart the server.")));
+
+	elog(LOG, "pgraft: initializing extension version %s", PGRAFT_VERSION);
 
 	/* Install shared memory request hook (PG15+) */
 #if PG_VERSION_NUM >= 150000
@@ -187,19 +202,19 @@ _PG_init(void)
 	pgraft_register_worker();
 	elog(LOG, "pgraft: background worker registration completed");
 
-	elog(INFO, "pgraft: extension initialized successfully");
+	elog(LOG, "pgraft: extension initialized successfully");
 }
 
 /*
- * Register the background worker
+ * Register the background worker.  Only called from _PG_init() while
+ * shared_preload_libraries is being processed.
  */
 void
 pgraft_register_worker(void)
 {
 	BackgroundWorker worker;
-	BackgroundWorkerHandle *handle = NULL;
-	BgwHandleStatus status;
-	pid_t pid;
+
+	Assert(process_shared_preload_libraries_in_progress);
 
 	memset(&worker, 0, sizeof(BackgroundWorker));
 
@@ -215,36 +230,10 @@ pgraft_register_worker(void)
 	snprintf(worker.bgw_name, BGW_MAXLEN, "pgraft worker");
 	snprintf(worker.bgw_type, BGW_MAXLEN, "pgraft");
 	worker.bgw_main_arg = (Datum) 0;
+	worker.bgw_notify_pid = 0;
 
-	if (process_shared_preload_libraries_in_progress)
-	{
-		/* Register worker during preload but start it later to avoid multithreading issues */
-		worker.bgw_start_time = BgWorkerStart_ConsistentState;
-		worker.bgw_notify_pid = 0;
-		RegisterBackgroundWorker(&worker);
-		elog(LOG, "pgraft: background worker registered during preload (will start after consistent state)");
-		return;
-	}
-
-	/* For dynamic loading, try to register a worker if none is running */
-	elog(LOG, "pgraft: extension loaded dynamically - attempting to register background worker");
-	
-	worker.bgw_notify_pid = MyProcPid;
-	
-	if (!RegisterDynamicBackgroundWorker(&worker, &handle))
-	{
-		elog(WARNING, "pgraft: could not register background worker dynamically - it may already be running");
-		return;
-	}
-	
-	status = WaitForBackgroundWorkerStartup(handle, &pid);
-	if (status != BGWH_STARTED)
-	{
-		elog(WARNING, "pgraft: background worker failed to start dynamically - it may already be running");
-		return;
-	}
-	
-	elog(LOG, "pgraft: background worker started dynamically (pid %d)", (int) pid);
+	RegisterBackgroundWorker(&worker);
+	elog(LOG, "pgraft: background worker registered (will start after consistent state)");
 }
 
 /*
