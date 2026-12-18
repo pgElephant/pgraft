@@ -109,6 +109,8 @@ markdown_extensions:
   - pymdownx.mark
   - pymdownx.smartsymbols
   - pymdownx.snippets:
+      base_path: [docs]
+      check_paths: true
       auto_append:
         - includes/abbreviations.md
   - pymdownx.superfences:
@@ -122,6 +124,10 @@ markdown_extensions:
   - pymdownx.tasklist:
       custom_checkbox: true
   - pymdownx.tilde
+
+# Snippets for other pages, not pages of their own.
+exclude_docs: |
+  includes/
 
 plugins:
   - search:

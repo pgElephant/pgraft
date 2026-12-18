@@ -1,7 +1,7 @@
 
 # pgraft — PostgreSQL Raft Consensus Extension
 
-<div align="center">
+<div align="center" markdown>
 
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14+-blue.svg)](https://postgresql.org/)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8.svg)](https://golang.org/)
