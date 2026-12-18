@@ -107,3 +107,59 @@ jobs:
       - name: Server log on failure
         if: failure()
         run: cat ci_pg.log || true
+
+  # The matrix above covers the Debian family.  These two build on the other
+  # platforms pgraft supports, where the compiler, the PostgreSQL layout and
+  # the shared-library conventions all differ.
+  build-rocky:
+    name: Rocky Linux 9
+    runs-on: ubuntu-latest
+    container: rockylinux:9
+
+    steps:
+      - name: Install PostgreSQL 17 and build deps
+        run: |
+          dnf install -y epel-release dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf install -y --nogpgcheck \
+            https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm
+          dnf -qy module disable postgresql
+          dnf install -y --setopt=install_weak_deps=false \
+            git tar gzip gcc make redhat-rpm-config \
+            postgresql17-devel json-c-devel
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: src/go.sum
+
+      - name: Build
+        run: make PG_CONFIG=/usr/pgsql-17/bin/pg_config
+
+      - name: Install
+        run: make install PG_CONFIG=/usr/pgsql-17/bin/pg_config
+
+  build-macos:
+    name: macOS
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: src/go.sum
+
+      - name: Install PostgreSQL 17 and build deps
+        run: brew install postgresql@17 json-c pkg-config
+
+      - name: Build
+        run: make PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config"
+
+      - name: Install
+        run: make install PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config"
