@@ -73,7 +73,7 @@ jobs:
           
           sed "s/PGVERSION/${{ inputs.pg_version }}/g" \
             ${GITHUB_WORKSPACE}/packaging/deb/changelog.template > debian/changelog
-          sed -i "s/1.0.0/${{ inputs.package_version }}/" debian/changelog
+          sed -i "s/PKGVERSION/${{ inputs.package_version }}/" debian/changelog
           
           sed "s/PGVERSION/${{ inputs.pg_version }}/g" \
             ${GITHUB_WORKSPACE}/packaging/deb/postinst.template > debian/postinst

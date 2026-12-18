@@ -3,32 +3,12 @@
 All notable changes to pgraft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and releases are numbered MAJOR.MINOR (1.0, 2.0), the same as the extension
+version.
 
 ## [Unreleased]
 
-### Changed
-
-- Raft `CheckQuorum` is enabled.  A leader that cannot hear from a majority
-  within an election timeout steps down, instead of reporting itself as
-  leader indefinitely while isolated.
-- `pgraft.get_nodes_from_raft()` on the leader reports a follower as `active`
-  only if a raft message has arrived from it within the last election
-  timeout.  It used to mark every configured member active.
-- On a node that is not the leader, `active` is now `true` for the node
-  itself and for any peer heard from within the last election timeout,
-  `false` for a leader that has gone silent, and `null` for members the node
-  cannot observe.  A follower used to report every voter as active, and a
-  node with no leader reported every member, itself included, as inactive.
-
-### Fixed
-
-- A failed write of raft state no longer stalls the node for good.  The
-  write is retried until it succeeds; it used to be abandoned, after which
-  the node persisted, sent and applied nothing until PostgreSQL was
-  restarted.
-
-## [2.0.0] - 2026-09-02
+## [2.0] - 2026-12-18
 
 Correctness and security release, with one breaking change: every SQL object
 moves into the `pgraft` schema.  Upgrading is
@@ -37,18 +17,68 @@ libraries must be reloaded together), but callers have to be updated too.
 
 ### Changed - SQL namespace (breaking)
 
-- Every function, view and table now lives in the `pgraft` schema, without the
+- Every function and view now lives in the `pgraft` schema, without the
   redundant `pgraft_` prefix: `pgraft_get_cluster_status()` is
   `pgraft.get_cluster_status()`, `pgraft_add_node()` is `pgraft.add_node()`,
-  and so on for all 34 functions and 19 views.  Nothing is created in `public`
-  any more.  Argument lists and result columns are unchanged, so the rename is
+  and so on.  Nothing is created in `public` any more.  The schema is named in
+  the control file, the extension is no longer relocatable, and installing it
+  requires a superuser.  Argument lists and result columns are unchanged, so the rename is
   the only edit a caller needs.
-- The `pgraft_kv_status` view is `pgraft.kv_store_status`, because
-  `pgraft.kv_status` was already taken by the etcd-style summary view.
+- The `pgraft_kv_status` view is `pgraft.kv_store_status`.
+- Seven views that reported fixed values instead of the cluster's state are
+  removed: `endpoint_hashkv`, `cluster_health`, `alarm_list`, `auth_status`,
+  `kv_status`, `watch_status` and `snapshot_status`.  The three tables 1.0
+  created and never used are dropped as well.
+- `pgraft.init()` no longer starts raft; the background worker does, and
+  loading pgraft without `shared_preload_libraries` is an error.
 - The upgrade script drops the old unqualified objects, views before the
   functions they select from, and without `CASCADE` - so an object of yours
   that depends on a pgraft function stops the upgrade instead of disappearing
-  with it.
+  with it.  An upgraded database matches a fresh install, `pg_dump` output
+  included.
+
+### Fixed - raft and replication
+
+- The key/value store travels in raft snapshots.  A node that falls further
+  behind than the leader's log reaches is caught up from a snapshot holding
+  the store's contents; snapshots used to carry no data at all.
+- Committed entries are never dropped when the apply queue is full, and an
+  entry that fails to apply is retried with backoff instead of skipped.
+- Membership changes reach every node through the raft log, take effect only
+  once committed, and can be made with `pgraft.add_node()` and
+  `pgraft.remove_node()`, which run in the background worker and wait for
+  the change to be applied.  A new member joins with
+  `pgraft.initial_cluster_state = 'existing'`.
+- Raft state is kept in an append-only log with checksummed records instead
+  of a JSON file rewritten on every change; an existing state file is
+  migrated on first start.  A state file that fails to load stops the node
+  instead of being treated as a fresh start.
+- `ReportSnapshot` and `ReportUnreachable` are called, so raft stops
+  waiting on a follower that cannot be reached.
+- Peer connections no longer desynchronize and close each other, raft ticks
+  are driven independently of the worker loop, and stopping and restarting
+  the Go layer is safe.
+- Panics in the Go layer are reported as failures instead of success, and
+  the raft term is carried as a 64-bit value throughout.
+
+### Fixed - SQL functions and views
+
+- `pgraft.is_leader()` is false until a leader is elected, and a worker that
+  has exited no longer leaves its leader visible.
+- `pgraft.kv_put()` and `pgraft.kv_delete()` return only once the write is
+  applied, `NULL` if that takes more than ten seconds; the local variants are
+  refused while raft runs.  The store is kept in `kv_store.dat` under
+  `pgraft.data_dir` instead of a fixed path in `/tmp`.
+- Functions that take arguments are `STRICT`, so NULL arguments no longer
+  crash the backend, and the 1001st `pgraft.log_append()` no longer crashes
+  the worker.
+- `pgraft.get_nodes()` reports real ports, and large node and key lists are
+  no longer truncated.  The cluster views report real data.
+- New `pgraft.get_command_status()` and `pgraft.get_apply_queue_stats()`,
+  with the views `pgraft.command_status` and `pgraft.apply_queue_status`.
+- Spinlocks are no longer held while logging or copying large structures.
+- Ordinary roles can use the `pgraft` schema, so the read-only functions and
+  views granted to `PUBLIC` are actually reachable.
 
 ### Fixed - data durability and Raft safety
 
@@ -152,6 +182,10 @@ libraries must be reloaded together), but callers have to be updated too.
 - The apply path now refuses SQL entries explicitly instead of crashing: the
   worker holds `BGWORKER_SHMEM_ACCESS` only, so `GetTransactionSnapshot()` and
   `SPI_connect()` cannot legally run in it.
+- A failed write of raft state no longer stalls the node for good.  The
+  write is retried until it succeeds; it used to be abandoned, after which
+  the node persisted, sent and applied nothing until PostgreSQL was
+  restarted.
 
 ### Changed
 
@@ -180,20 +214,37 @@ libraries must be reloaded together), but callers have to be updated too.
   `processCommittedEntry` mutated indices non-atomically, and `getClusterNodes`
   iterated array indices as if they were node IDs and fell back to a hardcoded
   `{1, 2, 3}` voter set.
-- CI now builds with Go 1.23, matching `src/go.mod`.
+- CI now builds with Go 1.23, matching `src/go.mod`, runs regression,
+  upgrade and three-node cluster tests on PostgreSQL 14 through 18, and also
+  builds on Rocky Linux 9 and macOS.  The build no longer needs network
+  access beyond the Go module cache, and the packaging workflows and
+  documentation were brought up to date.
+- Raft `CheckQuorum` is enabled.  A leader that cannot hear from a majority
+  within an election timeout steps down, instead of reporting itself as
+  leader indefinitely while isolated.
+- `pgraft.get_nodes_from_raft()` on the leader reports a follower as `active`
+  only if a raft message has arrived from it within the last election
+  timeout.  It used to mark every configured member active.
+- On a node that is not the leader, `active` is now `true` for the node
+  itself and for any peer heard from within the last election timeout,
+  `false` for a leader that has gone silent, and `null` for members the node
+  cannot observe.  A follower used to report every voter as active, and a
+  node with no leader reported every member, itself included, as inactive.
 
 ### Known limitations
 
-- The peer transport is unauthenticated and unencrypted.  A node ID is taken
-  from the wire and trusted, and the `pgraft.*_cert_file` GUCs are accepted but
-  not yet used.  Do not expose the peer port outside a trusted network.
+- Peers authenticate each other with an HMAC challenge keyed by
+  `pgraft.initial_cluster_token`, which is now required, and listen only on
+  the `pgraft.listen_peer_urls` host.  Traffic is not encrypted: TLS is not
+  implemented and the `pgraft.*_cert_file` GUCs are accepted but unused.  Do
+  not expose the peer port outside a trusted network.
 - Node IDs are assigned from each member's position in `pgraft.initial_cluster`,
   so every node must list members in the same order or they will disagree about
   identities.
 - SQL/DDL replication is not implemented; only shared-memory key/value entries
   are applied.
 
-## [1.0.0] - 2024-01-XX
+## [1.0] - 2025-10-29
 
 ### Added
 - Initial release of pgraft
@@ -219,5 +270,6 @@ libraries must be reloaded together), but callers have to be updated too.
 - Comprehensive error handling and logging
 - Production-ready quality and testing
 
-[Unreleased]: https://github.com/pgElephant/pgraft/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0.0
+[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.0...HEAD
+[2.0]: https://github.com/pgElephant/pgraft/compare/v1.0...v2.0
+[1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0
