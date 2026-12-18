@@ -619,7 +619,7 @@ pgraft_get_leader(PG_FUNCTION_ARGS)
 {
 	pgraft_cluster_t cluster_state;
 	int64_t leader_id = 0;
-	int32_t term = 0;
+	int64_t term = 0;
 	int64_t node_id = 0;
 	
 	/* Try shared memory first */
@@ -644,16 +644,16 @@ Datum
 pgraft_get_term(PG_FUNCTION_ARGS)
 {
 	pgraft_cluster_t cluster_state;
-	int32_t term;
+	int64_t term;
 	
 	term = 0;
 	
 	if (pgraft_core_get_cluster_state(&cluster_state) == 0)
 	{
-		term = (int32_t)cluster_state.current_term;
+		term = cluster_state.current_term;
 	}
 	
-	PG_RETURN_INT32(term);
+	PG_RETURN_INT64(term);
 }
 
 /*
