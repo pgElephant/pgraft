@@ -231,6 +231,10 @@ libraries must be reloaded together), but callers have to be updated too.
   cannot observe.  A follower used to report every voter as active, and a
   node with no leader reported every member, itself included, as inactive.
 
+### Fixed - build and tools
+- A parallel `make install` no longer copies the Go library before PGXS has
+  created the library directory.
+
 ### Known limitations
 
 - Peers authenticate each other with an HMAC challenge keyed by
