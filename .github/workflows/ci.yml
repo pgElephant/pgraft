@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgresql: ['14', '15', '16', '17', '18']
+        postgresql: ['15', '16', '17', '18']
     env:
       PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgresql }}/bin/pg_config
     steps:

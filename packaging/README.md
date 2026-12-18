@@ -11,7 +11,7 @@ PostgreSQL packages of the PostgreSQL Global Development Group
 | RPM | Enterprise Linux 8, 9; x86_64, aarch64 | `pgraft_18-1.0-1.el9.x86_64.rpm` | `/usr/pgsql-18` |
 
 The [pgraft 1.0 release](https://github.com/pgElephant/pgraft/releases/tag/v1.0)
-carries these packages for PostgreSQL 14 to 18, the source tarball
+carries these packages for PostgreSQL 15 to 18, the source tarball
 `pgraft-1.0.tar.gz`, and `SHA256SUMS`.
 
 ## Installing

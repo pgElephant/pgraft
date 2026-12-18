@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14+-blue.svg)](https://postgresql.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-blue.svg)](https://postgresql.org/)
 [![Go](https://img.shields.io/badge/Go-1.15+-00ADD8.svg)](https://golang.org/)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue.svg)](https://pgelephant.github.io/pgraft/)
@@ -35,9 +35,9 @@
 
 | Platform | PostgreSQL Versions | Status |
 |----------|---------------------|---------|
-| Linux (RHEL/Rocky/AlmaLinux) | 14, 15, 16, 17 | ✅ Supported |
-| Linux (Ubuntu/Debian) | 14, 15, 16, 17 | ✅ Supported |
-| macOS | 14, 15, 16, 17 | ✅ Supported |
+| Linux (RHEL/Rocky/AlmaLinux) | 15, 16, 17, 18 | ✅ Supported |
+| Linux (Ubuntu/Debian) | 15, 16, 17, 18 | ✅ Supported |
+| macOS | 15, 16, 17, 18 | ✅ Supported |
 
 ---
 
@@ -48,7 +48,7 @@
 #### From Source
 
 ```bash
-# Prerequisites: PostgreSQL 14+, Go 1.15+, json-c
+# Prerequisites: PostgreSQL 15+, Go 1.23+, json-c
 git clone https://github.com/pgelephant/pgraft.git
 cd pgraft
 make
@@ -58,7 +58,7 @@ sudo make install
 #### Pre-built Packages
 
 The [pgraft 1.0 release](https://github.com/pgElephant/pgraft/releases/tag/v1.0)
-has packages for PostgreSQL 14 to 18 from the PGDG repositories: DEBs for
+has packages for PostgreSQL 15 to 18 from the PGDG repositories: DEBs for
 Ubuntu 22.04 and 24.04, RPMs for Enterprise Linux 8 and 9, on amd64 and
 arm64.
 
@@ -493,7 +493,7 @@ cd examples
 - ✅ **Complete test coverage**
 - ✅ **Full documentation**
 - ✅ **Multi-platform support** (Linux, macOS)
-- ✅ **Multi-version support** (PostgreSQL 14-17)
+- ✅ **Multi-version support** (PostgreSQL 15-18)
 
 ### Roadmap
 
