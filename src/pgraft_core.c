@@ -572,3 +572,33 @@ pgraft_mark_command_applied(const char *client_id)
 	}
 	SpinLockRelease(&state->mutex);
 }
+
+/*
+ * Record that the raft entry proposed for client_id was rejected when it was
+ * applied (see PGRAFT_APPLY_REJECTED), so that the waiting backend reports a
+ * failure instead of timing out.
+ */
+void
+pgraft_mark_command_rejected(const char *client_id, const char *reason)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	int			i;
+
+	if (client_id == NULL || client_id[0] == '\0')
+		return;
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count; i++)
+	{
+		int			idx = (state->status_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->status_commands[idx];
+
+		if (PGRAFT_IS_KV_COMMAND(c) && strcmp(c->kv_client_id, client_id) == 0)
+		{
+			c->status = COMMAND_STATUS_FAILED;
+			strlcpy(c->error_message, reason ? reason : "rejected",
+					sizeof(c->error_message));
+		}
+	}
+	SpinLockRelease(&state->mutex);
+}

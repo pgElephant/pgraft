@@ -267,6 +267,34 @@ pgraft_kv_get_last_applied_index(void)
 	return last_applied;
 }
 
+/* Save the store to its usual location in pgraft.data_dir. */
+int
+pgraft_kv_save_to_disk_default(void)
+{
+	return pgraft_kv_save_to_disk(pgraft_kv_persist_path());
+}
+
+/*
+ * Advance the applied index past an entry that was rejected, and persist it.
+ */
+int
+pgraft_kv_advance_applied_index(int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	if (!store)
+		return PGRAFT_KV_PERSIST_FAILED;
+
+	SpinLockAcquire(&store->mutex);
+	if ((uint64) log_index > (uint64) store->last_applied_index)
+		store->last_applied_index = log_index;
+	SpinLockRelease(&store->mutex);
+
+	if (pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
+		return PGRAFT_KV_PERSIST_FAILED;
+	return PGRAFT_KV_OK;
+}
+
 /*
  * Find entry index by key
  */
@@ -330,22 +358,28 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	int entry_index;
 	int64_t timestamp = GetCurrentTimestamp();
 	
+	/*
+	 * Invalid input is reported through the return value, not ERROR: this
+	 * runs in the background worker's apply loop, which must be able to tell
+	 * an entry that can never be applied from one that failed for a local,
+	 * transient reason.
+	 */
 	if (!store || !key || !value)
 	{
-		elog(ERROR, "pgraft_kv: invalid parameters for PUT operation (store=%p, key=%p, value=%p)", store, key, value);
-		return -1;
+		elog(WARNING, "pgraft_kv: invalid parameters for PUT operation");
+		return PGRAFT_KV_REJECTED;
 	}
 	
 	if (strlen(key) >= 256)
 	{
-		elog(ERROR, "pgraft_kv: key too long (max 255 characters, got %zu)", strlen(key));
-		return -1;
+		elog(WARNING, "pgraft_kv: key too long (max 255 characters, got %zu)", strlen(key));
+		return PGRAFT_KV_REJECTED;
 	}
 	
 	if (strlen(value) >= 1024)
 	{
-		elog(ERROR, "pgraft_kv: value too long (max 1023 characters, got %zu)", strlen(value));
-		return -1;
+		elog(WARNING, "pgraft_kv: value too long (max 1023 characters, got %zu)", strlen(value));
+		return PGRAFT_KV_REJECTED;
 	}
 	
 	SpinLockAcquire(&store->mutex);
@@ -374,9 +408,9 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 		if (store->num_entries >= (int32) lengthof(store->entries))
 		{
 			SpinLockRelease(&store->mutex);
-			elog(ERROR, "pgraft_kv: key/value store is full (%d entries)",
+			elog(WARNING, "pgraft_kv: key/value store is full (%d entries)",
 				 (int) lengthof(store->entries));
-			return -1;
+			return PGRAFT_KV_REJECTED;
 		}
 		
 		entry = &store->entries[store->num_entries];
@@ -408,9 +442,10 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	SpinLockRelease(&store->mutex);
 	
 	/* Persist to disk */
-	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
+	if (pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
+		return PGRAFT_KV_PERSIST_FAILED;
 	
-	return 0;
+	return PGRAFT_KV_OK;
 }
 
 /*
@@ -464,9 +499,10 @@ pgraft_kv_get(const char *key, char *value, size_t value_size, int64_t *version)
 /*
  * DELETE operation - remove a key
  *
- * Returns 0 if the key was removed, 1 if it did not exist (which is not an
- * error when applying a replicated delete: the result is the same on every
- * node), -1 on invalid input.
+ * Returns PGRAFT_KV_OK if the key was removed, PGRAFT_KV_NOT_FOUND if it did
+ * not exist (not an error when applying a replicated delete: the result is
+ * the same on every node), PGRAFT_KV_REJECTED on invalid input and
+ * PGRAFT_KV_PERSIST_FAILED if the change could not be saved.
  *
  * The entry is removed outright rather than marked deleted.  Tombstones were
  * never reclaimed automatically and still counted toward the entry limit, so
@@ -481,8 +517,8 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	
 	if (!store || !key)
 	{
-		elog(ERROR, "pgraft_kv: invalid parameters for DELETE operation");
-		return -1;
+		elog(WARNING, "pgraft_kv: invalid parameters for DELETE operation");
+		return PGRAFT_KV_REJECTED;
 	}
 	
 	SpinLockAcquire(&store->mutex);
@@ -513,17 +549,19 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	if (entry_index < 0)
 	{
 		elog(DEBUG1, "pgraft_kv: key '%s' not found for deletion", key);
-		if (log_index > 0)
-			pgraft_kv_save_to_disk(pgraft_kv_persist_path());
-		return 1;
+		if (log_index > 0 &&
+			pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
+			return PGRAFT_KV_PERSIST_FAILED;
+		return PGRAFT_KV_NOT_FOUND;
 	}
 	
 	/* Persist to disk */
-	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
+	if (pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
+		return PGRAFT_KV_PERSIST_FAILED;
 	
 	elog(DEBUG1, "pgraft_kv: Deleted key '%s'", key);
 	
-	return 0;
+	return PGRAFT_KV_OK;
 }
 
 /*

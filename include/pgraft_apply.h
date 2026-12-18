@@ -49,6 +49,18 @@ typedef struct PgRaftKVEntry
  * Apply a committed Raft entry to local PostgreSQL
  * Called on BOTH leader and followers
  */
+/*
+ * Results of applying one committed raft entry.  REJECTED means the entry can
+ * never be applied and would be refused identically on every node (malformed
+ * payload, unknown operation, a key/value limit); it is recorded as applied so
+ * that every node moves past it.  RETRY means applying failed for a reason
+ * local to this node, and the same entry must be tried again before anything
+ * later is applied.
+ */
+#define PGRAFT_APPLY_OK			0
+#define PGRAFT_APPLY_REJECTED	1
+#define PGRAFT_APPLY_RETRY		(-1)
+
 extern int	pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len);
 
 /*

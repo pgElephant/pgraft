@@ -58,7 +58,7 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	{
 		elog(DEBUG1, "pgraft: skipping empty raft entry " UINT64_FORMAT, raft_index);
 		pgraft_record_applied_index(raft_index);
-		return 0;
+		return PGRAFT_APPLY_OK;
 	}
 
 	/* Create a memory context for this operation */
@@ -71,9 +71,9 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	if (data[0] == '{')
 	{
 		ret = pgraft_apply_kv_operation(raft_index, data, len);
-		if (ret == 0)
+		if (ret != PGRAFT_APPLY_RETRY)
 		{
-			/* Record that we applied this entry */
+			/* Applied, or rejected on every node alike: move past it. */
 			pgraft_record_applied_index(raft_index);
 		}
 		
@@ -98,13 +98,21 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	 */
 	if (!IsTransactionState())
 	{
-		elog(WARNING, "pgraft: cannot apply SQL raft entry " UINT64_FORMAT
+		/*
+		 * Every node's worker lacks a database connection, so this entry is
+		 * refused identically everywhere: reject it and move on, rather than
+		 * retrying an entry that can never apply.
+		 */
+		elog(WARNING, "pgraft: rejecting SQL raft entry " UINT64_FORMAT
 			 ": the pgraft worker has no database connection "
 			 "(only shared-memory key/value entries can be applied)",
 			 raft_index);
 		MemoryContextSwitchTo(oldcontext);
 		MemoryContextDelete(apply_context);
-		return -1;
+		if (pgraft_kv_advance_applied_index((int64_t) raft_index) != PGRAFT_KV_OK)
+			return PGRAFT_APPLY_RETRY;
+		pgraft_record_applied_index(raft_index);
+		return PGRAFT_APPLY_REJECTED;
 	}
 
 	/* Parse Raft entry for SQL operations */
@@ -389,6 +397,11 @@ pgraft_apply_shutdown(void)
 
 /*
  * Apply KV operation from JSON data
+ *
+ * Returns PGRAFT_APPLY_OK, PGRAFT_APPLY_REJECTED (the entry is invalid in a
+ * way every node sees alike; the applied index still moves past it) or
+ * PGRAFT_APPLY_RETRY (a local failure; the caller must retry this entry
+ * before applying anything later).
  */
 int
 pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
@@ -396,77 +409,100 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 	char *key = NULL;
 	char *value = NULL;
 	char *client_id = NULL;
+	const char *reject_reason = NULL;
 	int op_type = -1;
-	int result = 0;
+	int kv_result = PGRAFT_KV_OK;
+	int result = PGRAFT_APPLY_OK;
 	
 	elog(DEBUG1, "pgraft: applying KV operation from raft entry " UINT64_FORMAT, raft_index);
 	
-	/* Parse JSON to extract operation details using json-c */
-	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value) != 0) {
-		elog(WARNING, "pgraft: failed to parse KV operation JSON");
-		return -1;
-	}
 	client_id = pgraft_json_get_string_field(json_data, "client_id");
 	
 	/*
-	 * Apply the operation to the local KV store.
-	 *
-	 * Failures are reported as WARNING plus a -1 return, never as ERROR: this
-	 * runs inside the background worker's apply loop, and an ERROR unwinds out
-	 * of it.  (It also made the `result = -1; break;` lines below unreachable
-	 * and leaked the key/value strings.)
+	 * Already reflected in the store: this is a retry after the change was
+	 * made in shared memory but could not be saved, or a redelivery after a
+	 * restart.  Applying it again would bump versions a second time, so only
+	 * make sure the store is on disk.
 	 */
+	if ((int64_t) raft_index <= pgraft_kv_get_last_applied_index())
+	{
+		if (pgraft_kv_save_to_disk_default() != 0)
+			result = PGRAFT_APPLY_RETRY;
+		else if (client_id)
+			pgraft_mark_command_applied(client_id);
+		goto done;
+	}
+	
+	/* Parse JSON to extract operation details using json-c */
+	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value) != 0) {
+		reject_reason = "malformed key/value entry";
+		result = PGRAFT_APPLY_REJECTED;
+		goto done;
+	}
+	
 	switch (op_type) {
 		case PGRAFT_KV_PUT:
 			if (!key || !value) {
-				elog(WARNING, "pgraft: invalid PUT operation in raft entry " UINT64_FORMAT
-					 " (key %s, value %s)", raft_index,
-					 key ? "present" : "missing", value ? "present" : "missing");
-				result = -1;
+				reject_reason = "key/value PUT entry without key or value";
+				result = PGRAFT_APPLY_REJECTED;
 				break;
 			}
-			result = pgraft_kv_put_local(key, value, (int64_t) raft_index);
-			if (result == 0)
-				elog(DEBUG1, "pgraft: applied KV PUT for key '%s'", key);
-			else
-				elog(WARNING, "pgraft: failed to apply KV PUT for key '%s' (error %d)",
-					 key, result);
+			kv_result = pgraft_kv_put_local(key, value, (int64_t) raft_index);
 			break;
 		case PGRAFT_KV_DELETE:
 			if (!key) {
-				elog(WARNING, "pgraft: invalid DELETE operation in raft entry " UINT64_FORMAT
-					 " (missing key)", raft_index);
-				result = -1;
+				reject_reason = "key/value DELETE entry without key";
+				result = PGRAFT_APPLY_REJECTED;
 				break;
 			}
-			result = pgraft_kv_delete_local(key, (int64_t) raft_index);
-			if (result > 0)
+			kv_result = pgraft_kv_delete_local(key, (int64_t) raft_index);
+			if (kv_result == PGRAFT_KV_NOT_FOUND)
 			{
 				/* Key was not there: the same no-op on every node. */
 				elog(DEBUG1, "pgraft: KV DELETE for missing key '%s'", key);
-				result = 0;
+				kv_result = PGRAFT_KV_OK;
 			}
-			else if (result == 0)
-				elog(DEBUG1, "pgraft: applied KV DELETE for key '%s'", key);
-			else
-				elog(WARNING, "pgraft: failed to apply KV DELETE for key '%s' (error %d)",
-					 key, result);
 			break;
 		default:
-			elog(WARNING, "pgraft: unsupported KV operation type %d in raft entry "
-				 UINT64_FORMAT, op_type, raft_index);
-			result = -1;
+			reject_reason = "unsupported key/value operation";
+			result = PGRAFT_APPLY_REJECTED;
 			break;
 	}
 	
-	/*
-	 * Let a backend waiting in pgraft.kv_put()/kv_delete() on this node know
-	 * that its entry has been committed and applied.
-	 */
-	if (result == 0 && client_id != NULL)
-		pgraft_mark_command_applied(client_id);
+	if (result == PGRAFT_APPLY_OK)
+	{
+		if (kv_result == PGRAFT_KV_OK)
+			elog(DEBUG1, "pgraft: applied KV entry " UINT64_FORMAT, raft_index);
+		else if (kv_result == PGRAFT_KV_REJECTED)
+		{
+			/* Key or value too long, or the store is full. */
+			reject_reason = "key/value entry refused by the store (too long, or the store is full)";
+			result = PGRAFT_APPLY_REJECTED;
+		}
+		else
+			result = PGRAFT_APPLY_RETRY;	/* could not be saved */
+	}
 	
-	/* Clean up allocated strings */
+	if (result == PGRAFT_APPLY_REJECTED)
+	{
+		elog(WARNING, "pgraft: rejecting raft entry " UINT64_FORMAT ": %s",
+			 raft_index, reject_reason);
+		/* Move the persisted applied index past it, like any other entry. */
+		if (pgraft_kv_advance_applied_index((int64_t) raft_index) != PGRAFT_KV_OK)
+			result = PGRAFT_APPLY_RETRY;
+		else if (client_id)
+			pgraft_mark_command_rejected(client_id, reject_reason);
+	}
+	else if (result == PGRAFT_APPLY_OK && client_id)
+	{
+		/*
+		 * Let a backend waiting in pgraft.kv_put()/kv_delete() on this node
+		 * know that its entry has been committed and applied.
+		 */
+		pgraft_mark_command_applied(client_id);
+	}
+	
+done:
 	if (key) pfree(key);
 	if (value) pfree(value);
 	if (client_id) pfree(client_id);

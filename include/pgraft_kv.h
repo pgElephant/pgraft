@@ -57,6 +57,16 @@ typedef struct pgraft_kv_log_entry
 	char		client_id[64];		/* Client identifier */
 } pgraft_kv_log_entry_t;
 
+/*
+ * Results of the key/value write functions.  REJECTED is deterministic (the
+ * same input is refused on every node); PERSIST_FAILED means the change was
+ * made in shared memory but could not be saved to disk.
+ */
+#define PGRAFT_KV_OK				0
+#define PGRAFT_KV_NOT_FOUND			1
+#define PGRAFT_KV_REJECTED			(-2)
+#define PGRAFT_KV_PERSIST_FAILED	(-3)
+
 /* Key/Value store functions */
 void		pgraft_kv_init_shared_memory(void);
 pgraft_kv_store_t *pgraft_kv_get_store(void);
@@ -77,6 +87,7 @@ int			pgraft_kv_apply_log_entry(const pgraft_kv_log_entry_t *log_entry, int64_t 
 /* Key/Value persistence */
 int			pgraft_kv_save_to_disk(const char *path);
 int			pgraft_kv_load_from_disk(const char *path);
+int			pgraft_kv_save_to_disk_default(void);
 
 /* Key/Value statistics and monitoring */
 int			pgraft_kv_get_stats(pgraft_kv_store_t *stats);
@@ -102,5 +113,11 @@ int			pgraft_kv_delete_local(const char *key, int64_t raft_index);
  * what the Go layer configures raft's Applied from after a restart.
  */
 int64_t		pgraft_kv_get_last_applied_index(void);
+
+/*
+ * Advance the persisted applied index past an entry that was rejected rather
+ * than applied.  Returns PGRAFT_KV_OK or PGRAFT_KV_PERSIST_FAILED.
+ */
+int			pgraft_kv_advance_applied_index(int64_t log_index);
 
 #endif

@@ -207,11 +207,13 @@ bool		pgraft_remove_completed_commands(void);
 /*
  * Look up the most recent queued or processed command carrying the given
  * client id (pending commands included), and mark processed commands with a
- * client id as applied once their raft entry has been applied locally.
+ * client id as applied once their raft entry has been applied locally (or
+ * as failed when the entry was rejected).
  * Implemented in pgraft_core.c.
  */
 bool		pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd);
 void		pgraft_mark_command_applied(const char *client_id);
+void		pgraft_mark_command_rejected(const char *client_id, const char *reason);
 
 /* Apply queue functions (for Raft log replication) */
 bool		pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);
