@@ -1414,45 +1414,19 @@ func startRaftNode(cfg *raft.Config, restart bool, peers []raft.Peer) (node raft
 // Helper function to establish initial connections to all peers
 // This should be called AFTER pgraft_go_start() from the background worker
 //
+// Only the peers this node is responsible for dialing (those with a higher
+// ID) are dialed; the others dial this node.  The connection monitor keeps
+// retrying any that cannot be reached yet.
+//
 //export pgraft_go_connect_to_peers
 func pgraft_go_connect_to_peers() C.int {
-	logInfo("Establishing initial connections to all cluster peers...")
-
-	nodesMutex.RLock()
-	allNodes := make(map[uint64]string)
-	for id, addr := range nodes {
-		allNodes[id] = addr
-	}
-	myRaftID := raftConfig.ID
-	nodesMutex.RUnlock()
-
-	// Connect to all peers (except self)
-	connectedCount := 0
-	for nodeID, nodeAddr := range allNodes {
-		if nodeID == myRaftID {
-			continue // Skip self
-		}
-
-		logInfo("Initiating connection to peer node %d at %s", nodeID, nodeAddr)
+	for id, addr := range peersToDial() {
 		go func(id uint64, addr string) {
-			// Try to connect with retries
-			for attempt := 1; attempt <= 3; attempt++ {
-				if err := connectToPeer(id, addr); err != nil {
-					logWarning("Failed to connect to peer %d (attempt %d/3): %v", id, attempt, err)
-					if attempt < 3 {
-						time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-					}
-				} else {
-					logInfo("Successfully established initial connection to peer %d at %s", id, addr)
-					return
-				}
+			if err := connectToPeer(id, addr); err != nil {
+				debugLog("cannot connect to node %d at %s yet: %v", id, addr, err)
 			}
-			logWarning("Could not establish initial connection to peer %d after 3 attempts", id)
-		}(nodeID, nodeAddr)
-		connectedCount++
+		}(id, addr)
 	}
-
-	logInfo("Initial peer connection attempts initiated for %d peers", connectedCount)
 	return 0
 }
 
@@ -1644,11 +1618,13 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 		return proposeErrorCode(err)
 	}
 
-	go func() {
-		if err := connectToPeer(id, nodeAddr); err != nil {
-			debugLog("cannot connect to new member %d at %s yet: %v", id, nodeAddr, err)
-		}
-	}()
+	if shouldDial(id) {
+		go func() {
+			if err := connectToPeer(id, nodeAddr); err != nil {
+				debugLog("cannot connect to new member %d at %s yet: %v", id, nodeAddr, err)
+			}
+		}()
+	}
 
 	logInfo("added node %d at %s", id, nodeAddr)
 	return 0
@@ -2868,126 +2844,83 @@ func startNetworkServer(address string, port int) {
 
 // Handle incoming connection from a peer
 func handleIncomingConnection(conn net.Conn) {
-	defer conn.Close()
-
+	setPeerKeepAlive(conn)
 	remoteAddr := conn.RemoteAddr().String()
-	logInfo("Incoming connection from %s", remoteAddr)
 
-	// Read node ID from connection (first 4 bytes)
+	// The peer announces its node ID first.  It has to do so promptly.
+	conn.SetReadDeadline(time.Now().Add(peerFrameTimeout))
 	var nodeID uint32
 	if err := readUint32(conn, &nodeID); err != nil {
 		logWarning("Failed to read node ID from %s: %v", remoteAddr, err)
+		conn.Close()
+		return
+	}
+	id := uint64(nodeID)
+	if id == 0 || id == raftConfig.ID {
+		logWarning("rejecting connection from %s claiming node ID %d", remoteAddr, id)
+		conn.Close()
 		return
 	}
 
-	logInfo("Connection from node %d at %s", nodeID, remoteAddr)
+	debugLog("connection from node %d at %s", id, remoteAddr)
 
-	// Store connection, closing any existing one first to avoid leaking it.
-	connMutex.Lock()
-	if oldConn, ok := connections[uint64(nodeID)]; ok && oldConn.Conn != nil {
-		oldConn.Conn.Close()
-	}
-	connections[uint64(nodeID)] = &ManagedConnection{Conn: conn}
-	connMutex.Unlock()
-
-	// Keep connection alive and handle messages
-	handleConnectionMessages(uint64(nodeID), conn)
+	// The peer dials only when it has no connection to us, so whatever we
+	// hold for it is stale: replace it.
+	registerConn(id, conn)
+	handleConnectionMessages(id, conn)
 }
 
-// Handle messages from a connection
+// handleConnectionMessages reads frames from a peer connection until it fails.
+//
+// Waiting for the next frame has no deadline: a connection between two
+// followers carries no traffic at all, and that is not a fault.  Dead peers
+// are found by TCP keepalive and by write errors.  Once a frame has started,
+// though, the rest of it must arrive within peerFrameTimeout, and any error
+// part-way through a frame drops the connection: the stream cannot be
+// resynchronized, and reading on would take payload bytes for a length.
 func handleConnectionMessages(nodeID uint64, conn net.Conn) {
-	connectionErrors := 0
-	maxConsecutiveErrors := 3
+	defer func() {
+		dropConn(nodeID, conn)
+		if shouldDial(nodeID) && !stopping() {
+			requestReconnect(nodeID)
+		}
+	}()
 
 	for {
+		conn.SetReadDeadline(time.Time{})
+		var msgLen uint32
+		if err := readUint32(conn, &msgLen); err != nil {
+			if !stopping() {
+				debugLog("connection to node %d closed: %v", nodeID, err)
+			}
+			return
+		}
+		if msgLen == 0 || msgLen > maxRaftMessageBytes {
+			logWarning("node %d announced a %d byte frame (max %d), dropping connection",
+				nodeID, msgLen, maxRaftMessageBytes)
+			return
+		}
+
+		conn.SetReadDeadline(time.Now().Add(peerFrameTimeout))
+		data := make([]byte, msgLen)
+		if _, err := io.ReadFull(conn, data); err != nil {
+			logWarning("incomplete frame from node %d, dropping connection: %v", nodeID, err)
+			return
+		}
+
+		var msg raftpb.Message
+		if err := msg.Unmarshal(data); err != nil {
+			logWarning("malformed message from node %d, dropping connection: %v", nodeID, err)
+			return
+		}
+
+		debugLog("received %s from node %d (term %d)", msg.Type, nodeID, msg.Term)
+		notePeerHeard(msg.From)
+
 		select {
-		case <-raftCtx.Done():
-			return
-		case <-stopChan:
-			return
+		case messageChan <- msg:
 		default:
-			// Set aggressive read timeout to detect dead connections faster
-			if err := conn.SetReadDeadline(time.Now().Add(peerReadTimeout)); err != nil {
-				logWarning("could not set read deadline for node %d: %v", nodeID, err)
-			}
-
-			// Read message length
-			var msgLen uint32
-			if err := readUint32(conn, &msgLen); err == nil && msgLen > maxRaftMessageBytes {
-				// Refuse the frame rather than allocating whatever the peer
-				// asked for.  The stream is unframed from here on, so the
-				// connection has to go.
-				logWarning("node %d announced a %d byte frame (max %d), dropping connection",
-					nodeID, msgLen, maxRaftMessageBytes)
-				connMutex.Lock()
-				if existingConn, ok := connections[nodeID]; ok && existingConn.Conn == conn {
-					existingConn.Conn.Close()
-					delete(connections, nodeID)
-				}
-				connMutex.Unlock()
-				return
-			} else if err != nil {
-				connectionErrors++
-				if connectionErrors >= maxConsecutiveErrors {
-					logWarning("Connection to node %d failed after %d errors, closing: %v", nodeID, connectionErrors, err)
-					// Clean up broken connection
-					connMutex.Lock()
-					if existingConn, ok := connections[nodeID]; ok && existingConn.Conn == conn {
-						existingConn.Conn.Close()
-						delete(connections, nodeID)
-						logInfo("Cleaned up broken connection for node %d", nodeID)
-					}
-					connMutex.Unlock()
-					requestReconnect(nodeID) // Signal for reconnection
-					return
-				}
-				// Short sleep before retry
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
-
-			// Read message data (use io.ReadFull: a single conn.Read may
-			// return fewer than msgLen bytes, leaving the rest of the payload
-			// in the stream to be misread as the next length prefix).
-			data := make([]byte, msgLen)
-			if _, err := io.ReadFull(conn, data); err != nil {
-				connectionErrors++
-				if connectionErrors >= maxConsecutiveErrors {
-					logWarning("Failed to read from node %d after %d errors, closing: %v", nodeID, connectionErrors, err)
-					// Clean up broken connection
-					connMutex.Lock()
-					if existingConn, ok := connections[nodeID]; ok && existingConn.Conn == conn {
-						existingConn.Conn.Close()
-						delete(connections, nodeID)
-						logInfo("Cleaned up broken connection for node %d", nodeID)
-					}
-					connMutex.Unlock()
-					requestReconnect(nodeID) // Signal for reconnection
-					return
-				}
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
-
-			// Reset error counter on successful read
-			connectionErrors = 0
-
-			// Process message
-			var msg raftpb.Message
-			if err := msg.Unmarshal(data); err != nil {
-				logWarning("Failed to unmarshal message from node %d: %v", nodeID, err)
-				continue
-			}
-
-			logInfo("Received message from node %d: type=%s, term=%d", nodeID, msg.Type.String(), msg.Term)
-			notePeerHeard(msg.From)
-
-			// Send message to Raft node
-			select {
-			case messageChan <- msg:
-			default:
-				logWarning("Message channel full, dropping message from node %d", nodeID)
-			}
+			logWarning("Message channel full, dropping message from node %d", nodeID)
 		}
 	}
 }
@@ -3096,36 +3029,120 @@ func establishConnectionWithRetry(nodeID uint64, peerAddr string) {
 	}()
 }
 
-// Connect to a specific peer
+// connectToPeer dials a peer and starts reading from the new connection.  It
+// does nothing if a connection to the peer already exists or is being made.
 func connectToPeer(nodeID uint64, peerAddr string) error {
-	conn, err := net.DialTimeout("tcp", peerAddr, 1*time.Second)
+	if !shouldDial(nodeID) {
+		return fmt.Errorf("node %d dials this node, not the other way round", nodeID)
+	}
+
+	connMutex.Lock()
+	if _, ok := connections[nodeID]; ok || dialing[nodeID] {
+		connMutex.Unlock()
+		return nil
+	}
+	dialing[nodeID] = true
+	connMutex.Unlock()
+	defer func() {
+		connMutex.Lock()
+		delete(dialing, nodeID)
+		connMutex.Unlock()
+	}()
+
+	dialer := net.Dialer{Timeout: peerDialTimeout, KeepAliveConfig: peerKeepAliveConfig}
+	conn, err := dialer.Dial("tcp", peerAddr)
 	if err != nil {
 		return fmt.Errorf("failed to dial %s: %v", peerAddr, err)
 	}
 
 	// Send OUR node ID (not the target's ID) so the peer knows who we are
-	myNodeID := raftConfig.ID
-	if err := writeUint32(conn, uint32(myNodeID)); err != nil {
+	conn.SetWriteDeadline(time.Now().Add(peerWriteTimeout))
+	if err := writeUint32(conn, uint32(raftConfig.ID)); err != nil {
 		conn.Close()
 		return fmt.Errorf("failed to send node ID: %v", err)
 	}
-	logInfo("Sent our node ID %d to peer %d at %s", myNodeID, nodeID, peerAddr)
 
-	// Store connection, ensuring to close any old one first
-	connMutex.Lock()
-	if oldConn, exists := connections[nodeID]; exists {
-		logInfo("Closing old connection to node %d before replacing", nodeID)
-		oldConn.Conn.Close()
+	registerConn(nodeID, conn)
+	logInfo("connected to node %d at %s", nodeID, peerAddr)
+
+	go handleConnectionMessages(nodeID, conn)
+	return nil
+}
+
+// Peer connections.
+//
+// There is exactly one connection per pair of members, and it is used in
+// both directions.  The member with the lower ID dials it; the other only
+// accepts.  When both sides dialed, each accepted connection replaced and
+// closed the one the other side had just dialed, and two nodes that dialed
+// each other at the same moment could end up with no working connection,
+// over and over.
+const (
+	peerDialTimeout    = 2 * time.Second
+	peerFrameTimeout   = 10 * time.Second
+	peerRedialInterval = time.Second
+)
+
+// peerKeepAliveConfig makes TCP notice a peer that has gone away without
+// closing its socket, since idle connections have no read deadline.
+var peerKeepAliveConfig = net.KeepAliveConfig{
+	Enable:   true,
+	Idle:     5 * time.Second,
+	Interval: 5 * time.Second,
+	Count:    3,
+}
+
+// dialing holds the peers a connection is being dialed to.  Guarded by
+// connMutex, like connections.
+var dialing = make(map[uint64]bool)
+
+// shouldDial says whether this node is the one that dials node id.
+func shouldDial(id uint64) bool {
+	return raftConfig != nil && raftConfig.ID < id
+}
+
+// peersToDial returns the address of every known peer this node dials.
+func peersToDial() map[uint64]string {
+	peers := make(map[uint64]string)
+	nodesMutex.RLock()
+	for id, addr := range nodes {
+		if shouldDial(id) {
+			peers[id] = addr
+		}
 	}
-	connections[nodeID] = &ManagedConnection{Conn: conn}
+	nodesMutex.RUnlock()
+	return peers
+}
+
+func setPeerKeepAlive(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.SetKeepAliveConfig(peerKeepAliveConfig)
+	}
+}
+
+// registerConn makes conn the connection for node id, closing the one it
+// replaces, if any.
+func registerConn(id uint64, conn net.Conn) {
+	connMutex.Lock()
+	old := connections[id]
+	connections[id] = &ManagedConnection{Conn: conn}
 	connMutex.Unlock()
 
-	logInfo("Connected to peer %s (node %d)", peerAddr, nodeID)
+	if old != nil && old.Conn != nil && old.Conn != conn {
+		old.Conn.Close()
+	}
+}
 
-	// Start message handling for this connection
-	go handleConnectionMessages(nodeID, conn)
-
-	return nil
+// dropConn closes conn and forgets it, but only if it is still the
+// connection for node id: a newer connection that has replaced it in the
+// meantime must not be thrown away.
+func dropConn(id uint64, conn net.Conn) {
+	conn.Close()
+	connMutex.Lock()
+	if mc, ok := connections[id]; ok && mc.Conn == conn {
+		delete(connections, id)
+	}
+	connMutex.Unlock()
 }
 
 // Configuration structure
@@ -3625,10 +3642,12 @@ func sendMessage(msg raftpb.Message) error {
 	connMutex.RUnlock()
 
 	if !connExists || managedConn.Conn == nil {
-		// Connection doesn't exist or is closed, request a reconnection.
-		logInfo("Connection to node %d (%s) not found or closed. Requesting reconnection.", msg.To, address)
-		requestReconnect(msg.To)
-		return fmt.Errorf("not connected to node %d", msg.To)
+		// Ask for a connection if it is ours to dial; otherwise the peer
+		// will dial us.
+		if shouldDial(msg.To) {
+			requestReconnect(msg.To)
+		}
+		return fmt.Errorf("not connected to node %d (%s)", msg.To, address)
 	}
 
 	data, err := msg.Marshal()
@@ -3650,22 +3669,14 @@ func sendMessage(msg raftpb.Message) error {
 	// Send message length first (4 bytes, big-endian)
 	if err := writeUint32(managedConn.Conn, uint32(len(data))); err != nil {
 		logError("Failed to write message length to node %d (%s): %v", msg.To, address, err)
-		managedConn.Conn.Close()
-		connMutex.Lock()
-		delete(connections, msg.To)
-		connMutex.Unlock()
-		requestReconnect(msg.To)
+		dropConn(msg.To, managedConn.Conn)
 		return err
 	}
 
 	// Then send the message data
 	if _, err := managedConn.Conn.Write(data); err != nil {
 		logError("Failed to write message data to node %d (%s): %v", msg.To, address, err)
-		managedConn.Conn.Close()
-		connMutex.Lock()
-		delete(connections, msg.To)
-		connMutex.Unlock()
-		requestReconnect(msg.To)
+		dropConn(msg.To, managedConn.Conn)
 		return err
 	}
 
@@ -3789,84 +3800,44 @@ func pgraft_go_trigger_heartbeat() C.int {
 	return 0
 }
 
-// New connection monitor goroutine
+// connectionMonitor keeps a connection open to every peer this node dials:
+// at once when asked through reconnectChan, and on a periodic sweep that
+// also covers peers nothing has needed to talk to yet.
 func connectionMonitor() {
-	logInfo("Connection monitor started")
-	// Map to track ongoing reconnection attempts and their backoff timers.
-	// Accessed by both this loop and the reconnection goroutines it spawns, so
-	// it has its own dedicated mutex (connMutex guards 'connections', not this).
-	reconnectingNodes := make(map[uint64]*time.Timer)
-	var reconnectMu sync.Mutex
+	ticker := time.NewTicker(peerRedialInterval)
+	defer ticker.Stop()
+
+	dial := func(id uint64) {
+		nodesMutex.RLock()
+		addr, ok := nodes[id]
+		nodesMutex.RUnlock()
+		if !ok || !shouldDial(id) {
+			return
+		}
+		go func() {
+			if err := connectToPeer(id, addr); err != nil {
+				debugLog("cannot connect to node %d at %s: %v", id, addr, err)
+			}
+		}()
+	}
 
 	for {
 		select {
 		case <-raftCtx.Done():
-			logInfo("Connection monitor stopping (context done)")
 			return
 		case <-stopChan:
-			logInfo("Connection monitor stopping (stop signal)")
 			return
-		case nodeID := <-reconnectChan:
-			// Only attempt to reconnect if not already trying.
-			reconnectMu.Lock()
-			_, inProgress := reconnectingNodes[nodeID]
-			if !inProgress {
-				reconnectingNodes[nodeID] = time.NewTimer(5 * time.Second) // Prevent immediate retry
-			}
-			reconnectMu.Unlock()
-			if inProgress {
-				continue
-			}
-
-			logInfo("Initiating reconnection for node %d", nodeID)
-			go func(id uint64) {
-				// Use a backoff strategy for reconnection attempts
-				for i := 0; i < 5; i++ { // Try 5 times
-					// Check if connection is already established (e.g. by another goroutine)
-					connMutex.RLock()
-					_, exists := connections[id]
-					connMutex.RUnlock()
-					if exists {
-						logInfo("Connection to node %d re-established by another process, stopping retry", id)
-						break
-					}
-
-					// Read the peer address under nodesMutex (concurrent writers).
-					nodesMutex.RLock()
-					addr, known := nodes[id]
-					nodesMutex.RUnlock()
-					if !known {
-						logWarning("No address known for node %d, aborting reconnection", id)
-						break
-					}
-
-					logInfo("Attempting reconnection to node %d (attempt %d)", id, i+1)
-					if err := connectToPeer(id, addr); err == nil {
-						logInfo("Reconnected to node %d successfully", id)
-						break
-					} else {
-						logInfo("Failed to reconnect to node %d (attempt %d): %v", id, i+1, err)
-						if i < 4 { // Don't sleep after last attempt
-							time.Sleep(time.Duration(i+1) * 500 * time.Millisecond) // Exponential backoff
-						}
-					}
-				}
-				// After all retries, clean up the map entry.
-				reconnectMu.Lock()
-				delete(reconnectingNodes, id)
-				reconnectMu.Unlock()
-			}(nodeID)
-		case <-time.After(1 * time.Second): // Clean up expired timers for reconnection attempts
-			reconnectMu.Lock()
-			for nodeID, timer := range reconnectingNodes {
-				select {
-				case <-timer.C:
-					delete(reconnectingNodes, nodeID)
-				default:
-					// Timer not expired yet
+		case id := <-reconnectChan:
+			dial(id)
+		case <-ticker.C:
+			for id := range peersToDial() {
+				connMutex.RLock()
+				_, connected := connections[id]
+				connMutex.RUnlock()
+				if !connected {
+					dial(id)
 				}
 			}
-			reconnectMu.Unlock()
 		}
 	}
 }
