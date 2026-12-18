@@ -72,9 +72,11 @@ SELECT pgraft.kv_put('test/key', 'value');
 SELECT pgraft.kv_get('test/key');
 ```
 
-`kv_put` returning `true` means the write was accepted for replication,
-not that it has been committed; a follower may briefly return the old
-value.
+If `kv_put` returns `true`, the operation has been committed and applied
+on the leader. The follower may still return an old value until it
+applies the same entry. If the leader returns `NULL`, check
+`pgraft.command_status` using the client ID in the warning; the write
+was not confirmed before the timeout.
 
 ## Failover Testing
 

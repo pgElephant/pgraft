@@ -107,10 +107,11 @@ messages to find the cause.
 ## Key/Value Store
 
 - `pgraft.kv_put()` and `pgraft.kv_delete()` run only on the leader.
-  A return value of `true` means the leader accepted the write for
-  replication, **not** that it has been committed. Read your own write
-  back, or check `pgraft.get_applied_index()`, if you need to know it
-  has been applied.
+  They return `true` after the operation is committed and applied there,
+  `false` on a known rejection, or `NULL` if pgraft's ten-second wait
+  for confirmation expires. A timed-out write may still be applied. Look
+  up the client ID from the timeout warning in `pgraft.command_status`
+  before deciding whether to retry.
 - Reads (`pgraft.kv_get()`, `pgraft.kv_exists()`,
   `pgraft.kv_list_keys()`) return the state applied on the node you ask.
   On a follower that can lag behind the leader, so reads may be stale.

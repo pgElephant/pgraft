@@ -363,9 +363,10 @@ See the [best-practices guide](https://pgelephant.github.io/pgraft/operations/be
   long, secret token and keep it identical on every node. The TLS settings are
   accepted but not yet used: keep the peer port on a trusted network and
   firewall it from everything else.
-- **Key/value writes.** `pgraft.kv_put` returning `true` means the write was
-  accepted for replication, not that it has committed. Reads on followers may
-  lag the leader.
+- **Key/value writes.** `pgraft.kv_put` and `pgraft.kv_delete` return
+  `true` after the write is committed and applied on the leader. A
+  `NULL` result means the operation was not confirmed before the wait timed
+  out; it can still be applied later. Follower reads may lag the leader.
 - **Membership.** Node IDs come from each member's position in
   `pgraft.initial_cluster`; only append to it. Add or remove one member at a
   time.
