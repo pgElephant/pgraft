@@ -27,15 +27,29 @@
  * Callback from Go when a Raft entry is committed.
  * Enqueues the entry for application by the background worker.
  *
+ * Returns PGRAFT_APPLY_ENQUEUED (0) once the entry is in the queue,
+ * PGRAFT_APPLY_RETRY (1) when the queue has no room yet and the caller must
+ * try again later, and PGRAFT_APPLY_TOO_LARGE (-1) for a payload that can
+ * never fit.
+ *
  * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.
  */
 PGDLLEXPORT int
 pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len)
 {
-	if (pgraft_enqueue_apply_entry((uint64) raft_index, data, (size_t) data_len))
-		return 0;				/* Success */
+	return pgraft_enqueue_apply_entry((uint64) raft_index, data, (size_t) data_len);
+}
 
-	return -1;					/* Failure (counted, not logged, by the callee) */
+/*
+ * Largest entry payload the apply queue accepts.  The Go layer refuses to
+ * propose anything bigger.
+ *
+ * EXPORTED FOR GO.  Pure; safe on any thread.
+ */
+PGDLLEXPORT unsigned long
+pgraft_apply_max_payload_from_go(void)
+{
+	return (unsigned long) PGRAFT_APPLY_MAX_PAYLOAD;
 }
 
 /*

@@ -123,15 +123,20 @@ typedef struct
 	 * only by the producer and the consumer respectively, which makes the
 	 * whole enqueue path lock-free and elog-free.
 	 *
-	 * Entries the producer had to discard are counted rather than logged; the
-	 * background worker reports the counters from its own (safe) context.
+	 * The producer never discards an entry that fits: when the ring is full
+	 * it is told to retry, and the Go layer holds back raft (no Advance())
+	 * until there is room.  Those waits, and payloads that can never fit,
+	 * are counted rather than logged; the background worker reports the
+	 * counters from its own (safe) context.
 	 */
 	pgraft_apply_entry_t apply_queue[MAX_APPLY_ENTRIES];
 	pg_atomic_uint64 apply_write;	/* entries ever enqueued (producer only) */
 	pg_atomic_uint64 apply_read;	/* entries ever dequeued (consumer only) */
-	pg_atomic_uint64 apply_dropped_full;	/* discarded: ring was full */
-	pg_atomic_uint64 apply_dropped_size;	/* discarded: payload too large */
-	pg_atomic_uint64 apply_dropped_detached;	/* discarded: no consumer yet */
+	pg_atomic_uint64 apply_dropped_full;	/* producer found the ring full and
+											 * had to wait (nothing is dropped) */
+	pg_atomic_uint64 apply_dropped_size;	/* refused: payload too large */
+	pg_atomic_uint64 apply_dropped_detached;	/* producer found no consumer
+												 * and had to wait */
 	pg_atomic_uint64 last_applied_index;	/* last Raft index applied here */
 
 	/*
@@ -228,8 +233,19 @@ bool		pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *
 void		pgraft_mark_command_applied(const char *client_id);
 void		pgraft_mark_command_rejected(const char *client_id, const char *reason);
 
+/*
+ * Largest payload the apply ring can carry: the slot's data buffer less room
+ * for the NUL terminator.  The Go layer refuses to propose anything larger.
+ */
+#define PGRAFT_APPLY_MAX_PAYLOAD (sizeof(((pgraft_apply_entry_t *) 0)->data) - 1)
+
+/* Results of pgraft_enqueue_apply_entry() */
+#define PGRAFT_APPLY_ENQUEUED	0	/* entry is in the ring */
+#define PGRAFT_APPLY_RETRY		1	/* ring full or no consumer yet: try again */
+#define PGRAFT_APPLY_TOO_LARGE	(-1)	/* payload can never fit */
+
 /* Apply queue functions (for Raft log replication) */
-bool		pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);
+int			pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);
 bool		pgraft_dequeue_apply_entry(pgraft_apply_entry_t *entry);
 bool		pgraft_apply_queue_is_empty(void);
 int			pgraft_get_apply_queue_count(void);
