@@ -1,0 +1,209 @@
+package main
+
+// Tests for the raft write-ahead log in pgraft_go.go.  Run with
+// "go test" in this directory; the extension's build compiles only
+// pgraft_go.go and does not need this file.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"go.etcd.io/raft/v3/raftpb"
+)
+
+func testEntries(from, to, term uint64) []raftpb.Entry {
+	var ents []raftpb.Entry
+	for i := from; i <= to; i++ {
+		ents = append(ents, raftpb.Entry{Index: i, Term: term, Data: []byte{byte(i)}})
+	}
+	return ents
+}
+
+func mustOpen(t *testing.T, dir string) *PersistentStorage {
+	t.Helper()
+	ps, err := NewPersistentStorage(1, dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	return ps
+}
+
+func checkLog(t *testing.T, ps *PersistentStorage, first, last uint64) {
+	t.Helper()
+	f, _ := ps.FirstIndex()
+	l, _ := ps.LastIndex()
+	if f != first || l != last {
+		t.Fatalf("log spans %d..%d, want %d..%d", f, l, first, last)
+	}
+}
+
+func TestWALRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	hs := raftpb.HardState{Term: 3, Vote: 2, Commit: 5}
+	if err := ps.SaveReady(raftpb.Snapshot{}, testEntries(1, 10, 3), hs); err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite a conflicting suffix, as raft does after a leader change.
+	if err := ps.Append(testEntries(8, 9, 4)); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	checkLog(t, ps, 1, 9)
+	if term, _ := ps.Term(9); term != 4 {
+		t.Fatalf("term of entry 9 is %d, want 4", term)
+	}
+	got, _, _ := ps.InitialState()
+	if got.Term != 3 || got.Vote != 2 || got.Commit != 5 {
+		t.Fatalf("HardState %+v", got)
+	}
+}
+
+func TestWALCheckpointKeepsTailAndSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	cs := raftpb.ConfState{Voters: []uint64{1, 2, 3}}
+	if err := ps.SaveReady(raftpb.Snapshot{}, testEntries(1, 20, 2), raftpb.HardState{Term: 2, Commit: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.CreateSnapshot(15, &cs, []byte("state")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.Compact(10); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.Append(testEntries(21, 22, 2)); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	checkLog(t, ps, 11, 22)
+	snap, _ := ps.Snapshot()
+	if snap.Metadata.Index != 15 || string(snap.Data) != "state" {
+		t.Fatalf("snapshot %d %q", snap.Metadata.Index, snap.Data)
+	}
+	_, gotCS, _ := ps.InitialState()
+	if len(gotCS.Voters) != 3 {
+		t.Fatalf("conf state %+v", gotCS)
+	}
+}
+
+func TestWALLeaderSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	if err := ps.Append(testEntries(1, 5, 1)); err != nil {
+		t.Fatal(err)
+	}
+	snap := raftpb.Snapshot{Data: []byte("x"), Metadata: raftpb.SnapshotMetadata{
+		Index: 50, Term: 4, ConfState: raftpb.ConfState{Voters: []uint64{1, 2}}}}
+	if err := ps.SaveReady(snap, testEntries(51, 52, 4), raftpb.HardState{Term: 4, Commit: 52}); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	checkLog(t, ps, 51, 52)
+	got, _ := ps.Snapshot()
+	if got.Metadata.Index != 50 || string(got.Data) != "x" {
+		t.Fatalf("snapshot %+v", got.Metadata)
+	}
+}
+
+func TestWALTornTailIsTruncated(t *testing.T) {
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	if err := ps.Append(testEntries(1, 3, 1)); err != nil {
+		t.Fatal(err)
+	}
+	path := ps.walPath()
+	ps.Close()
+
+	good, _ := os.ReadFile(path)
+	// A partial record, as left by a crash during an append.
+	torn, _ := walEntryRecords(nil, testEntries(4, 4, 1))
+	os.WriteFile(path, append(append([]byte(nil), good...), torn[:len(torn)-2]...), 0600)
+
+	ps = mustOpen(t, dir)
+	checkLog(t, ps, 1, 3)
+	if err := ps.Append(testEntries(4, 4, 1)); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	checkLog(t, ps, 1, 4)
+}
+
+func TestWALCorruptFinalRecordIsTruncated(t *testing.T) {
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	ps.Append(testEntries(1, 3, 1))
+	path := ps.walPath()
+	ps.Close()
+
+	data, _ := os.ReadFile(path)
+	data[len(data)-1] ^= 0xff
+	os.WriteFile(path, data, 0600)
+
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	checkLog(t, ps, 1, 2)
+}
+
+func TestWALCorruptRecordIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	ps.Append(testEntries(1, 3, 1))
+	path := ps.walPath()
+	ps.Close()
+
+	data, _ := os.ReadFile(path)
+	data[walHeaderSize+2] ^= 0xff // inside the first record
+	os.WriteFile(path, data, 0600)
+
+	if _, err := NewPersistentStorage(1, dir); err == nil {
+		t.Fatal("a damaged record in the middle of the log was accepted")
+	}
+}
+
+func TestWALMigratesJSONState(t *testing.T) {
+	dir := t.TempDir()
+	state := StorageState{
+		HardState: raftpb.HardState{Term: 7, Vote: 1, Commit: 3},
+		Entries:   testEntries(1, 3, 7),
+	}
+	data, _ := json.Marshal(state)
+	legacy := filepath.Join(dir, "node_1_state.json")
+	os.WriteFile(legacy, data, 0600)
+
+	ps := mustOpen(t, dir)
+	checkLog(t, ps, 1, 3)
+	ps.Close()
+
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatal("JSON state file was not retired")
+	}
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	hs, _, _ := ps.InitialState()
+	if hs.Term != 7 || hs.Vote != 1 {
+		t.Fatalf("HardState %+v after migration", hs)
+	}
+}
+
+func TestCorruptJSONStateIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "node_1_state.json"), []byte("{\"hard_state\":"), 0600)
+	if _, err := NewPersistentStorage(1, dir); err == nil {
+		t.Fatal("a corrupt JSON state file was accepted")
+	}
+}
