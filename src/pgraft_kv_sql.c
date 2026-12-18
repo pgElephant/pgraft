@@ -322,7 +322,7 @@ pgraft_kv_list_keys_sql(PG_FUNCTION_ARGS)
 Datum
 pgraft_kv_stats_sql(PG_FUNCTION_ARGS)
 {
-	pgraft_kv_store_t stats;
+	pgraft_kv_counters_t stats;
 	char stats_json[2048];
 	int result;
 	
@@ -351,21 +351,14 @@ pgraft_kv_stats_sql(PG_FUNCTION_ARGS)
 Datum
 pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
 {
-	pgraft_kv_store_t *store_copy;
+	pgraft_kv_counters_t stats;
 	TupleDesc tupdesc;
 	Datum values[8];
 	bool nulls[8] = {false};
 	HeapTuple tuple;
-	int active_entries = 0, deleted_entries = 0;
 
-	/*
-	 * Take a consistent, locked snapshot of the store rather than reading the
-	 * live shared-memory struct field-by-field, which could otherwise observe
-	 * torn counters or a num_entries that races with a concurrent writer.
-	 */
-	store_copy = (pgraft_kv_store_t *) palloc(sizeof(pgraft_kv_store_t));
-	if (pgraft_kv_get_stats(store_copy) != 0) {
-		pfree(store_copy);
+	/* A consistent snapshot of the counters, taken under the store lock. */
+	if (pgraft_kv_get_stats(&stats) != 0) {
 		elog(ERROR, "pgraft_kv: key/value store not initialized");
 		PG_RETURN_NULL();
 	}
@@ -374,27 +367,18 @@ pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "pgraft_kv: return type must be a row type");
 
-	/* Calculate active vs deleted entries */
-	for (int i = 0; i < store_copy->num_entries; i++) {
-		if (store_copy->entries[i].deleted)
-			deleted_entries++;
-		else
-			active_entries++;
-	}
-
 	/* Prepare values */
-	values[0] = Int32GetDatum(store_copy->num_entries);
-	values[1] = Int64GetDatum(store_copy->total_operations);
-	values[2] = Int64GetDatum(store_copy->last_applied_index);
-	values[3] = Int64GetDatum(store_copy->puts);
-	values[4] = Int64GetDatum(store_copy->deletes);
-	values[5] = Int64GetDatum(store_copy->gets);
-	values[6] = Int32GetDatum(active_entries);
-	values[7] = Int32GetDatum(deleted_entries);
+	values[0] = Int32GetDatum(stats.num_entries);
+	values[1] = Int64GetDatum(stats.total_operations);
+	values[2] = Int64GetDatum(stats.last_applied_index);
+	values[3] = Int64GetDatum(stats.puts);
+	values[4] = Int64GetDatum(stats.deletes);
+	values[5] = Int64GetDatum(stats.gets);
+	values[6] = Int32GetDatum(stats.active_entries);
+	values[7] = Int32GetDatum(stats.deleted_entries);
 
 	/* Build and return tuple */
 	tuple = heap_form_tuple(tupdesc, values, nulls);
-	pfree(store_copy);
 	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
 }
 

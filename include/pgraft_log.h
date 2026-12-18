@@ -3,7 +3,7 @@
 
 #include "postgres.h"
 #include "storage/shmem.h"
-#include "storage/spin.h"
+#include "storage/lwlock.h"
 
 /* Log entry structure */
 typedef struct pgraft_log_entry
@@ -41,9 +41,25 @@ typedef struct pgraft_log_state
 	int64_t		entries_applied;	/* Number of entries applied */
 	int64_t		replication_errors;	/* Number of replication errors */
 	
-	/* Mutex for thread safety */
-	slock_t		mutex;
+	/*
+	 * Protects everything above.  An LWLock, not a spinlock: lookups scan up
+	 * to PGRAFT_LOG_CAPACITY entries.
+	 */
+	LWLock	   *lock;
 }			pgraft_log_state_t;
+
+/* Log counters, for the statistics functions */
+typedef struct pgraft_log_stats
+{
+	int32_t		log_size;
+	int64_t		last_index;
+	int64_t		commit_index;
+	int64_t		last_applied;
+	int64_t		entries_replicated;
+	int64_t		entries_committed;
+	int64_t		entries_applied;
+	int64_t		replication_errors;
+}			pgraft_log_stats_t;
 
 /* Log replication functions */
 void		pgraft_log_init_shared_memory(void);
@@ -64,7 +80,7 @@ int			pgraft_log_replicate_from_leader(int32_t leader_id, int64_t from_index);
 int			pgraft_log_sync_with_leader(void);
 
 /* Log statistics */
-int			pgraft_log_get_statistics(pgraft_log_state_t *stats);
+int			pgraft_log_get_statistics(pgraft_log_stats_t *stats);
 int			pgraft_log_get_replication_status(char *status, size_t status_size);
 
 /* Log cleanup */

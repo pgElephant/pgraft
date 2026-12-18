@@ -174,7 +174,7 @@ pgraft_core_get_cluster_state(pgraft_cluster_t *cluster)
 {
 	pgraft_cluster_t *shm_cluster;
 	
-	elog(LOG, "pgraft: pgraft_core_get_cluster_state called");
+	elog(DEBUG2, "pgraft: pgraft_core_get_cluster_state called");
 	
 	if (!cluster)
 	{
@@ -190,14 +190,14 @@ pgraft_core_get_cluster_state(pgraft_cluster_t *cluster)
 	if (!shm_cluster->initialized)
 	{
 		SpinLockRelease(&shm_cluster->mutex);
-		elog(LOG, "pgraft: core system not initialized in shared memory.");
+		elog(DEBUG2, "pgraft: core system not initialized in shared memory.");
 		memset(cluster, 0, sizeof(pgraft_cluster_t));
 	}
 	else
 	{
 		*cluster = *shm_cluster;
 		SpinLockRelease(&shm_cluster->mutex);
-		elog(LOG, "pgraft: got cluster state from shared memory: leader=%lld, term=%d", 
+		elog(DEBUG2, "pgraft: got cluster state from shared memory: leader=%lld, term=%d", 
 			 (long long)cluster->leader_id, cluster->current_term);
 	}
 	
@@ -413,13 +413,15 @@ pgraft_core_cleanup(void)
 	cluster = pgraft_core_get_shared_memory();
 	if (cluster)
 	{
+		bool		was_initialized;
+
 		SpinLockAcquire(&cluster->mutex);
-		if (cluster->initialized)
-		{
-			cluster->initialized = false;
-			elog(INFO, "pgraft: core system cleaned up");
-		}
+		was_initialized = cluster->initialized;
+		cluster->initialized = false;
 		SpinLockRelease(&cluster->mutex);
+
+		if (was_initialized)
+			elog(LOG, "pgraft: core system cleaned up");
 	}
 }
 

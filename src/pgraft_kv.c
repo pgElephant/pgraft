@@ -201,8 +201,10 @@ pgraft_kv_init_shared_memory(void)
 		/* Initialize shared memory */
 		memset(g_kv_store, 0, sizeof(pgraft_kv_store_t));
 		
-		/* Initialize mutex */
-		SpinLockInit(&g_kv_store->mutex);
+		/* Locks (see pgraft_kv.h) */
+		g_kv_store->lock = &(GetNamedLWLockTranche("pgraft_kv"))[0].lock;
+		g_kv_store->persist_lock = &(GetNamedLWLockTranche("pgraft_kv"))[1].lock;
+		pg_atomic_init_u64(&g_kv_store->last_applied_atomic, 0);
 		
 		/* Initialize default values */
 		g_kv_store->num_entries = 0;
@@ -214,8 +216,6 @@ pgraft_kv_init_shared_memory(void)
 		
 		elog(INFO, "pgraft: key/value store initialized");
 		
-		g_kv_store->persist_lock = &(GetNamedLWLockTranche("pgraft_kv"))[0].lock;
-
 		/* Try to load existing data from disk */
 		if (pgraft_kv_load_from_disk(pgraft_kv_persist_path()) == 0)
 		{
@@ -249,22 +249,31 @@ pgraft_kv_get_store(void)
 }
 
 /*
+ * Advance last_applied_index (only ever forward) and its lock-free copy.
+ * Caller holds the store lock exclusively.
+ */
+static void
+pgraft_kv_advance_applied_locked(pgraft_kv_store_t *store, int64_t log_index)
+{
+	if ((uint64) log_index > (uint64) store->last_applied_index)
+		store->last_applied_index = log_index;
+	pg_atomic_write_u64(&store->last_applied_atomic,
+						(uint64) store->last_applied_index);
+}
+
+/*
  * Highest Raft index reflected in the persisted store.
  */
 int64_t
 pgraft_kv_get_last_applied_index(void)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	int64_t		last_applied;
 
 	if (!store)
 		return 0;
 
-	SpinLockAcquire(&store->mutex);
-	last_applied = store->last_applied_index;
-	SpinLockRelease(&store->mutex);
-
-	return last_applied;
+	/* Lock-free: may be called from a thread that cannot take an LWLock. */
+	return (int64_t) pg_atomic_read_u64(&store->last_applied_atomic);
 }
 
 /* Save the store to its usual location in pgraft.data_dir. */
@@ -285,10 +294,9 @@ pgraft_kv_advance_applied_index(int64_t log_index)
 	if (!store)
 		return PGRAFT_KV_PERSIST_FAILED;
 
-	SpinLockAcquire(&store->mutex);
-	if ((uint64) log_index > (uint64) store->last_applied_index)
-		store->last_applied_index = log_index;
-	SpinLockRelease(&store->mutex);
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	pgraft_kv_advance_applied_locked(store, log_index);
+	LWLockRelease(store->lock);
 
 	if (pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
 		return PGRAFT_KV_PERSIST_FAILED;
@@ -356,6 +364,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	pgraft_kv_entry_t *entry;
 	int entry_index;
+	bool created = false;
 	int64_t timestamp = GetCurrentTimestamp();
 	
 	/*
@@ -382,7 +391,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 		return PGRAFT_KV_REJECTED;
 	}
 	
-	SpinLockAcquire(&store->mutex);
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 	
 	/* Check if key already exists */
 	entry_index = pgraft_kv_find_entry_index(key);
@@ -397,8 +406,6 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 		entry->updated_at = timestamp;
 		entry->log_index = log_index;
 		entry->deleted = false;
-		
-		elog(DEBUG1, "pgraft_kv: Updated key '%s' (version %lld)", key, (long long)entry->version);
 	}
 	else
 	{
@@ -407,7 +414,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 			(void) pgraft_kv_compact_locked(store);
 		if (store->num_entries >= (int32) lengthof(store->entries))
 		{
-			SpinLockRelease(&store->mutex);
+			LWLockRelease(store->lock);
 			elog(WARNING, "pgraft_kv: key/value store is full (%d entries)",
 				 (int) lengthof(store->entries));
 			return PGRAFT_KV_REJECTED;
@@ -425,8 +432,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 		entry->deleted = false;
 		
 		store->num_entries++;
-		
-		elog(DEBUG1, "pgraft_kv: Created new key '%s'", key);
+		created = true;
 	}
 	
 	store->puts++;
@@ -436,10 +442,11 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	 * we recover the state machine's position from after a restart, so a local
 	 * (unreplicated) operation passing log_index = 0 must not erase it.
 	 */
-	if ((uint64) log_index > (uint64) store->last_applied_index)
-		store->last_applied_index = log_index;
+	pgraft_kv_advance_applied_locked(store, log_index);
 	
-	SpinLockRelease(&store->mutex);
+	LWLockRelease(store->lock);
+	
+	elog(DEBUG1, "pgraft_kv: %s key '%s'", created ? "created" : "updated", key);
 	
 	/* Persist to disk */
 	if (pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
@@ -465,13 +472,13 @@ pgraft_kv_get(const char *key, char *value, size_t value_size, int64_t *version)
 		return -1;
 	}
 
-	SpinLockAcquire(&store->mutex);
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 
 	entry_index = pgraft_kv_find_entry_index(key);
 
 	if (entry_index < 0)
 	{
-		SpinLockRelease(&store->mutex);
+		LWLockRelease(store->lock);
 		elog(DEBUG1, "pgraft_kv: Key '%s' not found", key);
 		return -1;  /* Key not found */
 	}
@@ -489,7 +496,7 @@ pgraft_kv_get(const char *key, char *value, size_t value_size, int64_t *version)
 	store->gets++;
 	store->total_operations++;
 
-	SpinLockRelease(&store->mutex);
+	LWLockRelease(store->lock);
 
 	elog(DEBUG1, "pgraft_kv: Retrieved key '%s' (version %lld)", key, (long long)entry_version);
 
@@ -521,7 +528,7 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 		return PGRAFT_KV_REJECTED;
 	}
 	
-	SpinLockAcquire(&store->mutex);
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 	
 	entry_index = pgraft_kv_find_entry_index(key);
 	
@@ -541,10 +548,9 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	 * Advance only; see the matching comment in pgraft_kv_put().  A
 	 * replicated delete of a missing key has still been applied.
 	 */
-	if ((uint64) log_index > (uint64) store->last_applied_index)
-		store->last_applied_index = log_index;
+	pgraft_kv_advance_applied_locked(store, log_index);
 	
-	SpinLockRelease(&store->mutex);
+	LWLockRelease(store->lock);
 	
 	if (entry_index < 0)
 	{
@@ -576,27 +582,45 @@ pgraft_kv_exists(const char *key)
 	if (!store || !key)
 		return false;
 	
-	SpinLockAcquire(&store->mutex);
+	LWLockAcquire(store->lock, LW_SHARED);
 	exists = (pgraft_kv_find_entry_index(key) >= 0);
-	SpinLockRelease(&store->mutex);
+	LWLockRelease(store->lock);
 	
 	return exists;
 }
 
 /*
  * Get statistics
+ *
+ * Copies only the counters; the entries themselves are not needed and would
+ * mean copying more than a megabyte.
  */
 int
-pgraft_kv_get_stats(pgraft_kv_store_t *stats)
+pgraft_kv_get_stats(pgraft_kv_counters_t *stats)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int			i;
 	
 	if (!store || !stats)
 		return -1;
 	
-	SpinLockAcquire(&store->mutex);
-	memcpy(stats, store, sizeof(pgraft_kv_store_t));
-	SpinLockRelease(&store->mutex);
+	memset(stats, 0, sizeof(*stats));
+	
+	LWLockAcquire(store->lock, LW_SHARED);
+	stats->num_entries = store->num_entries;
+	stats->total_operations = store->total_operations;
+	stats->last_applied_index = store->last_applied_index;
+	stats->puts = store->puts;
+	stats->deletes = store->deletes;
+	stats->gets = store->gets;
+	for (i = 0; i < store->num_entries; i++)
+	{
+		if (store->entries[i].deleted)
+			stats->deleted_entries++;
+		else
+			stats->active_entries++;
+	}
+	LWLockRelease(store->lock);
 	
 	return 0;
 }
@@ -610,7 +634,7 @@ int
 pgraft_kv_save_to_disk(const char *path)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	pgraft_kv_store_t *snapshot;
+	pgraft_kv_entry_t *snapshot;
 	pgraft_kv_file_header hdr;
 	char		tmppath[MAXPGPATH];
 	char		dirpath[MAXPGPATH];
@@ -633,32 +657,31 @@ pgraft_kv_save_to_disk(const char *path)
 	LWLockAcquire(store->persist_lock, LW_EXCLUSIVE);
 
 	/*
-	 * Take a consistent snapshot of the store under the spinlock, then
-	 * release the lock BEFORE doing any blocking file I/O.
+	 * Take a consistent snapshot of the counters and of the entries in use
+	 * under the store lock, then release it before doing any file I/O.
 	 */
-	snapshot = (pgraft_kv_store_t *) palloc(sizeof(pgraft_kv_store_t));
-
-	SpinLockAcquire(&store->mutex);
-	memcpy(snapshot, store, sizeof(pgraft_kv_store_t));
-	SpinLockRelease(&store->mutex);
-
-	num_entries = snapshot->num_entries;
-	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) num_entries;
-
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.magic = PGRAFT_KV_FILE_MAGIC;
 	hdr.version = PGRAFT_KV_FILE_VERSION;
 	hdr.entry_size = sizeof(pgraft_kv_entry_t);
+
+	snapshot = palloc(sizeof(pgraft_kv_entry_t) * lengthof(store->entries));
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	num_entries = store->num_entries;
+	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) num_entries;
+	memcpy(snapshot, store->entries, entries_len);
 	hdr.num_entries = num_entries;
-	hdr.total_operations = snapshot->total_operations;
-	hdr.last_applied_index = snapshot->last_applied_index;
-	hdr.puts = snapshot->puts;
-	hdr.deletes = snapshot->deletes;
-	hdr.gets = snapshot->gets;
+	hdr.total_operations = store->total_operations;
+	hdr.last_applied_index = store->last_applied_index;
+	hdr.puts = store->puts;
+	hdr.deletes = store->deletes;
+	hdr.gets = store->gets;
+	LWLockRelease(store->lock);
 
 	INIT_CRC32C(crc);
 	COMP_CRC32C(crc, &hdr, sizeof(hdr));
-	COMP_CRC32C(crc, snapshot->entries, entries_len);
+	COMP_CRC32C(crc, snapshot, entries_len);
 	FIN_CRC32C(crc);
 
 	/* Create pgraft.data_dir if raft has not done so yet. */
@@ -679,7 +702,7 @@ pgraft_kv_save_to_disk(const char *path)
 	errno = 0;
 	if (write(fd, &hdr, sizeof(hdr)) != (ssize_t) sizeof(hdr) ||
 		(entries_len > 0 &&
-		 write(fd, snapshot->entries, entries_len) != (ssize_t) entries_len) ||
+		 write(fd, snapshot, entries_len) != (ssize_t) entries_len) ||
 		write(fd, &crc, sizeof(crc)) != (ssize_t) sizeof(crc))
 	{
 		if (errno == 0)
@@ -807,7 +830,7 @@ pgraft_kv_load_from_disk(const char *path)
 		return -1;
 	}
 
-	SpinLockAcquire(&store->mutex);
+	/* Only called at startup, before any other process can see the store. */
 	memset(store->entries, 0, sizeof(store->entries));
 	memcpy(store->entries, entries, entries_len);
 	store->num_entries = hdr.num_entries;
@@ -816,7 +839,7 @@ pgraft_kv_load_from_disk(const char *path)
 	store->puts = hdr.puts;
 	store->deletes = hdr.deletes;
 	store->gets = hdr.gets;
-	SpinLockRelease(&store->mutex);
+	pg_atomic_write_u64(&store->last_applied_atomic, (uint64) hdr.last_applied_index);
 
 	pfree(entries);
 
@@ -831,12 +854,16 @@ void
 pgraft_kv_list_keys(char *keys_json, size_t json_size)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int			rc;
 	
 	if (!store || !keys_json || json_size < 3)
 		return;
 	
 	/* Use json-c library to create JSON array of keys */
-	if (pgraft_json_create_key_list(store, keys_json, json_size) != 0) {
+	LWLockAcquire(store->lock, LW_SHARED);
+	rc = pgraft_json_create_key_list(store, keys_json, json_size);
+	LWLockRelease(store->lock);
+	if (rc != 0) {
 		elog(WARNING, "pgraft_kv: failed to create JSON key list");
 		strcpy(keys_json, "[]"); /* Fallback to empty array */
 	}
@@ -859,10 +886,10 @@ pgraft_kv_compact(void)
 	if (!store)
 		return;
 	
-	SpinLockAcquire(&store->mutex);
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 	removed = pgraft_kv_compact_locked(store);
 	remaining = store->num_entries;
-	SpinLockRelease(&store->mutex);
+	LWLockRelease(store->lock);
 	
 	/* Persist the compacted store */
 	if (removed > 0)
@@ -905,7 +932,7 @@ pgraft_kv_reset(void)
 	if (!store)
 		return;
 	
-	SpinLockAcquire(&store->mutex);
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 	
 	memset(store->entries, 0, sizeof(store->entries));
 	store->num_entries = 0;
@@ -914,8 +941,9 @@ pgraft_kv_reset(void)
 	store->puts = 0;
 	store->deletes = 0;
 	store->gets = 0;
+	pg_atomic_write_u64(&store->last_applied_atomic, 0);
 	
-	SpinLockRelease(&store->mutex);
+	LWLockRelease(store->lock);
 	
 	/* Persist the now empty store */
 	pgraft_kv_save_to_disk(pgraft_kv_persist_path());

@@ -815,7 +815,7 @@ pgraft_log_get_entry_sql(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_get_stats_table(PG_FUNCTION_ARGS)
 {
-    pgraft_log_state_t stats;
+    pgraft_log_stats_t stats;
     TupleDesc	tupdesc;
     Datum		values[8];
     bool		nulls[8];
@@ -855,7 +855,7 @@ pgraft_log_get_stats_table(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_get_replication_status_table(PG_FUNCTION_ARGS)
 {
-    pgraft_log_state_t stats;
+    pgraft_log_stats_t stats;
     TupleDesc	tupdesc;
     Datum		values[8];
     bool		nulls[8];
@@ -923,32 +923,58 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 
 	MemoryContextSwitchTo(oldcontext);
 
-	/* Get worker state */
+	/*
+	 * Copy what we report out of the status buffer under its lock, then
+	 * build the result without it.  Reading the ring unlocked raced with the
+	 * worker and with backends queueing commands.
+	 */
 	state = pgraft_worker_get_state();
-	if (state != NULL && state->status_count > 0)
 	{
-		int			position = 0;
+		typedef struct
+		{
+			int32		type;
+			int32		node_id;
+			int32		port;
+			char		address[sizeof(((pgraft_command_t *) 0)->address)];
+			char		log_data[sizeof(((pgraft_command_t *) 0)->log_data)];
+		} queue_row;
+		queue_row  *rows = palloc(sizeof(queue_row) * MAX_COMMANDS);
+		int			nrows;
 		int			i;
 
-		/* Iterate through status commands */
-		for (i = 0; i < state->status_count; i++)
+		SpinLockAcquire(&state->mutex);
+		nrows = state->status_count;
+		for (i = 0; i < nrows; i++)
 		{
-			int index = (state->status_head + i) % MAX_COMMANDS;
-			pgraft_command_t *cmd = &state->status_commands[index];
+			pgraft_command_t *cmd = &state->status_commands[(state->status_head + i) % MAX_COMMANDS];
+
+			rows[i].type = (int32) cmd->type;
+			rows[i].node_id = cmd->node_id;
+			rows[i].port = cmd->port;
+			memcpy(rows[i].address, cmd->address, sizeof(rows[i].address));
+			memcpy(rows[i].log_data, cmd->log_data, sizeof(rows[i].log_data));
+		}
+		SpinLockRelease(&state->mutex);
+
+		for (i = 0; i < nrows; i++)
+		{
 			Datum		values[6];
 			bool		nulls[6];
 
 			memset(nulls, 0, sizeof(nulls));
+			rows[i].address[sizeof(rows[i].address) - 1] = '\0';
+			rows[i].log_data[sizeof(rows[i].log_data) - 1] = '\0';
 
-			values[0] = Int32GetDatum(position++);
-			values[1] = Int32GetDatum((int32) cmd->type);
-			values[2] = Int32GetDatum(cmd->node_id);
-			values[3] = CStringGetTextDatum(cmd->address);
-			values[4] = Int32GetDatum(cmd->port);
-			values[5] = CStringGetTextDatum(cmd->log_data);
+			values[0] = Int32GetDatum(i);
+			values[1] = Int32GetDatum(rows[i].type);
+			values[2] = Int32GetDatum(rows[i].node_id);
+			values[3] = CStringGetTextDatum(rows[i].address);
+			values[4] = Int32GetDatum(rows[i].port);
+			values[5] = CStringGetTextDatum(rows[i].log_data);
 
 			tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 		}
+		pfree(rows);
 	}
 
 	/* Clean up and return the tuplestore */
