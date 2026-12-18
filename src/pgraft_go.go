@@ -105,6 +105,9 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1050,6 +1053,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	address := C.GoString(config.address)
 	port := int(config.port)
 	clusterID := C.GoString(config.cluster_id)
+	listenHost := C.GoString(config.listen_peer_host)
 	dataDir := C.GoString(config.data_dir)
 	nodeName := C.GoString(config.name)
 	electionTimeout := int(config.election_timeout)
@@ -1120,6 +1124,29 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		snapshotThreshold = defaultSnapshotThreshold
 		logWarning("pgraft.snapshot_count not set, using default snapshot interval of %d entries",
 			snapshotThreshold)
+	}
+
+	// Peers authenticate each other with a key derived from the cluster
+	// token, so there has to be one.
+	if clusterID == "" {
+		logError("pgraft.initial_cluster_token must be set: it authenticates the peers")
+		return -1
+	}
+	peerAuthKey = derivePeerAuthKey(clusterID)
+	peerListenHost = listenHost
+
+	// The TLS settings are accepted but not implemented.  Say so rather than
+	// let anyone believe peer traffic is encrypted.
+	for _, setting := range []struct{ name, value string }{
+		{"pgraft.peer_cert_file", C.GoString(config.peer_cert_file)},
+		{"pgraft.peer_key_file", C.GoString(config.peer_key_file)},
+		{"pgraft.peer_trusted_ca_file", C.GoString(config.peer_trusted_ca_file)},
+	} {
+		if setting.value != "" {
+			logWarning("%s is set but TLS is not implemented: peer traffic is "+
+				"authenticated with pgraft.initial_cluster_token but not encrypted", setting.name)
+			break
+		}
 	}
 
 	logInfo("==== LOADED %d cluster members from parsed configuration ====", len(clusterMembers))
@@ -2805,40 +2832,32 @@ func loadMembers() (map[uint64]string, error) {
 	return members, nil
 }
 
-// Start network server to accept incoming connections
-func startNetworkServer(address string, port int) {
-	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", address, port))
-	if err != nil {
-		logError("Failed to start network server on %s:%d: %v", address, port, err)
-		return
-	}
-	defer listener.Close()
-
-	logInfo("Network server listening on %s:%d", address, port)
+// startNetworkServer accepts peer connections until raft is stopped.
+func startNetworkServer(listener net.Listener) {
+	ctx, stop := raftCtx, stopChan
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-stop:
+		}
+		listener.Close()
+	}()
 
 	for {
-		select {
-		case <-raftCtx.Done():
-			logInfo("INFO - Network server shutting down")
-			return
-		case <-stopChan:
-			logInfo("INFO - Network server stopping")
-			return
-		default:
-			// Set a timeout for accepting connections
-			listener.(*net.TCPListener).SetDeadline(time.Now().Add(1 * time.Second))
-			conn, err := listener.Accept()
-			if err != nil {
-				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-					continue // Timeout is expected, continue listening
-				}
-				logWarning("Failed to accept connection: %v", err)
-				continue
+		conn, err := listener.Accept()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			default:
 			}
-
-			// Handle incoming connection in a goroutine
-			go handleIncomingConnection(conn)
+			logWarning("Failed to accept connection: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
+		go handleIncomingConnection(conn)
 	}
 }
 
@@ -2847,27 +2866,137 @@ func handleIncomingConnection(conn net.Conn) {
 	setPeerKeepAlive(conn)
 	remoteAddr := conn.RemoteAddr().String()
 
-	// The peer announces its node ID first.  It has to do so promptly.
-	conn.SetReadDeadline(time.Now().Add(peerFrameTimeout))
-	var nodeID uint32
-	if err := readUint32(conn, &nodeID); err != nil {
-		logWarning("Failed to read node ID from %s: %v", remoteAddr, err)
-		conn.Close()
-		return
-	}
-	id := uint64(nodeID)
-	if id == 0 || id == raftConfig.ID {
-		logWarning("rejecting connection from %s claiming node ID %d", remoteAddr, id)
+	conn.SetDeadline(time.Now().Add(peerFrameTimeout))
+	id, err := acceptHandshake(conn)
+	conn.SetDeadline(time.Time{})
+	if err != nil {
+		logWarning("rejecting peer connection from %s: %v", remoteAddr, err)
 		conn.Close()
 		return
 	}
 
-	debugLog("connection from node %d at %s", id, remoteAddr)
+	debugLog("authenticated connection from node %d at %s", id, remoteAddr)
 
 	// The peer dials only when it has no connection to us, so whatever we
 	// hold for it is stale: replace it.
 	registerConn(id, conn)
 	handleConnectionMessages(id, conn)
+}
+
+// Peer authentication.
+//
+// Every connection starts with a challenge-response handshake keyed by
+// pgraft.initial_cluster_token, in which each side proves that it knows the
+// token without sending it:
+//
+//	dialer   -> acceptor  magic, dialer ID, dialer nonce
+//	acceptor -> dialer    acceptor nonce, HMAC("accept", ids, nonces)
+//	dialer   -> acceptor  HMAC("dial", ids, nonces)
+//
+// The MACs cover both node IDs and both nonces, so a handshake cannot be
+// replayed, and the dialer also checks that it reached the node it meant to.
+// Once a connection is authenticated, every message on it must come from
+// the authenticated peer and be addressed to this node.
+const (
+	peerMagic     = "PGRF"
+	peerProtoVer  = 1
+	peerNonceSize = 16
+)
+
+var (
+	peerAuthKey    []byte
+	peerListenHost string
+)
+
+// derivePeerAuthKey turns the cluster token into the HMAC key.
+func derivePeerAuthKey(token string) []byte {
+	sum := sha256.Sum256([]byte("pgraft peer authentication\x00" + token))
+	return sum[:]
+}
+
+func peerMAC(role string, dialer, acceptor uint64, dialerNonce, acceptorNonce []byte) []byte {
+	mac := hmac.New(sha256.New, peerAuthKey)
+	mac.Write([]byte(role))
+	var ids [16]byte
+	binary.BigEndian.PutUint64(ids[:8], dialer)
+	binary.BigEndian.PutUint64(ids[8:], acceptor)
+	mac.Write(ids[:])
+	mac.Write(dialerNonce)
+	mac.Write(acceptorNonce)
+	return mac.Sum(nil)
+}
+
+func newNonce() ([]byte, error) {
+	nonce := make([]byte, peerNonceSize)
+	_, err := rand.Read(nonce)
+	return nonce, err
+}
+
+// dialHandshake authenticates a connection this node dialed to node peer.
+func dialHandshake(conn net.Conn, peer uint64) error {
+	self := raftConfig.ID
+	nonce, err := newNonce()
+	if err != nil {
+		return err
+	}
+
+	hello := make([]byte, 0, len(peerMagic)+1+8+peerNonceSize)
+	hello = append(hello, peerMagic...)
+	hello = append(hello, peerProtoVer)
+	hello = binary.BigEndian.AppendUint64(hello, self)
+	hello = append(hello, nonce...)
+	if _, err := conn.Write(hello); err != nil {
+		return err
+	}
+
+	reply := make([]byte, peerNonceSize+sha256.Size)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return err
+	}
+	theirNonce, theirMAC := reply[:peerNonceSize], reply[peerNonceSize:]
+	if !hmac.Equal(theirMAC, peerMAC("accept", self, peer, nonce, theirNonce)) {
+		return fmt.Errorf("node %d failed authentication (wrong node, or a different pgraft.initial_cluster_token)", peer)
+	}
+
+	_, err = conn.Write(peerMAC("dial", self, peer, nonce, theirNonce))
+	return err
+}
+
+// acceptHandshake authenticates an incoming connection and returns the ID of
+// the peer on the other end.
+func acceptHandshake(conn net.Conn) (uint64, error) {
+	self := raftConfig.ID
+
+	hello := make([]byte, len(peerMagic)+1+8+peerNonceSize)
+	if _, err := io.ReadFull(conn, hello); err != nil {
+		return 0, err
+	}
+	if string(hello[:len(peerMagic)]) != peerMagic || hello[len(peerMagic)] != peerProtoVer {
+		return 0, errors.New("not a pgraft peer, or an incompatible version")
+	}
+	peer := binary.BigEndian.Uint64(hello[len(peerMagic)+1:])
+	theirNonce := hello[len(peerMagic)+1+8:]
+	if peer == 0 || peer == self {
+		return 0, fmt.Errorf("invalid node ID %d", peer)
+	}
+
+	nonce, err := newNonce()
+	if err != nil {
+		return 0, err
+	}
+	reply := append(append([]byte(nil), nonce...), peerMAC("accept", peer, self, theirNonce, nonce)...)
+	if _, err := conn.Write(reply); err != nil {
+		return 0, err
+	}
+
+	proof := make([]byte, sha256.Size)
+	if _, err := io.ReadFull(conn, proof); err != nil {
+		return 0, err
+	}
+	if !hmac.Equal(proof, peerMAC("dial", peer, self, theirNonce, nonce)) {
+		return 0, fmt.Errorf("peer claiming to be node %d failed authentication", peer)
+	}
+	return peer, nil
 }
 
 // handleConnectionMessages reads frames from a peer connection until it fails.
@@ -2911,6 +3040,14 @@ func handleConnectionMessages(nodeID uint64, conn net.Conn) {
 		var msg raftpb.Message
 		if err := msg.Unmarshal(data); err != nil {
 			logWarning("malformed message from node %d, dropping connection: %v", nodeID, err)
+			return
+		}
+
+		// The connection is authenticated as nodeID, so that is the only
+		// sender a message on it may claim to be, and it has to be for us.
+		if msg.From != nodeID || msg.To != raftConfig.ID {
+			logWarning("message on node %d's connection claims to be from %d to %d, dropping connection",
+				nodeID, msg.From, msg.To)
 			return
 		}
 
@@ -3055,11 +3192,13 @@ func connectToPeer(nodeID uint64, peerAddr string) error {
 		return fmt.Errorf("failed to dial %s: %v", peerAddr, err)
 	}
 
-	// Send OUR node ID (not the target's ID) so the peer knows who we are
-	conn.SetWriteDeadline(time.Now().Add(peerWriteTimeout))
-	if err := writeUint32(conn, uint32(raftConfig.ID)); err != nil {
+	conn.SetDeadline(time.Now().Add(peerFrameTimeout))
+	err = dialHandshake(conn, nodeID)
+	conn.SetDeadline(time.Time{})
+	if err != nil {
 		conn.Close()
-		return fmt.Errorf("failed to send node ID: %v", err)
+		logWarning("cannot authenticate with node %d at %s: %v", nodeID, peerAddr, err)
+		return err
 	}
 
 	registerConn(nodeID, conn)
@@ -3759,19 +3898,26 @@ func pgraft_go_update_cluster_state(leaderID C.longlong, currentTerm C.longlong,
 	return 0
 }
 
+// pgraft_go_start_network_server starts accepting peer connections on the
+// host given in pgraft.listen_peer_urls.  The listener is opened before this
+// returns, so a port that is already taken is reported as a failure.
+//
 //export pgraft_go_start_network_server
 func pgraft_go_start_network_server(port C.int) C.int {
-	logInfo("pgraft_go_start_network_server called with port %d", int(port))
-
 	if atomic.LoadInt32(&running) == 0 {
-		logInfo("ERROR - Cannot start network server, Raft not initialized")
+		logError("cannot start the peer listener: raft is not running")
 		return -1
 	}
 
-	// Start the network server in a goroutine
-	go startNetworkServer("", int(port))
+	addr := net.JoinHostPort(peerListenHost, strconv.Itoa(int(port)))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		logError("cannot listen for peers on %s: %v", addr, err)
+		return -1
+	}
+	logInfo("listening for peers on %s", addr)
 
-	logInfo("Network server started successfully on port %d", int(port))
+	go startNetworkServer(listener)
 	return 0
 }
 
