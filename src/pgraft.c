@@ -31,6 +31,8 @@
 #include "utils/guc.h"
 #include "utils/ps_status.h"
 #include "utils/wait_event.h"
+#include "utils/timestamp.h"
+#include "utils/memutils.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -54,6 +56,7 @@ static int pgraft_log_append_system(const char *log_data, int log_index);
 static int pgraft_log_commit_system(int log_index);
 static int pgraft_log_apply_system(int log_index);
 static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
+static void pgraft_worker_apply_committed(void);
 /* Function declaration moved to header */
 
 /* Extension cleanup function */
@@ -499,6 +502,103 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 }
 
 /*
+ * Apply committed entries from the apply queue, in order.
+ *
+ * A replicated state machine must apply every committed entry, and in log
+ * order.  The worker used to log an entry that failed to apply and go on to
+ * the next one, so a failure local to this node (out of memory, a full disk
+ * while saving the key/value store) left it permanently different from the
+ * others while it kept applying later entries.
+ *
+ * Now the entry being applied is held here until it is done with.  An entry
+ * the apply code rejects (PGRAFT_APPLY_REJECTED: malformed, unknown operation,
+ * a key/value limit) is refused identically on every node and counts as done.
+ * Any other failure, including an ERROR, keeps the entry, and it is retried
+ * after a delay that grows to PGRAFT_APPLY_RETRY_MAX_MS; nothing later is
+ * applied meanwhile.  The worker keeps serving its latch in between, so a
+ * shutdown request is honoured while it waits.
+ */
+#define PGRAFT_APPLY_RETRY_MIN_MS	500
+#define PGRAFT_APPLY_RETRY_MAX_MS	30000
+
+static void
+pgraft_worker_apply_committed(void)
+{
+	static pgraft_apply_entry_t pending;
+	static bool have_pending = false;
+	static TimestampTz retry_at = 0;
+	static int	retry_delay_ms = 0;
+	static int	attempts = 0;
+	static MemoryContext apply_ctx = NULL;
+	MemoryContext loop_ctx = CurrentMemoryContext;
+
+	/* Per-attempt memory, reset after every attempt, failed or not. */
+	if (apply_ctx == NULL)
+		apply_ctx = AllocSetContextCreate(TopMemoryContext,
+										  "pgraft apply",
+										  ALLOCSET_DEFAULT_SIZES);
+
+	for (;;)
+	{
+		volatile int rc = PGRAFT_APPLY_RETRY;
+
+		if (!have_pending)
+		{
+			if (!pgraft_dequeue_apply_entry(&pending))
+				return;
+			have_pending = true;
+			attempts = 0;
+			retry_delay_ms = 0;
+			retry_at = 0;
+		}
+
+		if (retry_at != 0 && GetCurrentTimestamp() < retry_at)
+			return;				/* not yet time to try again */
+
+		attempts++;
+		MemoryContextSwitchTo(apply_ctx);
+		PG_TRY();
+		{
+			rc = pgraft_apply_entry_to_postgres(pending.raft_index,
+												pending.data,
+												pending.data_len);
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(loop_ctx);
+			EmitErrorReport();
+			FlushErrorState();
+			LWLockReleaseAll();
+			rc = PGRAFT_APPLY_RETRY;
+		}
+		PG_END_TRY();
+		MemoryContextSwitchTo(loop_ctx);
+		MemoryContextReset(apply_ctx);
+
+		if (rc != PGRAFT_APPLY_RETRY)
+		{
+			if (attempts > 1)
+				elog(LOG, "pgraft: raft entry " UINT64_FORMAT " %s after %d attempts",
+					 pending.raft_index,
+					 rc == PGRAFT_APPLY_REJECTED ? "rejected" : "applied",
+					 attempts);
+			have_pending = false;
+			continue;
+		}
+
+		retry_delay_ms = (retry_delay_ms == 0) ? PGRAFT_APPLY_RETRY_MIN_MS :
+			Min(retry_delay_ms * 2, PGRAFT_APPLY_RETRY_MAX_MS);
+		retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), retry_delay_ms);
+		ereport(WARNING,
+				(errmsg("pgraft: could not apply raft entry " UINT64_FORMAT ", retrying in %d ms",
+						pending.raft_index, retry_delay_ms),
+				 errdetail("No later entry is applied until this one is (attempt %d).",
+						   attempts)));
+		return;
+	}
+}
+
+/*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
  */
@@ -697,40 +797,14 @@ pgraft_main(Datum main_arg)
 		 * Apply committed Raft entries that the Go layer has replicated to
 		 * this node.  applyEntry() in the Go library enqueues every committed
 		 * EntryNormal via pgraft_enqueue_for_apply_from_go(); here we drain
-		 * that queue and apply each entry locally.  Each apply is wrapped in
-		 * PG_TRY so that a single malformed entry cannot abort (and thereby
-		 * restart) the whole background worker.
+		 * that queue and apply the entries, strictly in order.
 		 *
 		 * NOTE: this worker holds BGWORKER_SHMEM_ACCESS only (no database
 		 * connection), so only shared-memory key/value operations are applied
 		 * here.  SQL/DDL replication would additionally require
 		 * BackgroundWorkerInitializeConnection() and a transaction.
 		 */
-		{
-			pgraft_apply_entry_t apply_entry;
-			MemoryContext apply_loop_ctx = CurrentMemoryContext;
-
-			while (pgraft_dequeue_apply_entry(&apply_entry))
-			{
-				PG_TRY();
-				{
-					pgraft_apply_entry_to_postgres(apply_entry.raft_index,
-												   apply_entry.data,
-												   apply_entry.data_len);
-				}
-				PG_CATCH();
-				{
-					/* Recover and keep the worker alive; the entry is dropped
-					 * but the error is reported to the log. */
-					MemoryContextSwitchTo(apply_loop_ctx);
-					EmitErrorReport();
-					FlushErrorState();
-					elog(WARNING, "pgraft: error applying raft entry %lu, skipping",
-						 (unsigned long) apply_entry.raft_index);
-				}
-				PG_END_TRY();
-			}
-		}
+		pgraft_worker_apply_committed();
 
 		/*
 		 * Sleep on the latch rather than pg_usleep() so a shutdown request or
