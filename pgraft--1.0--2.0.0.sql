@@ -92,6 +92,22 @@ DROP TABLE IF EXISTS pgraft.kv;
 -- from its script, which made it one; release it so both paths agree.
 ALTER EXTENSION pgraft DROP SCHEMA pgraft;
 
+-- 1.0 was installed into whatever schema CREATE EXTENSION chose, usually
+-- public, and recorded that as the extension's schema.  A fresh 2.0.0
+-- install records pgraft, which is what pg_dump uses for WITH SCHEMA and
+-- what @extschema@ resolves to.  The extension is not relocatable, so
+-- ALTER EXTENSION SET SCHEMA is not available; record the schema directly,
+-- along with the extension's dependency on it, as CREATE EXTENSION would.
+UPDATE pg_catalog.pg_depend
+   SET refobjid = 'pgraft'::regnamespace
+ WHERE classid = 'pg_catalog.pg_extension'::regclass
+   AND objid = (SELECT oid FROM pg_catalog.pg_extension WHERE extname = 'pgraft')
+   AND refclassid = 'pg_catalog.pg_namespace'::regclass
+   AND deptype = 'n';
+UPDATE pg_catalog.pg_extension
+   SET extnamespace = 'pgraft'::regnamespace
+ WHERE extname = 'pgraft';
+
 -- ============================================================================
 -- Core Raft Functions
 -- ============================================================================
