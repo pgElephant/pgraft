@@ -262,23 +262,27 @@ leader=$(wait_leader 30 1 2 3) && pass "all three agree on node$leader again" \
 log "5. snapshot catch-up"
 lagger=$(others "$leader" | awk '{print $1}')
 stop_node "$lagger"
-# 1500 writes from ten sessions at once: enough for the leader to snapshot
-# and compact its log past everything the stopped node has.
+# 1600 writes from ten sessions at once, each overwriting its own 20 keys
+# eight times: enough log for the leader to snapshot and compact past
+# everything the stopped node has, while staying well inside the store's
+# 1000-key capacity.
 for w in 0 1 2 3 4 5 6 7 8 9; do
-    q "$leader" "SELECT count(*) FROM generate_series($((w * 150 + 1)), $((w * 150 + 150))) i
-                 WHERE pgraft.kv_put('snap_' || i, 'v' || i)" >/dev/null &
+    q "$leader" "SELECT count(*) FROM generate_series(1, 8) r, generate_series(1, 20) k
+                 WHERE pgraft.kv_put('snap_${w}_' || k, 'r' || r)" >/dev/null &
 done
 wait
 r=$(kv_count "$leader" snap_)
-[ "$r" = 1500 ] && pass "leader holds 1500 keys" || fail "leader holds $r keys"
+[ "$r" = 200 ] && pass "leader holds 200 keys" || fail "leader holds $r keys"
 grep -q "compacted log to" "$WORKDIR/node$leader.log" \
     && pass "leader compacted its log" || fail "leader never compacted its log"
 start_node "$lagger"
-wait_for 120 "node$lagger to hold 1500 keys" kv_count_is "$lagger" snap_ 1500 \
-    && pass "node$lagger caught up to 1500 keys" \
-    || fail "node$lagger holds $(kv_count "$lagger" snap_) of 1500 keys"
-kv_is "$lagger" snap_1500 v1500 && pass "node$lagger has the last value" \
-    || fail "node$lagger lacks the last value"
+wait_for 120 "node$lagger to hold the final values" kv_is "$lagger" snap_9_20 r8 \
+    && pass "node$lagger caught up" \
+    || fail "node$lagger did not catch up"
+r=$(q "$lagger" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k
+                 WHERE k LIKE 'snap_%' AND pgraft.kv_get(k) = 'r8'")
+[ "$r" = 200 ] && pass "node$lagger has all 200 final values" \
+    || fail "node$lagger has $r of 200 final values"
 
 # ---------------------------------------------------------------------------
 log "6. membership"
@@ -298,7 +302,7 @@ r=$(q "$leader" "SELECT pgraft.add_node($victim, '127.0.0.1', $(peerport "$victi
 [ "$r" = "t" ] && pass "add_node($victim) returned true" \
                || fail "add_node($victim) returned '$r'"
 start_node "$victim"
-wait_for 120 "node$victim to rejoin" kv_count_is "$victim" snap_ 1500 \
+wait_for 120 "node$victim to rejoin" kv_is "$victim" snap_9_20 r8 \
     && pass "node$victim rejoined and caught up" || fail "node$victim did not catch up"
 wait_for 30 "three members" members_are "$leader" 3 \
     && pass "leader lists three members" || fail "leader does not list three members"
@@ -313,8 +317,13 @@ create_node 4
 configure 4 new wrong-token 4 2 3
 start_node 4
 sleep 5
-if cat "$WORKDIR"/node[23].log | grep -q "rejecting peer connection.*failed authentication"; then
-    pass "nodes 2 and 3 rejected the impostor's handshake"
+# The handshake is mutual, so whichever side checks the other's proof first
+# drops the connection: usually the impostor, which logs that nodes 2 and 3
+# failed authentication.  Either way the connection never carries raft
+# traffic, which the membership and term checks below confirm.
+if cat "$WORKDIR"/node[234].log |
+        grep -E -q "failed authentication|rejecting peer connection"; then
+    pass "the handshake between the impostor and the cluster failed"
 else
     fail "no authentication failure logged for the impostor"
 fi
