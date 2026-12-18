@@ -2,5 +2,8 @@
 comment = 'PostgreSQL extension with etcd-io/raft integration for distributed consensus'
 default_version = '2.0.0'
 module_pathname = '$libdir/pgraft'
-relocatable = true
-superuser = false
+# Every object lives in the pgraft schema, which CREATE EXTENSION creates.
+schema = pgraft
+relocatable = false
+# The install script creates LANGUAGE C functions.
+superuser = true
