@@ -576,7 +576,7 @@ pgraft_json_create_key_list(pgraft_kv_store_t *store)
  */
 int
 pgraft_json_parse_state_file(const char *content, int64_t *leader_id,
-							 int32_t *term, int64_t *node_id,
+							 int64_t *term, int64_t *node_id,
 							 int64_t *updated_at, char **nodes_json)
 {
 	struct json_object *root;
@@ -608,7 +608,7 @@ pgraft_json_parse_state_file(const char *content, int64_t *leader_id,
 		json_object_is_type(obj, json_type_int))
 	{
 		if (term)
-			*term = (int32_t) json_object_get_int64(obj);
+			*term = json_object_get_int64(obj);
 		found++;
 	}
 	if (json_object_object_get_ex(root, "node_id", &obj) &&

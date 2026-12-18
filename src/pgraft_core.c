@@ -69,8 +69,8 @@ pgraft_core_init(int32_t node_id, const char *address, int32_t port)
 	SpinLockRelease(&cluster->mutex);
 	
 	elog(INFO, "pgraft: core initialized node %d at %s:%d", node_id, address, port);
-	elog(INFO, "pgraft: cluster state: term=%d, leader=%lld, state=%s",
-		 cluster->current_term, (long long)cluster->leader_id, cluster->state);
+	elog(INFO, "pgraft: cluster state: term=%lld, leader=%lld, state=%s",
+		 (long long) cluster->current_term, (long long)cluster->leader_id, cluster->state);
 	
 	return 0;
 }
@@ -197,8 +197,8 @@ pgraft_core_get_cluster_state(pgraft_cluster_t *cluster)
 	{
 		*cluster = *shm_cluster;
 		SpinLockRelease(&shm_cluster->mutex);
-		elog(DEBUG2, "pgraft: got cluster state from shared memory: leader=%lld, term=%d", 
-			 (long long)cluster->leader_id, cluster->current_term);
+		elog(DEBUG2, "pgraft: got cluster state from shared memory: leader=%lld, term=%lld",
+			 (long long)cluster->leader_id, (long long) cluster->current_term);
 	}
 	
 	return 0;
@@ -376,11 +376,11 @@ pgraft_core_get_leader_id(void)
 /*
  * Get current term
  */
-int32_t
+int64_t
 pgraft_core_get_current_term(void)
 {
 	pgraft_cluster_t *cluster;
-	int32_t		term;
+	int64_t		term;
 	
 	/* Get shared memory */
 	cluster = pgraft_core_get_shared_memory();

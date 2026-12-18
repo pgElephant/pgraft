@@ -36,7 +36,7 @@ char *pgraft_json_create_key_list(pgraft_kv_store_t *store);
 
 /* Parse the worker's cluster_state.json file */
 int pgraft_json_parse_state_file(const char *content, int64_t *leader_id,
-								 int32_t *term, int64_t *node_id,
+								 int64_t *term, int64_t *node_id,
 								 int64_t *updated_at, char **nodes_json);
 
 /* Parse log entry from JSON using json-c library */

@@ -49,7 +49,6 @@
 
 /* Function declarations */
 /* Forward declarations */
-static int pgraft_init_system(int node_id, const char *address, int port);
 static int pgraft_add_node_system(int node_id, const char *address, int port);
 static int pgraft_remove_node_system(int node_id);
 static int pgraft_log_append_system(const char *log_data, int log_index);
@@ -293,25 +292,6 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 {
 	switch (cmd->type)
 	{
-		case COMMAND_INIT:
-			if (pgraft_init_system(cmd->node_id, cmd->address, cmd->port) != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				strncpy(cmd->error_message, "Failed to initialize pgraft system", 
-						sizeof(cmd->error_message) - 1);
-			}
-			else
-			{
-				state->node_id = cmd->node_id;
-				strncpy(state->address, cmd->address, sizeof(state->address) - 1);
-				state->address[sizeof(state->address) - 1] = '\0';
-				state->port = cmd->port;
-				state->status = WORKER_STATUS_RUNNING;
-				cmd->status = COMMAND_STATUS_COMPLETED;
-			}
-			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
-			break;
-			
 		case COMMAND_ADD_NODE:
 			/*
 			 * pgraft_add_node_system returns once the configuration change has
@@ -1017,64 +997,11 @@ pgraft_worker_get_state(void)
 }
 
 /*
- * Initialize pgraft system
- */
-static int
-pgraft_init_system(int node_id, const char *address, int port)
-{
-	pgraft_go_init_func init_func;
-
-	if (pgraft_core_init(node_id, (char *)address, port) != 0)
-	{
-		elog(WARNING, "pgraft: failed to initialize core system");
-		return -1;
-	}
-	elog(LOG, "pgraft: core system initialized");
-
-	if (pgraft_go_load_library() != 0)
-	{
-		elog(WARNING, "pgraft: failed to load Go library");
-		return -1;
-	}
-	elog(LOG, "pgraft: go library loaded");
-
-	init_func = pgraft_go_get_init_func();
-	if (!init_func)
-	{
-		elog(WARNING, "pgraft: failed to get Go init function");
-		return -1;
-	}
-
-	if (init_func(node_id, (char *)address, port) != 0)
-	{
-		elog(WARNING, "pgraft: failed to initialize Go Raft library");
-		return -1;
-	}
-	elog(LOG, "pgraft: go raft library initialized");
-
-	if (pgraft_go_start() != 0)
-	{
-		elog(WARNING, "pgraft: failed to start Go Raft goroutines");
-		return -1;
-	}
-	elog(LOG, "pgraft: go raft goroutines started successfully");
-
-	if (pgraft_go_start_network_server(port) != 0)
-	{
-		elog(WARNING, "pgraft: failed to start network server");
-		return -1;
-	}
-	elog(LOG, "pgraft: network server started successfully");
-
-	return 0;
-}
-
-/*
  * Write cluster state to persistence file with nodes list
  * This allows replicas and other processes to read the state without accessing Go library
  */
 static void
-pgraft_write_state_to_file_with_nodes(int64_t leader_id, int32_t term, int64_t node_id, const char *nodes_json)
+pgraft_write_state_to_file_with_nodes(int64_t leader_id, int64_t term, int64_t node_id, const char *nodes_json)
 {
 	char filepath[MAXPGPATH];
 	char temppath[MAXPGPATH];
@@ -1100,7 +1027,7 @@ pgraft_write_state_to_file_with_nodes(int64_t leader_id, int32_t term, int64_t n
 	
 	fprintf(fp, "{\n");
 	fprintf(fp, "  \"leader_id\": %lld,\n", (long long)leader_id);
-	fprintf(fp, "  \"term\": %d,\n", term);
+	fprintf(fp, "  \"term\": %lld,\n", (long long) term);
 	fprintf(fp, "  \"node_id\": %lld,\n", (long long)node_id);
 	fprintf(fp, "  \"nodes\": %s,\n", nodes_json);
 	fprintf(fp, "  \"updated_at\": %ld\n", (long)time(NULL));
@@ -1121,7 +1048,7 @@ pgraft_write_state_to_file_with_nodes(int64_t leader_id, int32_t term, int64_t n
  * This allows replicas and other processes to read the state without accessing Go library
  */
 static void
-pgraft_write_state_to_file(int64_t leader_id, int32_t term, int64_t node_id)
+pgraft_write_state_to_file(int64_t leader_id, int64_t term, int64_t node_id)
 {
 	char filepath[MAXPGPATH];
 	char temppath[MAXPGPATH];
@@ -1147,7 +1074,7 @@ pgraft_write_state_to_file(int64_t leader_id, int32_t term, int64_t node_id)
 	
 	fprintf(fp, "{\n");
 	fprintf(fp, "  \"leader_id\": %lld,\n", (long long)leader_id);
-	fprintf(fp, "  \"term\": %d,\n", term);
+	fprintf(fp, "  \"term\": %lld,\n", (long long) term);
 	fprintf(fp, "  \"node_id\": %lld,\n", (long long)node_id);
 	fprintf(fp, "  \"updated_at\": %ld\n", (long)time(NULL));
 	fprintf(fp, "}\n");
@@ -1217,11 +1144,11 @@ pgraft_read_state_file(void)
  * that may have been gone for hours.
  */
 int
-pgraft_read_state_from_file(int64_t *leader_id, int32_t *term, int64_t *node_id)
+pgraft_read_state_from_file(int64_t *leader_id, int64_t *term, int64_t *node_id)
 {
 	char	   *content;
 	int64_t		file_leader = 0;
-	int32_t		file_term = 0;
+	int64_t		file_term = 0;
 	int64_t		file_node = 0;
 	int64_t		updated_at = 0;
 	int64_t		max_age;
@@ -1266,7 +1193,7 @@ pgraft_update_shared_memory_from_go(void)
 	pgraft_go_get_node_id_func get_node_id_func;
 	pgraft_worker_state_t *worker_state;
 	int64_t current_leader;
-	int32_t current_term;
+	int64_t current_term;
 	int64_t go_node_id;
 	char *nodes_json_for_file;
 
@@ -1386,8 +1313,8 @@ pgraft_update_shared_memory_from_go(void)
 	
 	SpinLockRelease(&shm_cluster->mutex);
 	
-	elog(DEBUG1, "pgraft: Updated shared memory from Go library - leader=%lld, term=%d, state=%s", 
-		 (long long)current_leader, current_term, shm_cluster->state);
+	elog(DEBUG1, "pgraft: Updated shared memory from Go library - leader=%lld, term=%lld, state=%s",
+		 (long long)current_leader, (long long) current_term, shm_cluster->state);
 	
 	/* Write state to persistence file for processes that can't access shared memory */
 	if (nodes_json_for_file)

@@ -19,7 +19,7 @@ typedef enum
 /* Command types for worker queue */
 typedef enum
 {
-	COMMAND_INIT = 1,
+	COMMAND_INIT = 1,			/* no longer queued; raft starts with the worker */
 	COMMAND_ADD_NODE = 2,
 	COMMAND_REMOVE_NODE = 3,
 	COMMAND_LOG_APPEND = 4,
@@ -169,7 +169,7 @@ typedef struct pgraft_cluster
 {
 	bool		initialized;	/* Whether the core system is initialized */
 	int32_t		node_id;
-	int32_t		current_term;
+	int64_t		current_term;
 	int64_t		leader_id;
 	char		state[32];		/* "leader", "follower", "candidate" */
 	int32_t		num_nodes;
@@ -194,7 +194,7 @@ int			pgraft_core_update_nodes(int32_t num_nodes, int32_t *node_ids, char **addr
 										 int32_t *ports);
 bool		pgraft_core_is_leader(void);
 int64_t		pgraft_core_get_leader_id(void);
-int32_t		pgraft_core_get_current_term(void);
+int64_t		pgraft_core_get_current_term(void);
 void		pgraft_core_cleanup(void);
 
 /* Shared memory functions */
