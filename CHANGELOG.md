@@ -34,5 +34,5 @@ version.
 - Comprehensive error handling and logging
 - Production-ready quality and testing
 
-[Unreleased]: https://github.com/pgElephant/pgraft/compare/v1.0.0...HEAD
-[1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0.0
+[Unreleased]: https://github.com/pgElephant/pgraft/compare/v1.0...HEAD
+[1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0
