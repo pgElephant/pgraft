@@ -10,6 +10,7 @@
 
 #include "postgres.h"
 #include "miscadmin.h"
+#include "storage/ipc.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
 
@@ -432,12 +433,37 @@ pgraft_go_init_with_config(pgraft_go_config_t *config)
 }
 
 /*
+ * Stop raft as the process exits.
+ *
+ * Runs from before_shmem_exit, on the process's main thread, so raft's node
+ * is stopped, the peer connections are closed and its storage is made durable
+ * before the process goes away instead of being cut off mid-write.
+ */
+static void
+pgraft_go_shutdown(int code, Datum arg)
+{
+	pgraft_go_cleanup_func cleanup;
+
+	(void) code;
+	(void) arg;
+
+	if (go_lib_handle == NULL)
+		return;
+
+	cleanup = (pgraft_go_cleanup_func) dlsym(go_lib_handle, "cleanup_pgraft");
+	if (cleanup != NULL)
+		cleanup();
+}
+
+/*
  * Start the Go library
  */
 int
 pgraft_go_start(void)
 {
+	static bool shutdown_registered = false;
 	pgraft_go_start_func start_func;
+	int			result;
 	
 	if (!pgraft_go_is_loaded()) {
 		elog(ERROR, "pgraft: go library not loaded");
@@ -450,7 +476,16 @@ pgraft_go_start(void)
 		return -1;
 	}
 	
-	return start_func();
+	result = start_func();
+
+	/* Once raft runs in this process, make sure it is stopped on exit. */
+	if (result == 0 && !shutdown_registered)
+	{
+		before_shmem_exit(pgraft_go_shutdown, (Datum) 0);
+		shutdown_registered = true;
+	}
+
+	return result;
 }
 
 /*
