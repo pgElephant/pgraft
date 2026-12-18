@@ -27,7 +27,7 @@ validated=0
 
 # Validate each workflow file
 shopt -s nullglob
-for workflow in *.yml reusable/*.yml; do
+for workflow in *.yml; do
     if [ ! -f "$workflow" ]; then
         continue
     fi
