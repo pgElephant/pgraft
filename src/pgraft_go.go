@@ -1017,10 +1017,13 @@ var (
 )
 
 //export pgraft_go_init_config
-func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
+func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
+	// A panic must not cross into C, and it must not be reported as
+	// success either: the caller would carry on with no raft node.
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_init_config: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -1146,6 +1149,15 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 		logInfo("WARNING - heartbeat_interval too small, using minimum 1 tick (100ms)")
 	}
 
+	// raft panics on a configuration it does not accept.  Check what we can
+	// up front so the operator gets an error that names the setting.
+	if electionTick <= heartbeatTick {
+		logError("pgraft.heartbeat_interval (%d ms, %d ticks) must be less than "+
+			"pgraft.election_timeout (%d ms, %d ticks); raft cannot start",
+			heartbeatInterval, heartbeatTick, electionTimeout, electionTick)
+		return -1
+	}
+
 	logInfo("raft timing: electiontick=%d, heartbeatTick=%d (tick interval=%dms)",
 		electionTick, heartbeatTick, tickIntervalMs)
 
@@ -1226,8 +1238,9 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	// the C layer is the authority for how far we actually got.
 	startApplied := recoverAppliedIndex()
 
-	if startApplied > hardState.Commit && hardState.Commit > 0 {
-		// Never claim to have applied more than is committed.
+	if startApplied > hardState.Commit {
+		// Never claim to have applied more than is committed: raft panics
+		// if Applied is beyond its commit index.
 		startApplied = hardState.Commit
 	}
 
@@ -1243,6 +1256,25 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 		logInfo("no snapshot to recover the configuration from; replaying the log "+
 			"from the start instead of resuming at applied index %d", startApplied)
 		startApplied = 0
+	}
+
+	// raft also panics if Applied is below the start of the log it holds:
+	// the entries in between are gone from the log, so they can neither be
+	// skipped nor redelivered.  That means the local state machine is
+	// missing entries that this node can no longer recover by itself.
+	if startApplied > 0 {
+		firstIndex, err := raftStorage.FirstIndex()
+		if err != nil {
+			logError("cannot read the first raft log index: %v", err)
+			return -1
+		}
+		if startApplied < firstIndex-1 {
+			logError("the local state machine has applied up to index %d, but the "+
+				"raft log only goes back to index %d; the entries in between are "+
+				"no longer available, so this node cannot be restarted from its "+
+				"own state", startApplied, firstIndex)
+			return -1
+		}
 	}
 
 	atomic.StoreUint64(&appliedIndex, startApplied)
@@ -1267,21 +1299,24 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
 
 	var peers []raft.Peer
-	if isRestart {
-		// This is a restart - use RestartNode with existing state
-		logInfo("node %d restarting from persistent state (term=%d, commit=%d)",
-			thisNodeRaftID, hardState.Term, hardState.Commit)
-		raftNode = raft.RestartNode(raftConfig)
-		logInfo("node %d ('%s') restarted as follower, will rejoin cluster", thisNodeRaftID, nodeName)
-	} else {
-		// This is a new node - create peers from all cluster members
+	if !isRestart {
 		for peerID := range nodes {
 			peers = append(peers, raft.Peer{ID: peerID})
 		}
+	}
 
-		logInfo("node %d ('%s') starting with %d peers from initial_cluster", thisNodeRaftID, nodeName, len(peers))
-		raftNode = raft.StartNode(raftConfig, peers)
-		logInfo("node %d initialized with %d cluster members", thisNodeRaftID, len(clusterMembers))
+	node, err := startRaftNode(raftConfig, isRestart, peers)
+	if err != nil {
+		logError("cannot start raft node %d: %v", thisNodeRaftID, err)
+		return -1
+	}
+	raftNode = node
+	if isRestart {
+		logInfo("node %d ('%s') restarted from persistent state (term=%d, commit=%d)",
+			thisNodeRaftID, nodeName, hardState.Term, hardState.Commit)
+	} else {
+		logInfo("node %d ('%s') started with %d peers from initial_cluster",
+			thisNodeRaftID, nodeName, len(peers))
 	}
 
 	// Verify raftNode was created successfully
@@ -1310,6 +1345,23 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	logInfo("Node %d initialized successfully with etcd-style configuration (cluster: %s)", nodeID, clusterID)
 
 	return 0
+}
+
+// startRaftNode starts or restarts the raft node.  raft reports a
+// configuration it cannot use by panicking; turn that into an error so that
+// initialization fails instead of carrying on without a node.
+func startRaftNode(cfg *raft.Config, restart bool, peers []raft.Peer) (node raft.Node, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			node = nil
+			err = fmt.Errorf("raft rejected the configuration: %v", r)
+		}
+	}()
+
+	if restart {
+		return raft.RestartNode(cfg), nil
+	}
+	return raft.StartNode(cfg, peers), nil
 }
 
 // Helper function to establish initial connections to all peers
@@ -1358,10 +1410,11 @@ func pgraft_go_connect_to_peers() C.int {
 }
 
 //export pgraft_go_init
-func pgraft_go_init(nodeID C.int, address *C.char, port C.int) C.int {
+func pgraft_go_init(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_init: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -1425,15 +1478,16 @@ func pgraft_go_init(nodeID C.int, address *C.char, port C.int) C.int {
 		// This is a restart - use RestartNode with existing state
 		logInfo("node %d restarting from persistent state (term=%d, commit=%d)",
 			nodeID, hardState.Term, hardState.Commit)
-		raftNode = raft.RestartNode(raftConfig)
-		logInfo("Node %d restarted as follower, will rejoin cluster", nodeID)
 	} else {
 		// This is a new node - start as single-node cluster
 		peers = []raft.Peer{{ID: uint64(nodeID)}}
-		logInfo("Node %d starting as new single-node cluster, peers will be added via cluster management", nodeID)
-		raftNode = raft.StartNode(raftConfig, peers)
-		logInfo("Node %d initialized as new node, waiting for cluster management to add peers", nodeID)
 	}
+	node, err := startRaftNode(raftConfig, isRestart, peers)
+	if err != nil {
+		logError("cannot start raft node %d: %v", nodeID, err)
+		return -1
+	}
+	raftNode = node
 
 	// Verify raftNode was created successfully
 	if raftNode == nil {
@@ -1503,10 +1557,11 @@ func pgraft_go_start_background() C.int {
 }
 
 //export pgraft_go_add_peer
-func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) C.int {
+func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_add_peer: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -1591,13 +1646,14 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) C.int {
 }
 
 //export pgraft_go_remove_peer
-func pgraft_go_remove_peer(nodeID C.int) C.int {
+func pgraft_go_remove_peer(nodeID C.int) (rc C.int) {
 	// A panic here would propagate out through cgo and take down the
 	// PostgreSQL background worker process, so recover like the other
-	// exported entry points do.
+	// exported entry points do, and report it as a failure.
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_remove_peer: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -1673,10 +1729,11 @@ func pgraft_go_get_state() *C.char {
 }
 
 //export pgraft_go_get_leader
-func pgraft_go_get_leader() C.int64_t {
+func pgraft_go_get_leader() (rc C.int64_t) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_get_leader: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -1704,10 +1761,11 @@ func pgraft_go_get_leader() C.int64_t {
 }
 
 //export pgraft_go_get_term
-func pgraft_go_get_term() C.int32_t {
+func pgraft_go_get_term() (rc C.int32_t) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_get_term: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -1738,10 +1796,11 @@ func pgraft_go_is_initialized() C.int {
 }
 
 //export pgraft_go_is_leader
-func pgraft_go_is_leader() C.int {
+func pgraft_go_is_leader() (rc C.int) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_is_leader: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -2084,13 +2143,14 @@ func persistReadyUntilDurable(rd raft.Ready) bool {
 }
 
 // Process Ready messages: persist, send, apply, advance
+//
+// A panic in here is deliberately not recovered.  It used to be, and the
+// function then returned without calling Advance(), after which raft hands
+// out no further Ready: the node stayed up but never again sent, persisted or
+// applied anything.  A panic means raft or our storage is in a state we do
+// not understand, so the process has to go down and be restarted from its
+// durable state.
 func processReady(rd raft.Ready) {
-	// Safety: recover from any panics to prevent crashing the processing loop
-	defer func() {
-		if r := recover(); r != nil {
-			logError("panic in processReady: %v", r)
-		}
-	}()
 
 	// No mutex needed - only called from raftProcessingLoop goroutine
 
