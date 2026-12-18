@@ -293,11 +293,13 @@ CREATE EXTENSION pgraft;
 
 ### Solution
 
-1. **Verify extension files are installed:**
+1. **Verify extension files are installed** (by `make install`, which
+puts the libraries in `pg_config --pkglibdir`; use `.so` instead of
+`.dylib` on Linux):
 ```bash
 # Check library files
-ls -l $(pg_config --libdir)/pgraft*.dylib
-ls -l $(pg_config --libdir)/pgraft_go.dylib
+ls -l $(pg_config --pkglibdir)/pgraft*.dylib
+ls -l $(pg_config --pkglibdir)/pgraft_go.dylib
 
 # Check SQL files
 ls -l $(pg_config --sharedir)/extension/pgraft*
@@ -305,13 +307,13 @@ ls -l $(pg_config --sharedir)/extension/pgraft*
 
 2. **Check file permissions:**
 ```bash
-chmod 755 $(pg_config --libdir)/pgraft*.dylib
+chmod 755 $(pg_config --pkglibdir)/pgraft*.dylib
 ```
 
 3. **Verify architecture compatibility:**
 ```bash
 # Check if library is for correct architecture
-file $(pg_config --libdir)/pgraft.dylib
+file $(pg_config --pkglibdir)/pgraft.dylib
 
 # Should match your system architecture
 uname -m
@@ -320,10 +322,10 @@ uname -m
 4. **Check for missing dependencies:**
 ```bash
 # macOS
-otool -L $(pg_config --libdir)/pgraft.dylib
+otool -L $(pg_config --pkglibdir)/pgraft.dylib
 
 # Linux
-ldd $(pg_config --libdir)/pgraft.so
+ldd $(pg_config --pkglibdir)/pgraft.so
 ```
 
 ---

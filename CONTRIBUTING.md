@@ -70,13 +70,14 @@ git clone https://github.com/pgElephant/pgraft.git
 cd pgraft
 
 # Build the extension
-make
-
-# Run tests
-make test
+make PG_CONFIG=/path/to/pg_config
 
 # Install (requires sudo)
-sudo make install
+sudo make install PG_CONFIG=/path/to/pg_config
+
+# Run the SQL regression tests against a running server that has
+# pgraft preloaded (shared_preload_libraries = 'pgraft')
+make installcheck PG_CONFIG=/path/to/pg_config
 ```
 
 ## Testing
@@ -86,10 +87,10 @@ All contributions must include appropriate tests:
 - Integration tests for complex features
 - Test coverage should not decrease
 
-Run tests with:
-```bash
-make test
-```
+SQL regression tests are listed in the Makefile's `REGRESS` variable and
+run with `make installcheck` against a running server with pgraft
+preloaded. Changes to cluster behaviour also need testing on a real
+multi-node cluster; see docs/development/testing.md.
 
 ## Documentation
 

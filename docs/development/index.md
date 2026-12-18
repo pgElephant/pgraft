@@ -36,17 +36,14 @@ git clone https://github.com/pgelephant/pgraft.git
 cd pgraft
 
 # Build
-make clean && make
+make clean && make PG_CONFIG=/path/to/pg_config
 
-# Install
-make install
-
-# Test
-cd examples
-./run.sh --destroy
-./run.sh --init
-./run.sh --status
+# Install (into pg_config --pkglibdir and --sharedir)
+sudo make install PG_CONFIG=/path/to/pg_config
 ```
+
+Then start a server with `shared_preload_libraries = 'pgraft'` and test
+as described in [Testing](testing.md).
 
 ### Development Environment
 
@@ -54,7 +51,8 @@ cd examples
 - PostgreSQL 14 – 18 with development headers
 - Go 1.23+
 - GCC or Clang
-- Make
+- Make and pkg-config
+- json-c development files
 
 **Recommended Tools:**
 - Git
@@ -86,11 +84,13 @@ pgraft/
 │   ├── pgraft_state.h
 │   ├── pgraft_log.h
 │   └── pgraft_kv.h
-├── examples/              # Test harness
+├── scripts/               # Docker cluster script and checks
+├── packaging/             # Debian and RPM packaging
 ├── docs/                  # Documentation
-├── Makefile              # Build system
-├── pgraft.control        # Extension control file
-└── pgraft--1.0.sql       # SQL definitions
+├── Makefile               # Build system (PGXS)
+├── pgraft.control         # Extension control file
+├── pgraft--2.0.0.sql      # SQL definitions
+└── pgraft--1.0--2.0.0.sql # Upgrade script from 1.0
 ```
 
 ### Component Layers
@@ -137,11 +137,7 @@ make 2>&1 | grep -i warning
 ### 3. Install
 
 ```bash
-make install
-
-# Or manual install
-cp pgraft.dylib /usr/local/pgsql.17/lib/
-cp src/pgraft_go.dylib /usr/local/pgsql.17/lib/
+sudo make install PG_CONFIG=/path/to/pg_config
 ```
 
 ### 4. Test
@@ -150,9 +146,8 @@ cp src/pgraft_go.dylib /usr/local/pgsql.17/lib/
 # Restart PostgreSQL
 pg_ctl restart -D /path/to/data
 
-# Run tests
-cd examples
-./run.sh --destroy && ./run.sh --init
+# Run the checks in the Testing guide
+psql -c "SELECT pgraft.get_worker_state();"
 ```
 
 ### 5. Debug
@@ -213,38 +208,11 @@ func ProcessRaftMessage(msg raftpb.Message) error {
 
 ## Testing Guidelines
 
-### Unit Tests
-
-Write tests for new functionality:
-
-```sql
--- Test new feature
-SELECT new_function() = expected_result;
-```
-
-### Integration Tests
-
-Test with the test harness:
-
-```bash
-cd examples
-./run.sh --destroy
-./run.sh --init
-# Test your feature
-```
-
-### Regression Tests
-
-Ensure existing functionality still works:
-
-```bash
-# Run full test suite
-cd examples
-./run.sh --destroy
-./run.sh --init
-./run.sh --status
-# Check all nodes are healthy
-```
+See [Testing](testing.md). In short: CI builds pgraft against
+PostgreSQL 14 to 18 and smoke-tests the extension; `make installcheck`
+runs the SQL regression tests listed in the Makefile against a running
+server with pgraft preloaded; and cluster behaviour (elections,
+failover, partitions) is tested by hand on a multi-node setup.
 
 ## Debugging Tools
 

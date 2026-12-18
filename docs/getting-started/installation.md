@@ -1,33 +1,39 @@
 
 # Installation
 
-This guide will walk you through installing **pgraft**. All steps and troubleshooting are up to date for the latest release.
+This page describes how to build and install **pgraft** from source.
 
 ## Prerequisites
 
-Before installing pgraft, ensure you have the following:
-
-- **PostgreSQL**: Version 17.6 or higher
-- **Go**: Version 1.21 or higher
-- **GCC**: C compiler
-- **PostgreSQL development headers**
+- **PostgreSQL** 14, 15, 16, 17 or 18, with its server development
+  files (`pg_config` and the server headers)
+- **Go** 1.23 or later, with cgo enabled
+- A C compiler, `make` and `pkg-config`
+- **json-c** development files
 
 ### System-Specific Prerequisites
 
+The examples install PostgreSQL 17; substitute your major version.
+
 === "Ubuntu/Debian"
     ```bash
-    sudo apt-get update
-    sudo apt-get install postgresql-17 postgresql-server-dev-17 golang-go build-essential
+    # PostgreSQL from the PGDG apt repository (apt.postgresql.org)
+    sudo apt-get install postgresql-17 postgresql-server-dev-17 \
+        build-essential libjson-c-dev pkg-config
     ```
+    Install Go 1.23 or later from <https://go.dev/dl/> if your
+    distribution's `golang-go` package is older.
 
-=== "CentOS/RHEL"
+=== "Rocky/RHEL"
     ```bash
-    sudo yum install postgresql17 postgresql17-devel golang gcc make
+    # PostgreSQL from the PGDG yum repository
+    sudo dnf install postgresql17-server postgresql17-devel \
+        gcc make redhat-rpm-config json-c-devel pkg-config golang
     ```
 
 === "macOS"
     ```bash
-    brew install postgresql@17 go
+    brew install postgresql@17 go json-c pkg-config
     ```
 
 ## Build from Source
@@ -41,47 +47,65 @@ cd pgraft
 
 ### 2. Build the Extension
 
+Point `PG_CONFIG` at the `pg_config` of the PostgreSQL installation you
+are building for. If the right `pg_config` is first in your `PATH`, you
+can leave it out.
+
 ```bash
-make clean
-make
+make PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
 ```
 
-!!! tip "Check for Errors"
-    You can verify the build completed without errors:
-    ```bash
-    make 2>&1 | grep -i error
-    make 2>&1 | grep -i warning
-    ```
+The build compiles the C extension (`pgraft.so`, or `pgraft.dylib` on
+macOS) and the Go raft library (`src/pgraft_go.so` or
+`src/pgraft_go.dylib`). The Go build uses the module versions pinned in
+`src/go.mod` and `src/go.sum` and does not modify them. It downloads the
+modules unless they are already in the Go module cache; to build
+without network access, run `cd src && go mod download` beforehand on a
+machine that has it.
 
 ### 3. Install the Extension
 
 ```bash
-# Manual installation
-cp pgraft.dylib /usr/local/pgsql.17/lib/
-cp src/pgraft_go.dylib /usr/local/pgsql.17/lib/
-cp pgraft.control /usr/local/pgsql.17/share/extension/
-cp pgraft--1.0.sql /usr/local/pgsql.17/share/extension/
+sudo make install PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
 ```
 
-!!! warning "Path Configuration"
-    Adjust the paths above based on your PostgreSQL installation location. Common paths:
-    - macOS (Homebrew): `/usr/local/opt/postgresql@17/`
-    - Linux: `/usr/lib/postgresql/17/`
-    - Custom: Use `pg_config --libdir` and `pg_config --sharedir`
+`make install` puts both libraries in PostgreSQL's package library
+directory (`pg_config --pkglibdir`) and the control file and SQL
+scripts in `$(pg_config --sharedir)/extension`. Do not copy files by
+hand: pgraft looks for the Go library in the package library directory.
 
 ## Verify Installation
 
-After installation, verify that pgraft is properly installed:
-
 ```bash
-# Check that the extension files exist
-ls -l $(pg_config --libdir)/pgraft*.dylib
-ls -l $(pg_config --sharedir)/extension/pgraft*
+PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
+ls -l $($PG_CONFIG --pkglibdir)/pgraft*
+ls -l $($PG_CONFIG --sharedir)/extension/pgraft*
 ```
 
-## Next Steps
+You should see `pgraft.so` and `pgraft_go.so` (`.dylib` on macOS),
+`pgraft.control`, and the `pgraft--*.sql` scripts.
 
-Now that pgraft is installed, you can:
+## Load the Extension
+
+pgraft must be loaded when the server starts. Add it to
+`shared_preload_libraries` in `postgresql.conf` (this is mandatory) and
+restart PostgreSQL:
+
+```ini
+shared_preload_libraries = 'pgraft'
+```
+
+Then, as a superuser, create the extension in the database you will use
+to manage the cluster:
+
+```sql
+CREATE EXTENSION pgraft;
+```
+
+pgraft also needs its own configuration before it can form a cluster;
+the [Quick Start](quick-start.md) shows a complete working setup.
+
+## Next Steps
 
 - [Set up your first cluster](quick-start.md)
 - [Learn about configuration options](../user-guide/configuration.md)
@@ -91,30 +115,23 @@ Now that pgraft is installed, you can:
 
 ### PostgreSQL Development Headers Not Found
 
-If you get errors about missing PostgreSQL headers during build:
+Install the server development package for your PostgreSQL version
+(`postgresql-server-dev-17` on Debian and Ubuntu, `postgresql17-devel`
+on Rocky and RHEL), and make sure `PG_CONFIG` points at that version's
+`pg_config`.
+
+### Go Not Found or Too Old
 
 ```bash
-# Ubuntu/Debian
-sudo apt-get install postgresql-server-dev-17
-
-# CentOS/RHEL
-sudo yum install postgresql17-devel
+go version  # Must report go1.23 or later
 ```
 
-### Go Not Found
+### json-c Not Found
 
-Ensure Go is installed and in your PATH:
-
-```bash
-go version  # Should show Go 1.23 or higher
-```
+Install `libjson-c-dev` (Debian/Ubuntu), `json-c-devel` (Rocky/RHEL) or
+`json-c` (Homebrew), together with `pkg-config`.
 
 ### Permission Denied
 
-If you get permission errors during installation:
-
-```bash
-# Use sudo for copying to system directories
-sudo cp pgraft.dylib /usr/local/pgsql.17/lib/
-```
-
+`make install` writes to PostgreSQL's installation directories; run it
+with `sudo` (or as the user that owns them).
