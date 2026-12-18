@@ -305,14 +305,9 @@ pgraft_kv_exists_sql(PG_FUNCTION_ARGS)
 Datum
 pgraft_kv_list_keys_sql(PG_FUNCTION_ARGS)
 {
-	char keys_json[8192];
-	
 	elog(DEBUG1, "pgraft_kv: LIST_KEYS operation");
 	
-	/* Get keys as JSON */
-	pgraft_kv_list_keys(keys_json, sizeof(keys_json));
-	
-	PG_RETURN_TEXT_P(cstring_to_text(keys_json));
+	PG_RETURN_TEXT_P(cstring_to_text(pgraft_kv_list_keys()));
 }
 
 /*

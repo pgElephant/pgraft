@@ -848,25 +848,26 @@ pgraft_kv_load_from_disk(const char *path)
 }
 
 /*
- * List all keys as JSON
+ * List all keys as a JSON array (palloc'd)
  */
-void
-pgraft_kv_list_keys(char *keys_json, size_t json_size)
+char *
+pgraft_kv_list_keys(void)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	int			rc;
+	char	   *keys_json;
 	
-	if (!store || !keys_json || json_size < 3)
-		return;
+	if (!store)
+		return pstrdup("[]");
 	
-	/* Use json-c library to create JSON array of keys */
 	LWLockAcquire(store->lock, LW_SHARED);
-	rc = pgraft_json_create_key_list(store, keys_json, json_size);
+	keys_json = pgraft_json_create_key_list(store);
 	LWLockRelease(store->lock);
-	if (rc != 0) {
-		elog(WARNING, "pgraft_kv: failed to create JSON key list");
-		strcpy(keys_json, "[]"); /* Fallback to empty array */
-	}
+	
+	if (keys_json == NULL)
+		ereport(ERROR,
+				(errmsg("pgraft_kv: failed to create JSON key list")));
+	
+	return keys_json;
 }
 
 /*

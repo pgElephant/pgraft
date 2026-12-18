@@ -28,6 +28,7 @@
 #include "../include/pgraft_state.h"
 #include "../include/pgraft_log.h"
 #include "../include/pgraft_guc.h"
+#include "../include/pgraft_json.h"
 
 /* Function info macros for core functions */
 PG_FUNCTION_INFO_V1(pgraft_init);
@@ -532,19 +533,14 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 		bool		nulls[4];
 		HeapTuple	tuple;
 		
-		/* Extract host and port from address "host:port" */
-		char *address_copy = pstrdup(node->address);
-		char *colon = strchr(address_copy, ':');
-		int port = 0;
-		if (colon)
-		{
-			*colon = '\0';
-			port = atoi(colon + 1);
-		}
-		
+		/*
+		 * The node list parser has already split "host:port" into address
+		 * and port.  Splitting the address again at its first colon threw
+		 * the port away (always 0) and cut IPv6 addresses short.
+		 */
 		values[0] = Int32GetDatum(node->id);
-		values[1] = CStringGetTextDatum(address_copy);
-		values[2] = Int32GetDatum(port);
+		values[1] = CStringGetTextDatum(node->address);
+		values[2] = Int32GetDatum(node->port);
 		values[3] = BoolGetDatum(cluster_state.leader_id == (int64_t)node->id);
 		
 		memset(nulls, 0, sizeof(nulls));
@@ -552,8 +548,6 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 		tuple = heap_form_tuple(tupdesc, values, nulls);
 		tuplestore_puttuple(tupstore, tuple);
 		heap_freetuple(tuple);
-		
-		pfree(address_copy);
 	}
 	
 	/* clean up and return the tuplestore */
@@ -1058,66 +1052,31 @@ pgraft_replicate_entry_func(PG_FUNCTION_ARGS)
 Datum
 pgraft_get_nodes_from_raft(PG_FUNCTION_ARGS)
 {
-	char *result = NULL;
-	text *result_text;
-	FILE *fp;
-	char filepath[MAXPGPATH];
-	char line[4096];
-	const char *data_dir;
-	char *nodes_start = NULL;
-	
-	/* Read nodes list from persistence file (written by background worker) */
-	/* This allows SQL functions to access the data without calling Go directly */
-	
-	data_dir = GetConfigOption("pgraft.data_dir", false, false);
-	if (!data_dir)
-		data_dir = "pgraft-data";
-	
-	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
-	
-	fp = fopen(filepath, "r");
-	if (!fp)
+	char	   *content;
+	char	   *nodes = NULL;
+
+	/*
+	 * Read the nodes list from the state file written by the background
+	 * worker, so SQL functions never call into the Go library.  The file is
+	 * read in full and parsed as JSON: reading it line by line into a 4096-
+	 * byte buffer cut a long nodes line in the middle of the array and
+	 * returned invalid JSON.
+	 */
+	content = pgraft_read_state_file();
+	if (content == NULL)
 	{
-		elog(DEBUG1, "pgraft_get_nodes_from_raft: could not open state file");
+		elog(DEBUG1, "pgraft_get_nodes_from_raft: could not read state file");
 		PG_RETURN_TEXT_P(cstring_to_text("[]"));
 	}
-	
-	/* Parse the file to extract the "nodes" field */
-	while (fgets(line, sizeof(line), fp) != NULL)
-	{
-		char	   *nodes_pos = strstr(line, "\"nodes\":");
-		char	   *end;
 
-		if (nodes_pos == NULL)
-			continue;
+	(void) pgraft_json_parse_state_file(content, NULL, NULL, NULL, NULL, &nodes);
+	pfree(content);
 
-		/* Skip "nodes": */
-		nodes_start = nodes_pos + 8;
-		/* Skip whitespace */
-		while (*nodes_start == ' ' || *nodes_start == '\t')
-			nodes_start++;
-
-		/* Find the end of the JSON array (before the trailing comma) */
-		end = strrchr(nodes_start, ',');
-		if (end)
-		{
-			*end = '\0';
-			result = pstrdup(nodes_start);
-		}
-		break;
-	}
-	
-	fclose(fp);
-	
-	if (result == NULL)
+	if (nodes == NULL)
 	{
 		elog(DEBUG1, "pgraft_get_nodes_from_raft: nodes field not found in file");
 		PG_RETURN_TEXT_P(cstring_to_text("[]"));
 	}
-	
-	/* Convert C string to PostgreSQL text */
-	result_text = cstring_to_text(result);
-	pfree(result);
-	
-	PG_RETURN_TEXT_P(result_text);
+
+	PG_RETURN_TEXT_P(cstring_to_text(nodes));
 }
