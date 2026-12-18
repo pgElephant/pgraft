@@ -74,6 +74,13 @@ Time T2:
   Only one leader remains (term 6)
 ```
 
+Node 1 does not in fact wait for the network to heal. pgraft runs Raft with
+`CheckQuorum`: a leader that has not heard from a majority of the cluster
+within one election timeout steps down on its own. In the example above Node 1
+stops reporting itself as leader about one election timeout after the partition
+begins, well before T2, so a client asking the minority side is told there is
+no leader rather than being pointed at a stale one.
+
 ### 3. Log Completeness
 
 Only nodes with **up-to-date logs** can be elected:

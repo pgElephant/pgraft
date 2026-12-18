@@ -436,7 +436,7 @@ iostat -x 1 10
 ```bash
 # In a 3-node cluster, isolate one node
 # On isolated node:
-psql -c "SELECT pgraft.is_leader();"  # Should be false
+psql -c "SELECT pgraft.is_leader();"  # Should be false (if it was the leader, within one election timeout)
 psql -c "SELECT pgraft.add_node(4, '127.0.0.1', 7004);"  # Should fail
 
 # On majority partition (2 nodes):

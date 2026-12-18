@@ -137,7 +137,30 @@ Get nodes directly from Raft cluster state (works on replicas).
 SELECT pgraft.get_nodes_from_raft();
 ```
 
-**Returns:** `text` - JSON array of nodes
+**Returns:** `text` - JSON array of nodes, one object per configured member
+
+| Field   | Type            | Description                                      |
+|---------|-----------------|--------------------------------------------------|
+| id      | integer         | Raft node ID                                     |
+| name    | string          | Member name from `pgraft.initial_cluster`        |
+| address | string          | Raft peer address                                |
+| active  | boolean or null | Whether the answering node considers it reachable |
+
+`active` describes what the node answering the query has itself observed, so
+its meaning depends on that node's role:
+
+- **On the leader** every follower answers heartbeats, so the flag is
+  authoritative: `true` if a Raft message arrived from the member within the
+  last election timeout, `false` otherwise.
+- **On any other node** the flag is `true` for the node itself and for a peer
+  heard from within the last election timeout, `false` for a leader that has
+  gone silent, and `null` for members the node cannot observe. A follower
+  exchanges messages only with the leader, so the other followers are normally
+  `null`.
+
+Ask the leader when you need to know which members are up. The list is read
+from a state file that the background worker refreshes about twice a second,
+so it can lag the cluster by that much.
 
 ---
 
@@ -542,6 +565,11 @@ SELECT * FROM pgraft.member_list;
  2        | 10.0.0.2:7002   | 10.0.0.2:7002   | leader
  3        | 10.0.0.3:7003   | 10.0.0.3:7003   | unavailable
 ```
+
+`unavailable` means the `active` flag from `pgraft.get_nodes_from_raft()` is
+`false`. A member whose flag is `null` is listed as `follower`, so run this on
+the leader to see which members are really down; a follower can only tell you
+about itself and the leader.
 
 ### Cluster state
 
