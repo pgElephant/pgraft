@@ -8,6 +8,12 @@ version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Report an unknown Raft log index in `pgraft.endpoint_status` and
+  `pgraft.cluster_info`, rather than borrowing the unrelated legacy log
+  index. The local applied index remains available.
+
 ## [2.0] - 2026-12-18
 
 Correctness and security release, with one breaking change: every SQL object
