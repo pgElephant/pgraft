@@ -9,6 +9,7 @@ int			pgraft_init_from_gucs(void);
 
 /* Persistence file functions (for replicas without shared memory access) */
 int			pgraft_read_state_from_file(int64_t *leader_id, int32_t *term, int64_t *node_id);
+char	   *pgraft_read_state_file(void);
 
 /* SQL function declarations */
 Datum		pgraft_init(PG_FUNCTION_ARGS);
