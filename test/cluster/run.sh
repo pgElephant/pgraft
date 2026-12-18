@@ -228,13 +228,13 @@ done
 log "3. writes on a follower"
 follower=$(others "$leader" | awk '{print $1}')
 err=$(q "$follower" "SELECT pgraft.kv_put('nope', 'x')" 2>&1)
-if echo "$err" | grep -q "only allowed on the leader" && echo "$err" | grep -q "node $leader"; then
+if grep -q "only allowed on the leader" <<< "$err" && grep -q "node $leader" <<< "$err"; then
     pass "follower refuses kv_put and names node$leader"
 else
     fail "follower kv_put: $err"
 fi
 err=$(q "$follower" "SELECT pgraft.add_node(9, '127.0.0.1', 7999)" 2>&1)
-echo "$err" | grep -q "only allowed on the leader" \
+grep -q "only allowed on the leader" <<< "$err" \
     && pass "follower refuses add_node" || fail "follower add_node: $err"
 
 # ---------------------------------------------------------------------------
@@ -321,8 +321,10 @@ sleep 5
 # drops the connection: usually the impostor, which logs that nodes 2 and 3
 # failed authentication.  Either way the connection never carries raft
 # traffic, which the membership and term checks below confirm.
-if cat "$WORKDIR"/node[234].log |
-        grep -E -q "failed authentication|rejecting peer connection"; then
+# grep the files directly: with pipefail, "cat | grep -q" fails whenever
+# grep stops reading before cat has written everything.
+if grep -E -q "failed authentication|rejecting peer connection" \
+        "$WORKDIR"/node[234].log; then
     pass "the handshake between the impostor and the cluster failed"
 else
     fail "no authentication failure logged for the impostor"

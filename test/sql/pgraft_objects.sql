@@ -35,4 +35,7 @@ SELECT count(*) AS tables
 SELECT pgraft.get_version();
 
 -- Raft runs only in the background worker; init() reports, never starts it.
+-- Whether it adds a NOTICE depends on how far the worker has got.
+SET client_min_messages = warning;
 SELECT pg_typeof(pgraft.init());
+RESET client_min_messages;
