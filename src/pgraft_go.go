@@ -117,6 +117,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -899,34 +900,37 @@ func pgraft_go_get_node_id() C.int64_t {
 
 //export pgraft_go_get_nodes
 func pgraft_go_get_nodes() *C.char {
-	// Read from initialClusterMembers which contains ALL nodes from initial_cluster config
-	// This works on both leader and followers, unlike clusterState.Nodes which only
-	// contains active nodes visible to the current node
+	// Report the members of the configuration raft currently holds, which
+	// includes members added and excludes members removed since startup.
+	// Until raft has applied a configuration, fall back to initial_cluster.
 	initialClusterMutex.RLock()
-	defer initialClusterMutex.RUnlock()
+	initial := append([]clusterMember(nil), initialClusterMembers...)
+	initialClusterMutex.RUnlock()
 
-	if initialClusterMembers == nil || len(initialClusterMembers) == 0 {
-		logInfo("pgraft_go_get_nodes called but initialClusterMembers is empty")
+	ids := sortedMembers(getConfState())
+	if len(ids) == 0 {
+		for i := range initial {
+			ids = append(ids, uint64(i+1))
+		}
+	}
+	if len(ids) == 0 {
 		return C.CString("[]")
 	}
 
-	logInfo("pgraft_go_get_nodes called - initialClusterMembers size: %d", len(initialClusterMembers))
-
 	// Work out which nodes are active.  A node missing from activeNodes is one
 	// this node has no way of observing, and is reported as unknown (null).
-	raftMutex.RLock()
 	var activeNodes map[uint64]bool
 	var isLeader bool
-	if raftNode != nil {
-		status := raftNode.Status()
+	if node, ok := liveNode(); ok {
+		status := node.Status()
 		activeNodes = make(map[uint64]bool)
 		isLeader = (status.RaftState == raft.StateLeader)
 
+		now := time.Now()
 		if isLeader {
 			// Every follower answers the leader's heartbeats, so a follower
 			// is active if a message has arrived from it within the last
 			// election timeout.  The leader itself is always active.
-			now := time.Now()
 			for id := range status.Progress {
 				activeNodes[id] = id == status.ID || peerHeardRecently(id, now)
 			}
@@ -937,10 +941,8 @@ func pgraft_go_get_nodes() *C.char {
 			// heard from within the last election timeout, and against a
 			// leader that has gone silent.  It knows nothing about the
 			// other members, with or without a leader, and must not guess.
-			now := time.Now()
 			activeNodes[status.ID] = true
-			for i := range initialClusterMembers {
-				id := uint64(i + 1)
+			for _, id := range ids {
 				if id == status.ID {
 					continue
 				}
@@ -952,32 +954,34 @@ func pgraft_go_get_nodes() *C.char {
 			}
 		}
 	}
-	raftMutex.RUnlock()
 
-	nodesList := make([]map[string]interface{}, 0, len(initialClusterMembers))
-	// Convert cluster members array to node list with IDs
-	// Array is already ordered - just iterate directly
-	for i, member := range initialClusterMembers {
-		nodeID := uint64(i + 1) // IDs start from 1
+	nodesList := make([]map[string]interface{}, 0, len(ids))
+	nodesMutex.RLock()
+	for _, id := range ids {
+		// Members from initial_cluster have the name given there; members
+		// added later are known by ID and address only.
+		name := ""
+		if id >= 1 && id <= uint64(len(initial)) {
+			name = initial[id-1].name
+		}
 
 		// nil is marshalled as JSON null.  The leader hears from every
 		// member, so a member it has no record of is simply not active.
 		var isActive interface{}
-		if active, known := activeNodes[nodeID]; known {
+		if active, known := activeNodes[id]; known {
 			isActive = active
 		} else if isLeader {
 			isActive = false
 		}
 
-		logInfo("adding node to list: name=%s, id=%d, address=%s, active=%v", member.name, nodeID, member.addr, isActive)
-		nodeInfo := map[string]interface{}{
-			"id":      nodeID,
-			"name":    member.name,
-			"address": member.addr,
+		nodesList = append(nodesList, map[string]interface{}{
+			"id":      id,
+			"name":    name,
+			"address": nodes[id],
 			"active":  isActive,
-		}
-		nodesList = append(nodesList, nodeInfo)
+		})
 	}
+	nodesMutex.RUnlock()
 
 	jsonData, err := json.Marshal(nodesList)
 	if err != nil {
@@ -985,7 +989,6 @@ func pgraft_go_get_nodes() *C.char {
 		return C.CString("{\"error\": \"failed to marshal nodes\"}")
 	}
 
-	logInfo("pgraft_go_get_nodes returning: %s", string(jsonData))
 	return C.CString(string(jsonData))
 }
 
@@ -1242,7 +1245,26 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	isRestart := err == nil && (!raft.IsEmptyHardState(hardState) || len(confState.Voters) > 0)
 
 	// Seed the tracked configuration from whatever storage recovered.
-	latestConfState = confState
+	setConfState(confState)
+
+	// Member addresses saved by earlier configuration changes take precedence
+	// over initial_cluster: they include members added since, and leave out
+	// members removed since.
+	saved, err := loadMembers()
+	if err != nil {
+		logError("cannot read the saved member addresses: %v", err)
+		return -1
+	}
+	if saved != nil {
+		nodesMutex.Lock()
+		self, haveSelf := nodes[thisNodeRaftID]
+		nodes = saved
+		if _, ok := nodes[thisNodeRaftID]; !ok && haveSelf {
+			nodes[thisNodeRaftID] = self
+		}
+		nodesMutex.Unlock()
+		logInfo("loaded %d saved member addresses", len(saved))
+	}
 
 	// Determine where the state machine already is, so raft does not redeliver
 	// entries we have already applied.
@@ -1313,10 +1335,13 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	peerActivityWindow = time.Duration(electionTick*tickIntervalMs) * time.Millisecond
 	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
 
+	// A new cluster is bootstrapped with one configuration change per member
+	// of initial_cluster, in ID order so every member builds the same log,
+	// and each carrying the member's address like any later change does.
 	var peers []raft.Peer
 	if !isRestart {
-		for peerID := range nodes {
-			peers = append(peers, raft.Peer{ID: peerID})
+		for i, member := range clusterMembers {
+			peers = append(peers, raft.Peer{ID: uint64(i + 1), Context: []byte(member.addr)})
 		}
 	}
 
@@ -2600,35 +2625,74 @@ func applyEntry(entry raftpb.Entry) bool {
 
 // Apply configuration change
 func applyConfChange(cc raftpb.ConfChange) {
-	logInfo("Applying ConfChange: type=%s, node=%d", cc.Type.String(), cc.NodeID)
+	logInfo("applying configuration change: %s node %d", cc.Type.String(), cc.NodeID)
 
-	// CRITICAL: Actually apply the configuration change to the Raft node
-	if raftNode != nil {
-		if cs := raftNode.ApplyConfChange(cc); cs != nil {
-			latestConfState = *cs
-		}
-		logInfo("ConfChange applied to Raft node, voters=%v", latestConfState.Voters)
-	} else {
+	if raftNode == nil {
 		logError("Raft node is nil, cannot apply ConfChange")
 		return
 	}
 
+	prev := getConfState()
+	if cs := raftNode.ApplyConfChange(cc); cs != nil {
+		setConfState(*cs)
+	}
+
+	// The member's address travels in the change's Context, so every node
+	// learns it when the change is applied, not just the node where
+	// add_node ran.
 	switch cc.Type {
-	case raftpb.ConfChangeAddNode:
-		logInfo("Added node %d to cluster", cc.NodeID)
-		// Update transport membership
-		updateTransportMembership()
-	case raftpb.ConfChangeRemoveNode:
-		logInfo("Removed node %d from cluster", cc.NodeID)
-		// The change is applied, so the member no longer counts towards
-		// any quorum: only now drop its connection and address.
-		dropPeer(cc.NodeID)
-		// Update transport membership
-		updateTransportMembership()
-	case raftpb.ConfChangeUpdateNode:
-		logInfo("Updated node %d in cluster", cc.NodeID)
-		// Update transport membership
-		updateTransportMembership()
+	case raftpb.ConfChangeAddNode, raftpb.ConfChangeAddLearnerNode, raftpb.ConfChangeUpdateNode:
+		recordPeerAddress(cc.NodeID, cc.Context)
+	}
+
+	updateTransportMembership(prev, getConfState())
+}
+
+// Apply configuration change v2
+func applyConfChangeV2(cc raftpb.ConfChangeV2) {
+	logInfo("applying configuration change with %d steps", len(cc.Changes))
+
+	if raftNode == nil {
+		logError("Raft node is nil, cannot apply ConfChangeV2")
+		return
+	}
+
+	prev := getConfState()
+	if cs := raftNode.ApplyConfChange(cc); cs != nil {
+		setConfState(*cs)
+	}
+
+	// A V2 change has one Context for all of its steps, so it can only
+	// carry an address when it adds a single member.
+	if len(cc.Changes) == 1 {
+		switch cc.Changes[0].Type {
+		case raftpb.ConfChangeAddNode, raftpb.ConfChangeAddLearnerNode, raftpb.ConfChangeUpdateNode:
+			recordPeerAddress(cc.Changes[0].NodeID, cc.Context)
+		}
+	}
+
+	updateTransportMembership(prev, getConfState())
+}
+
+// recordPeerAddress stores the peer address carried in a configuration
+// change's Context.
+func recordPeerAddress(id uint64, context []byte) {
+	if len(context) == 0 {
+		return
+	}
+	addr := string(context)
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		logWarning("ignoring malformed address %q for node %d: %v", addr, id, err)
+		return
+	}
+
+	nodesMutex.Lock()
+	old, known := nodes[id]
+	nodes[id] = addr
+	nodesMutex.Unlock()
+
+	if !known || old != addr {
+		logInfo("node %d is at %s", id, addr)
 	}
 }
 
@@ -2658,98 +2722,104 @@ func dropPeer(id uint64) {
 	peerLastHeardMutex.Unlock()
 }
 
-// Update transport membership to match Raft configuration
-func updateTransportMembership() {
-	logInfo("Updating transport membership")
-
-	// Get current Raft status to see the configuration
-	if raftNode == nil {
-		logInfo("WARNING - Raft node is nil, cannot update transport membership")
-		return
-	}
-
-	status := raftNode.Status()
-	logInfo("Current Raft configuration: voters=%v, learners=%v", status.Config.Voters, status.Config.Learners)
-
-	// The Raft node's configuration is automatically updated by ApplyConfChange
-	// We just need to ensure our transport layer knows about the changes
-	nodesMutex.Lock()
-	defer nodesMutex.Unlock()
-
-	// Remove nodes that are no longer in the configuration
-	for id := range status.Config.Voters {
-		found := false
-		for voterID := range status.Config.Voters {
-			if id == voterID {
-				found = true
-				break
-			}
-		}
-		if !found && uint64(id) != raftConfig.ID {
-			logInfo("Removing disconnected node %d from transport membership", id)
-			delete(nodes, uint64(id))
-			// Also close and remove connection if it exists
-			connMutex.Lock()
-			if managedConn, ok := connections[uint64(id)]; ok {
-				managedConn.Conn.Close()
-				delete(connections, uint64(id))
-			}
-			connMutex.Unlock()
-		}
-	}
-	for id := range status.Config.Learners {
-		found := false
-		for learnerID := range status.Config.Learners {
-			if id == learnerID {
-				found = true
-				break
-			}
-		}
-		if !found && id != raftConfig.ID {
-			logInfo("Removing disconnected learner node %d from transport membership", id)
-			delete(nodes, id)
-			// Also close and remove connection if it exists
-			connMutex.Lock()
-			if managedConn, ok := connections[id]; ok {
-				managedConn.Conn.Close()
-				delete(connections, id)
-			}
-			connMutex.Unlock()
+// updateTransportMembership brings the transport in line with a new
+// configuration: members that were in prev but are not in cur have left, so
+// their connections and addresses are dropped.  The member addresses are then
+// saved, so that a restart can still reach members whose configuration
+// change has been compacted out of the log.
+func updateTransportMembership(prev, cur raftpb.ConfState) {
+	now := confMembers(cur)
+	for id := range confMembers(prev) {
+		if !now[id] {
+			logInfo("node %d has left the configuration", id)
+			dropPeer(id)
 		}
 	}
 
-	logInfo("Transport membership updated - nodes: %v", nodes)
+	if err := saveMembers(cur); err != nil {
+		logError("cannot save the member addresses: %v", err)
+	}
 }
 
-// Apply configuration change v2
-func applyConfChangeV2(cc raftpb.ConfChangeV2) {
-	logInfo("Applying ConfChangeV2: changes=%d", len(cc.Changes))
-
-	// CRITICAL: Actually apply the configuration change to the Raft node
-	if raftNode != nil {
-		logInfo("Applying ConfChangeV2 to Raft node")
-		if cs := raftNode.ApplyConfChange(cc); cs != nil {
-			latestConfState = *cs
-		}
-		logInfo("ConfChangeV2 applied to Raft node successfully")
-	} else {
-		logInfo("ERROR - Raft node is nil, cannot apply ConfChangeV2")
-		return
-	}
-
-	for _, change := range cc.Changes {
-		switch change.Type {
-		case raftpb.ConfChangeAddNode:
-			logInfo("Added node %d to cluster", change.NodeID)
-		case raftpb.ConfChangeRemoveNode:
-			logInfo("Removed node %d from cluster", change.NodeID)
-		case raftpb.ConfChangeUpdateNode:
-			logInfo("Updated node %d in cluster", change.NodeID)
+// confMembers returns every node in a configuration: voters, learners, and
+// both sides of a joint configuration.
+func confMembers(cs raftpb.ConfState) map[uint64]bool {
+	m := make(map[uint64]bool)
+	for _, list := range [][]uint64{cs.Voters, cs.Learners, cs.VotersOutgoing, cs.LearnersNext} {
+		for _, id := range list {
+			m[id] = true
 		}
 	}
+	return m
+}
 
-	// Update transport membership
-	updateTransportMembership()
+// sortedMembers returns the members of a configuration in ID order.
+func sortedMembers(cs raftpb.ConfState) []uint64 {
+	var ids []uint64
+	for id := range confMembers(cs) {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// membersPath is the file holding the address of every member.
+func membersPath() string {
+	return filepath.Join(raftStorage.dataDir, fmt.Sprintf("node_%d_members.json", raftStorage.nodeID))
+}
+
+// saveMembers writes the address of every member of cs to the members file.
+func saveMembers(cs raftpb.ConfState) error {
+	addrs := make(map[string]string)
+	nodesMutex.RLock()
+	for id := range confMembers(cs) {
+		if addr, ok := nodes[id]; ok {
+			addrs[strconv.FormatUint(id, 10)] = addr
+		}
+	}
+	nodesMutex.RUnlock()
+
+	data, err := json.Marshal(addrs)
+	if err != nil {
+		return err
+	}
+
+	path := membersPath()
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(raftStorage.dataDir)
+}
+
+// loadMembers reads the members file.  A missing file is not an error; the
+// map is then nil.
+func loadMembers() (map[uint64]string, error) {
+	data, err := os.ReadFile(membersPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var raw map[string]string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("%s: %v", membersPath(), err)
+	}
+
+	members := make(map[uint64]string, len(raw))
+	for k, v := range raw {
+		id, err := strconv.ParseUint(k, 10, 64)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("%s: bad node id %q", membersPath(), k)
+		}
+		members[id] = v
+	}
+	return members, nil
 }
 
 // Start network server to accept incoming connections
@@ -3220,14 +3290,38 @@ var snapshotLastIndex uint64
 // the configuration from. Snapshotting with an empty ConfState would leave the
 // node with no voters and no way to rejoin.
 //
-// Only ever touched from the Ready-processing goroutine.
-var latestConfState raftpb.ConfState
+// Written by the Ready-processing goroutine, read from others, under
+// confStateMu.
+var (
+	latestConfState raftpb.ConfState
+	confStateMu     sync.RWMutex
+)
+
+// getConfState returns a copy of the configuration raft currently holds.
+func getConfState() raftpb.ConfState {
+	confStateMu.RLock()
+	defer confStateMu.RUnlock()
+
+	cs := latestConfState
+	cs.Voters = append([]uint64(nil), cs.Voters...)
+	cs.Learners = append([]uint64(nil), cs.Learners...)
+	cs.VotersOutgoing = append([]uint64(nil), cs.VotersOutgoing...)
+	cs.LearnersNext = append([]uint64(nil), cs.LearnersNext...)
+	return cs
+}
+
+// setConfState records the configuration raft now holds.
+func setConfState(cs raftpb.ConfState) {
+	confStateMu.Lock()
+	latestConfState = cs
+	confStateMu.Unlock()
+}
 
 // currentConfState returns the best configuration we know, preferring what
 // raft handed us over what storage reports.
 func currentConfState() (raftpb.ConfState, bool) {
-	if len(latestConfState.Voters) > 0 {
-		return latestConfState, true
+	if cs := getConfState(); len(cs.Voters) > 0 {
+		return cs, true
 	}
 
 	_, confState, err := raftStorage.InitialState()
