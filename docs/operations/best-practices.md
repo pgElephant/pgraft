@@ -248,15 +248,21 @@ added back as a new member with `pgraft.initial_cluster_state =
 
 ### Network Security
 
-**Firewall rules:**
-```bash
-# Allow Raft communication between nodes
-# Node 1 → Node 2, 3
-iptables -A INPUT -p tcp --dport 7002 -s node1_ip -j ACCEPT
-iptables -A INPUT -p tcp --dport 7003 -s node1_ip -j ACCEPT
+Raft traffic between nodes is not encrypted: TLS is not implemented,
+and the `pgraft.*` TLS settings are accepted but ignored. Peers
+authenticate each other with an HMAC handshake keyed by
+`pgraft.initial_cluster_token`, so use a long, random token and keep it
+the same on every node.
 
-# Node 2 → Node 1, 3
-# ... etc
+**Firewall rules:** accept the raft peer port only from the other
+members.
+
+```bash
+# On each node, with the raft peer port 7001
+iptables -A INPUT -p tcp --dport 7001 -s node1_ip -j ACCEPT
+iptables -A INPUT -p tcp --dport 7001 -s node2_ip -j ACCEPT
+iptables -A INPUT -p tcp --dport 7001 -s node3_ip -j ACCEPT
+iptables -A INPUT -p tcp --dport 7001 -j DROP
 ```
 
 **Best practice:** Use VPN or private network for inter-node communication.
@@ -277,6 +283,8 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_delete(text) TO app_writer;
 
 See [Privileges](../user-guide/sql-functions.md#privileges) for the
 privilege on every function and view.
+
+See also [Operational Behaviour and Limits](limits.md).
 
 ## Performance
 

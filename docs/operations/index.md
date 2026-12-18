@@ -26,6 +26,14 @@ Production-tested recommendations for configuration, deployment, and maintenance
 
 [Best Practices](best-practices.md){ .md-button }
 
+### Behaviour and Limits
+
+What operators must plan for: mandatory preloading, how node IDs are
+assigned, where raft state lives, timing, worker restarts, network
+security, and the key/value store's limits.
+
+[Behaviour and Limits](limits.md){ .md-button }
+
 ## Quick Reference
 
 ### Health Checks
@@ -86,7 +94,11 @@ SELECT * FROM pgraft.log_get_stats();
 
 ### Before Deployment
 
-- [ ] Cluster size is odd (3, 5, or 7 nodes)
+- [ ] `shared_preload_libraries = 'pgraft'` on every node
+- [ ] `pgraft.data_dir` set to an absolute path outside the PostgreSQL data directory, owned by postgres, on durable storage
+- [ ] `pgraft.initial_cluster` and `pgraft.initial_cluster_token` identical on every node
+- [ ] Raft peer port reachable only from the cluster's nodes
+- [ ] Cluster size is odd (3, 5, or 7 nodes; at most 10)
 - [ ] Nodes distributed across availability zones
 - [ ] Election timeout tuned for network latency
 - [ ] Monitoring and alerting configured
@@ -212,7 +224,7 @@ log_line_prefix = '%t [%p]: [%l-1] user=%u,db=%d,app=%a,client=%h '
 ### What to Backup
 
 1. **PostgreSQL data directory** - All database data
-2. **pgraft data directory** - Raft state and logs
+2. **pgraft data directory** (`pgraft.data_dir`) - Raft state and logs; restore it only to the node it came from (see [Behaviour and Limits](limits.md#raft-state-and-pgraftdata_dir))
 3. **Configuration files** - postgresql.conf
 
 ### Backup Strategy

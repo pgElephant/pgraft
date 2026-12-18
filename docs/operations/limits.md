@@ -1,0 +1,126 @@
+# Operational Behaviour and Limits
+
+This page collects behaviour that operators need to plan for. The
+[Configuration](../user-guide/configuration.md) reference describes
+each setting in detail.
+
+## Loading
+
+`shared_preload_libraries = 'pgraft'` is mandatory. Raft runs only in
+the pgraft background worker, which PostgreSQL can register only while
+the server starts; pgraft refuses to load any other way. Adding or
+removing it requires a restart.
+
+`CREATE EXTENSION pgraft` installs the SQL functions and views. It does
+not start raft, and neither does `pgraft.init()`, which is kept for
+compatibility and only reports whether the worker has initialized raft.
+
+## Membership and Node IDs
+
+- The initial members come from `pgraft.initial_cluster`. Each member's
+  raft ID is its **position** in that list: the first member is ID 1,
+  the second ID 2, and so on.
+- The list must be identical, in the same order, on every node.
+  Reordering it, or inserting a member anywhere but at the end, changes
+  the IDs of the members that follow, so that they no longer match the
+  raft state those nodes have stored or the membership the rest of the
+  cluster knows. Only ever append.
+- A cluster has at most **10** members.
+- To add a member to a running cluster, start it with
+  `pgraft.initial_cluster_state = 'existing'` and run
+  `pgraft.add_node()` on the leader; see
+  [Adding a Node](../user-guide/cluster-operations.md#adding-a-node).
+  `pgraft.add_node()` and `pgraft.remove_node()` run only on the leader
+  and wait until the membership change has been committed. Make one
+  membership change at a time.
+
+## Raft State and `pgraft.data_dir`
+
+Each node keeps its raft state in `pgraft.data_dir`: the raft log, as an
+append-only write-ahead log, its snapshots, and the key/value store
+file.
+
+- The default, `default.etcd`, is a relative path and so resolves to a
+  directory **inside the PostgreSQL data directory**. Anything that
+  copies the data directory, such as `pg_basebackup` when building a
+  standby, then copies one node's raft identity and log to another node.
+  Always set `pgraft.data_dir` to an absolute path outside the data
+  directory, for example `/var/lib/pgraft`.
+- Put it on durable local storage. Raft's safety depends on a node never
+  forgetting what it has acknowledged. A node that loses or rolls back
+  this directory must not simply be restarted: remove it with
+  `pgraft.remove_node()` and add it back as a new member.
+- It must be owned by, and writable only by, the operating system user
+  that runs PostgreSQL (mode 700). The Debian and RPM packages create
+  `/var/lib/pgraft` that way.
+- Each node needs its own directory. Several PostgreSQL instances on one
+  machine must not share one.
+- Back it up together with the node's configuration, but restore a
+  node's raft state only to that same node.
+
+## Snapshots and Log Compaction
+
+Every `pgraft.snapshot_count` applied entries (default 10000), pgraft
+takes a snapshot and compacts the raft log, keeping the most recent
+1000 entries so that a follower that is slightly behind can catch up
+from the log instead of receiving a full snapshot.
+
+## Timing
+
+- Raft ticks every **100 ms**, in its own goroutine inside the server
+  process.
+- `pgraft.election_timeout` and `pgraft.heartbeat_interval` are given in
+  milliseconds but used in whole ticks: each is divided by 100 and
+  rounded down. A heartbeat interval below 100 ms becomes one tick.
+- Keep the election timeout about **ten times** the heartbeat interval
+  (the defaults are 1000 ms and 100 ms). pgraft warns at startup if it is
+  less than five times.
+- Both settings, and `pgraft.snapshot_count`, can be changed with a
+  reload without error, but they are **read only when the worker
+  starts**. A change takes effect after a restart.
+- `pgraft.is_leader()` returns false on every node until a leader has
+  been elected.
+
+## Worker Restarts
+
+The background worker starts about 3 seconds after the server (about 8
+seconds on a standby, which first waits for hot standby to settle). If
+the worker exits with an error, PostgreSQL restarts it after 60 seconds,
+so a failed worker leaves the node out of the cluster for at least a
+minute plus that startup delay. Check the server log for `pgraft:`
+messages to find the cause.
+
+## Network and Security
+
+- The raft peer listener binds to the host and port in
+  `pgraft.listen_peer_urls`. The client and metrics URL settings open no
+  listener.
+- Peers authenticate each other with an HMAC handshake keyed by
+  `pgraft.initial_cluster_token`; every node must use the same token.
+  Choose a token that is hard to guess and keep it out of world-readable
+  files.
+- Raft traffic is **not encrypted**. TLS is not implemented, and the
+  `pgraft.*` TLS settings are accepted but ignored. Allow the peer port
+  only from the cluster's own nodes with a firewall, or run the cluster
+  on a private network or VPN.
+
+## Key/Value Store
+
+- `pgraft.kv_put()` and `pgraft.kv_delete()` run only on the leader.
+  A return value of `true` means the leader accepted the write for
+  replication, **not** that it has been committed. Read your own write
+  back, or check `pgraft.get_applied_index()`, if you need to know it
+  has been applied.
+- Reads (`pgraft.kv_get()`, `pgraft.kv_exists()`,
+  `pgraft.kv_list_keys()`) return the state applied on the node you ask.
+  On a follower that can lag behind the leader, so reads may be stale.
+- Limits: keys up to **255 bytes**, values up to **1023 bytes**, and at
+  most **1000** entries. A deleted key keeps its slot, and still counts
+  towards the 1000, until `pgraft.kv_compact()` is run.
+
+## Quorum
+
+A cluster of N members needs a majority, floor(N/2) + 1 members, to
+elect a leader and commit anything. A three-node cluster tolerates one
+failed node and a five-node cluster two. A node cut off from the
+majority steps down within one election timeout, and writes on it fail.

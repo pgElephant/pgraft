@@ -37,7 +37,7 @@ We take the security of pgraft seriously. If you believe you have found a securi
 
 When using pgraft in production:
 - Keep PostgreSQL and pgraft updated to the latest versions
-- Use strong passwords and SSL/TLS encryption
+- Use strong passwords, and SSL/TLS for PostgreSQL client connections
 - Restrict network access to cluster nodes
 - Follow PostgreSQL security hardening guidelines
 - Monitor logs for suspicious activity
@@ -47,26 +47,36 @@ When using pgraft in production:
 ## Security Considerations
 
 ### Cluster Communication
-- pgraft nodes communicate over TCP/IP for Raft consensus
-- Consider using network isolation (VPN, private networks)
-- Implement network-level encryption (TLS/SSL) if required
+- pgraft nodes communicate over TCP on the raft peer port given in
+  `pgraft.listen_peer_urls`
+- Peers authenticate each other with an HMAC handshake keyed by
+  `pgraft.initial_cluster_token`; use a long, random token, identical on
+  every node, and keep it out of world-readable files
+- Raft traffic is not encrypted; allow the peer port only from the
+  cluster's nodes, and use network isolation (VPN, private networks) or
+  network-level encryption where traffic crosses untrusted networks
 
 ### Database Access Control
 - Use PostgreSQL's role-based access control (RBAC)
-- Limit who can use pgraft SQL functions
+- pgraft's read-only functions and etcd-compatible views are granted to
+  `PUBLIC`; functions that change cluster or key/value state are not, and
+  should be granted only to the roles that need them
 - Follow the principle of least privilege
 
 ### Data Persistence
-- pgraft stores Raft state on disk
-- Ensure proper file permissions on the data directory
+- pgraft stores raft state and the key/value store in `pgraft.data_dir`
+- Keep that directory outside the PostgreSQL data directory, owned by
+  the PostgreSQL operating system user with mode 700
 - Regular backups of both PostgreSQL and pgraft state
 
 ## Known Security Limitations
 
 Currently, pgraft:
-- Does not implement TLS encryption for inter-node communication (use network-level encryption)
-- Relies on PostgreSQL's authentication and authorization
-- Does not implement its own authentication mechanism
+- Does not implement TLS encryption for inter-node communication (use
+  network-level encryption); the `pgraft.*` TLS settings are accepted but
+  ignored
+- Authenticates peers only with the shared cluster token
+- Relies on PostgreSQL's authentication and authorization for SQL access
 
 ## Additional Resources
 

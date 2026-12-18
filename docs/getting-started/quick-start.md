@@ -84,7 +84,7 @@ port on `127.0.0.1`, for example
 
 The peer port carries raft traffic with no encryption. Allow it through
 the firewall only between the cluster's nodes; see
-[Best Practices](../operations/best-practices.md).
+[Operational Behaviour and Limits](../operations/limits.md#network-and-security).
 
 ## Step 3: Start PostgreSQL
 
@@ -137,4 +137,5 @@ starting with `pgraft:`, and see
 - [Configuration reference](../user-guide/configuration.md)
 - [Cluster operations](../user-guide/cluster-operations.md), including
   adding a node to a running cluster
+- [Operational behaviour and limits](../operations/limits.md)
 - [Architecture](../concepts/architecture.md)
