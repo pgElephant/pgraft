@@ -1,0 +1,38 @@
+--
+-- Install pgraft and check what it creates.
+--
+CREATE EXTENSION pgraft;
+
+SELECT extversion, extnamespace::regnamespace AS schema, extrelocatable
+  FROM pg_extension WHERE extname = 'pgraft';
+
+-- Every member of the extension, with its kind.
+SELECT pg_describe_object(classid, objid, objsubid) AS object
+  FROM pg_depend
+ WHERE refclassid = 'pg_extension'::regclass
+   AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgraft')
+   AND deptype = 'e'
+ ORDER BY 1 COLLATE "C";
+
+-- Nothing may be created outside the pgraft schema.
+SELECT p.oid::regprocedure::text AS outside
+  FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
+ WHERE d.classid = 'pg_proc'::regclass AND d.deptype = 'e'
+   AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgraft')
+   AND p.pronamespace <> 'pgraft'::regnamespace
+UNION ALL
+SELECT c.oid::regclass::text
+  FROM pg_depend d JOIN pg_class c ON c.oid = d.objid
+ WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'e'
+   AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgraft')
+   AND c.relnamespace <> 'pgraft'::regnamespace;
+
+-- pgraft creates no tables.
+SELECT count(*) AS tables
+  FROM pg_class
+ WHERE relnamespace = 'pgraft'::regnamespace AND relkind = 'r';
+
+SELECT pgraft.get_version();
+
+-- Raft runs only in the background worker; init() reports, never starts it.
+SELECT pg_typeof(pgraft.init());

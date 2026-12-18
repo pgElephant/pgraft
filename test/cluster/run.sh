@@ -1,0 +1,341 @@
+#!/bin/bash
+#
+# Cluster test: three PostgreSQL servers on this host, each running pgraft,
+# exercised through SQL only.
+#
+#   1. election          exactly one leader, and every node agrees on it
+#   2. replication       kv_put on the leader is readable on every node
+#   3. follower writes   refused, naming the leader
+#   4. failover          the leader stops promptly, a new one is elected, and
+#                        the old leader catches up when it returns
+#   5. snapshot          a node that misses more entries than the leader
+#                        keeps after compacting its log (1000) catches up
+#                        from a snapshot
+#   6. membership        remove_node and add_node, with the node rejoining
+#                        with pgraft.initial_cluster_state = 'existing'
+#   7. peer auth         a node with the wrong cluster token is rejected
+#
+# pgraft must already be installed ("make install") in the PostgreSQL that
+# PG_CONFIG names.
+#
+#   PG_CONFIG   pg_config of that installation (default: from PATH)
+#   WORKDIR     where the servers live (default: a new temporary directory,
+#               removed on success)
+#   BASEPORT    first of the ports used (default 56400); the test uses
+#               BASEPORT+1..4 for PostgreSQL, +101..104 for raft peers and
+#               +201..204 for client URLs
+#   EXTRA_CONF  file appended to every postgresql.conf, e.g. to load pgraft
+#               from a non-standard location
+#
+set -uo pipefail
+
+PG_CONFIG=${PG_CONFIG:-pg_config}
+bindir=$("$PG_CONFIG" --bindir)
+BASEPORT=${BASEPORT:-56400}
+keep_workdir=${WORKDIR:+1}
+WORKDIR=${WORKDIR:-$(mktemp -d)}
+TOKEN=pgraft-cluster-test
+
+failures=0
+started=()
+
+log()  { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
+pass() { log "ok    $*"; }
+fail() { log "FAIL  $*"; failures=$((failures + 1)); }
+
+pgport()   { echo $((BASEPORT + $1)); }
+peerport() { echo $((BASEPORT + 100 + $1)); }
+cliport()  { echo $((BASEPORT + 200 + $1)); }
+datadir()  { echo "$WORKDIR/node$1"; }
+
+# q NODE SQL: run SQL on a node, print the unaligned result, keep stderr.
+q() {
+    "$bindir/psql" -X -At -h "$WORKDIR" -p "$(pgport "$1")" -U postgres \
+        -d postgres -v ON_ERROR_STOP=1 -c "$2"
+}
+
+# wait_for SECONDS DESCRIPTION COMMAND...: retry COMMAND until it succeeds.
+wait_for() {
+    local limit=$1 what=$2 deadline
+    shift 2
+    deadline=$(( $(date +%s) + limit ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if "$@" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    log "timed out after ${limit}s waiting for $what"
+    return 1
+}
+
+initial_cluster() {
+    local n out=""
+    for n in "$@"; do
+        out="${out:+$out,}node$n=http://127.0.0.1:$(peerport "$n")"
+    done
+    echo "$out"
+}
+
+# configure NODE STATE TOKEN MEMBERS...: write the node's postgresql.conf.
+configure() {
+    local n=$1 state=$2 token=$3
+    shift 3
+    cat >> "$(datadir "$n")/postgresql.conf" <<EOF
+port = $(pgport "$n")
+listen_addresses = ''
+unix_socket_directories = '$WORKDIR'
+shared_preload_libraries = 'pgraft'
+fsync = off
+pgraft.name = 'node$n'
+pgraft.initial_cluster = '$(initial_cluster "$@")'
+pgraft.listen_peer_urls = 'http://127.0.0.1:$(peerport "$n")'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:$(peerport "$n")'
+pgraft.listen_client_urls = 'http://127.0.0.1:$(cliport "$n")'
+pgraft.advertise_client_urls = 'http://127.0.0.1:$(cliport "$n")'
+pgraft.initial_cluster_state = '$state'
+pgraft.initial_cluster_token = '$token'
+pgraft.data_dir = '$(datadir "$n")/pgraft'
+pgraft.snapshot_count = 100
+EOF
+    if [ -n "${EXTRA_CONF:-}" ]; then
+        cat "$EXTRA_CONF" >> "$(datadir "$n")/postgresql.conf"
+    fi
+}
+
+create_node() {
+    local n=$1
+    rm -rf "$(datadir "$n")"
+    "$bindir/initdb" -D "$(datadir "$n")" -U postgres --no-sync -A trust >/dev/null
+    mkdir -p "$(datadir "$n")/pgraft"
+}
+
+start_node() {
+    "$bindir/pg_ctl" -D "$(datadir "$1")" -l "$WORKDIR/node$1.log" -w -t 60 start >/dev/null
+    started+=("$1")
+}
+
+# stop_node NODE: a fast shutdown must finish well within the timeout; a
+# worker that ignores the request would hold it up.
+stop_node() {
+    local t0=$(date +%s)
+    if ! "$bindir/pg_ctl" -D "$(datadir "$1")" -m fast -w -t 30 stop >/dev/null; then
+        fail "node$1 did not shut down within 30s"
+        "$bindir/pg_ctl" -D "$(datadir "$1")" -m immediate stop >/dev/null 2>&1
+        return 1
+    fi
+    log "      node$1 stopped in $(( $(date +%s) - t0 ))s"
+}
+
+cleanup() {
+    local n
+    # "${started[@]}" alone fails under set -u in bash 3 when it is empty.
+    for n in ${started[@]+"${started[@]}"}; do
+        "$bindir/pg_ctl" -D "$(datadir "$n")" -m immediate stop >/dev/null 2>&1
+    done
+}
+trap cleanup EXIT
+
+leader_of()  { q "$1" "SELECT pgraft.get_leader()"; }
+is_leader()  { [ "$(q "$1" "SELECT pgraft.is_leader()")" = "t" ]; }
+
+# agreed_leader NODES...: print the leader id if every node reports the
+# same one, and it is one of NODES; fail otherwise.
+agreed_leader() {
+    local n l first=""
+    for n in "$@"; do
+        l=$(leader_of "$n") || return 1
+        [ -n "$l" ] && [ "$l" -gt 0 ] || return 1
+        if [ -z "$first" ]; then first=$l; elif [ "$l" != "$first" ]; then return 1; fi
+    done
+    for n in "$@"; do
+        if [ "$n" = "$first" ]; then
+            is_leader "$first" || return 1
+            echo "$first"
+            return 0
+        fi
+    done
+    return 1
+}
+
+kv_is()    { [ "$(q "$1" "SELECT pgraft.kv_get('$2')")" = "$3" ]; }
+kv_count() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k WHERE k LIKE '$2%'"; }
+kv_count_is() { [ "$(kv_count "$1" "$2")" = "$3" ]; }
+members_are() { [ "$(q "$1" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)")" = "$2" ]; }
+
+others() {
+    local n
+    for n in 1 2 3; do
+        [ "$n" = "$1" ] || printf '%s ' "$n"
+    done
+}
+
+wait_leader() {
+    local l
+    wait_for "$1" "a leader agreed by nodes ${*:2}" agreed_leader "${@:2}" || return 1
+    l=$(agreed_leader "${@:2}")
+    echo "$l"
+}
+
+log "work directory: $WORKDIR"
+
+# ---------------------------------------------------------------------------
+log "setting up three nodes"
+for n in 1 2 3; do
+    create_node "$n"
+    configure "$n" new "$TOKEN" 1 2 3
+done
+for n in 1 2 3; do
+    start_node "$n"
+done
+for n in 1 2 3; do
+    q "$n" "CREATE EXTENSION pgraft" >/dev/null
+done
+
+# ---------------------------------------------------------------------------
+log "1. election"
+if leader=$(wait_leader 60 1 2 3); then
+    pass "node$leader elected and recognised by all three nodes"
+else
+    fail "no leader agreed by all three nodes"
+    exit 1
+fi
+n_leaders=0
+for n in 1 2 3; do
+    is_leader "$n" && n_leaders=$((n_leaders + 1))
+done
+[ "$n_leaders" = 1 ] && pass "exactly one node reports is_leader()" \
+                     || fail "$n_leaders nodes report is_leader()"
+
+# ---------------------------------------------------------------------------
+log "2. replication"
+r=$(q "$leader" "SELECT pgraft.kv_put('greeting', 'hello')")
+[ "$r" = "t" ] && pass "kv_put on the leader returned true" \
+               || fail "kv_put on the leader returned '$r'"
+for n in 1 2 3; do
+    wait_for 15 "greeting on node$n" kv_is "$n" greeting hello \
+        && pass "node$n reads the value" || fail "node$n does not read the value"
+done
+r=$(q "$leader" "SELECT pgraft.kv_delete('greeting')")
+[ "$r" = "t" ] && pass "kv_delete on the leader returned true" \
+               || fail "kv_delete on the leader returned '$r'"
+for n in 1 2 3; do
+    wait_for 15 "greeting deleted on node$n" kv_is "$n" greeting "" \
+        && pass "node$n sees the delete" || fail "node$n still has the key"
+done
+
+# ---------------------------------------------------------------------------
+log "3. writes on a follower"
+follower=$(others "$leader" | awk '{print $1}')
+err=$(q "$follower" "SELECT pgraft.kv_put('nope', 'x')" 2>&1)
+if echo "$err" | grep -q "only allowed on the leader" && echo "$err" | grep -q "node $leader"; then
+    pass "follower refuses kv_put and names node$leader"
+else
+    fail "follower kv_put: $err"
+fi
+err=$(q "$follower" "SELECT pgraft.add_node(9, '127.0.0.1', 7999)" 2>&1)
+echo "$err" | grep -q "only allowed on the leader" \
+    && pass "follower refuses add_node" || fail "follower add_node: $err"
+
+# ---------------------------------------------------------------------------
+log "4. failover"
+old=$leader
+rest=$(others "$old")
+stop_node "$old" && pass "leader node$old shut down promptly"
+# shellcheck disable=SC2086
+if leader=$(wait_leader 60 $rest); then
+    pass "node$leader took over from node$old"
+else
+    fail "no new leader among nodes $rest"
+    exit 1
+fi
+r=$(q "$leader" "SELECT pgraft.kv_put('after_failover', 'yes')")
+[ "$r" = "t" ] && pass "kv_put on the new leader returned true" \
+               || fail "kv_put on the new leader returned '$r'"
+start_node "$old"
+wait_for 60 "node$old to catch up" kv_is "$old" after_failover yes \
+    && pass "node$old caught up after restarting" || fail "node$old did not catch up"
+leader=$(wait_leader 30 1 2 3) && pass "all three agree on node$leader again" \
+    || fail "nodes disagree on the leader after the restart"
+
+# ---------------------------------------------------------------------------
+log "5. snapshot catch-up"
+lagger=$(others "$leader" | awk '{print $1}')
+stop_node "$lagger"
+# 1500 writes from ten sessions at once: enough for the leader to snapshot
+# and compact its log past everything the stopped node has.
+for w in 0 1 2 3 4 5 6 7 8 9; do
+    q "$leader" "SELECT count(*) FROM generate_series($((w * 150 + 1)), $((w * 150 + 150))) i
+                 WHERE pgraft.kv_put('snap_' || i, 'v' || i)" >/dev/null &
+done
+wait
+r=$(kv_count "$leader" snap_)
+[ "$r" = 1500 ] && pass "leader holds 1500 keys" || fail "leader holds $r keys"
+grep -q "compacted log to" "$WORKDIR/node$leader.log" \
+    && pass "leader compacted its log" || fail "leader never compacted its log"
+start_node "$lagger"
+wait_for 120 "node$lagger to hold 1500 keys" kv_count_is "$lagger" snap_ 1500 \
+    && pass "node$lagger caught up to 1500 keys" \
+    || fail "node$lagger holds $(kv_count "$lagger" snap_) of 1500 keys"
+kv_is "$lagger" snap_1500 v1500 && pass "node$lagger has the last value" \
+    || fail "node$lagger lacks the last value"
+
+# ---------------------------------------------------------------------------
+log "6. membership"
+victim=$(others "$leader" | awk '{print $2}')
+r=$(q "$leader" "SELECT pgraft.remove_node($victim)")
+[ "$r" = "t" ] && pass "remove_node($victim) returned true" \
+               || fail "remove_node($victim) returned '$r'"
+wait_for 15 "two members" members_are "$leader" 2 \
+    && pass "leader lists two members" || fail "leader does not list two members"
+stop_node "$victim"
+
+# The node rejoins with an empty raft state and 'existing', as a new member.
+rm -rf "$(datadir "$victim")/pgraft"
+mkdir -p "$(datadir "$victim")/pgraft"
+configure "$victim" existing "$TOKEN" 1 2 3
+r=$(q "$leader" "SELECT pgraft.add_node($victim, '127.0.0.1', $(peerport "$victim"))")
+[ "$r" = "t" ] && pass "add_node($victim) returned true" \
+               || fail "add_node($victim) returned '$r'"
+start_node "$victim"
+wait_for 120 "node$victim to rejoin" kv_count_is "$victim" snap_ 1500 \
+    && pass "node$victim rejoined and caught up" || fail "node$victim did not catch up"
+wait_for 30 "three members" members_are "$leader" 3 \
+    && pass "leader lists three members" || fail "leader does not list three members"
+
+# ---------------------------------------------------------------------------
+log "7. peer authentication"
+# Peers with the lower raft ID dial the higher ones, so the impostor lists
+# itself first: as ID 1 it dials nodes 2 and 3 claiming to be node 1, with
+# the wrong token.
+term_before=$(q "$leader" "SELECT pgraft.get_term()")
+create_node 4
+configure 4 new wrong-token 4 2 3
+start_node 4
+sleep 5
+if cat "$WORKDIR"/node[23].log | grep -q "rejecting peer connection.*failed authentication"; then
+    pass "nodes 2 and 3 rejected the impostor's handshake"
+else
+    fail "no authentication failure logged for the impostor"
+fi
+stop_node 4
+members_are "$leader" 3 && pass "membership unchanged" || fail "membership changed"
+l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
+    && pass "node$leader is still the leader" || fail "leadership changed to '$l'"
+[ "$(q "$leader" "SELECT pgraft.get_term()")" = "$term_before" ] \
+    && pass "term unchanged" || fail "term changed"
+
+# ---------------------------------------------------------------------------
+log "shutting down"
+for n in 1 2 3; do
+    stop_node "$n"
+done
+started=()
+
+if [ "$failures" -eq 0 ]; then
+    log "all cluster tests passed"
+    [ -n "$keep_workdir" ] || rm -rf "$WORKDIR"
+    exit 0
+fi
+log "$failures check(s) failed; logs are in $WORKDIR"
+exit 1

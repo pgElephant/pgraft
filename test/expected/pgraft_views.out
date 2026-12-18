@@ -1,0 +1,80 @@
+--
+-- Every view returns without error, and the ones that describe this node
+-- return exactly one row.
+--
+DO $$
+DECLARE
+    v text;
+BEGIN
+    FOR v IN SELECT c.relname FROM pg_class c
+              WHERE c.relnamespace = 'pgraft'::regnamespace AND c.relkind = 'v'
+              ORDER BY 1
+    LOOP
+        EXECUTE format('SELECT * FROM pgraft.%I', v);
+    END LOOP;
+END
+$$;
+SELECT c.relname AS view
+  FROM pg_class c
+ WHERE c.relnamespace = 'pgraft'::regnamespace AND c.relkind = 'v'
+ ORDER BY 1;
+        view        
+--------------------
+ apply_queue_status
+ cluster_info
+ cluster_overview
+ cluster_state
+ command_status
+ endpoint_health
+ endpoint_status
+ kv_store_status
+ log_status
+ member_details
+ member_list
+ member_list_legacy
+ nodes
+ worker_status
+(14 rows)
+
+SELECT count(*) AS rows FROM pgraft.worker_status;
+ rows 
+------
+    1
+(1 row)
+
+SELECT count(*) AS rows FROM pgraft.cluster_overview;
+ rows 
+------
+    1
+(1 row)
+
+SELECT count(*) AS rows FROM pgraft.apply_queue_status;
+ rows 
+------
+    1
+(1 row)
+
+SELECT queue_capacity > 0 AS has_capacity FROM pgraft.apply_queue_status;
+ has_capacity 
+--------------
+ t
+(1 row)
+
+-- Column shape of the command and apply-queue views.
+SELECT attname, format_type(atttypid, atttypmod)
+  FROM pg_attribute
+ WHERE attrelid = 'pgraft.command_status'::regclass AND attnum > 0
+ ORDER BY attnum;
+    attname    | format_type 
+---------------+-------------
+ command_id    | bigint
+ command_type  | text
+ status        | text
+ queued        | boolean
+ node_id       | integer
+ key           | text
+ client_id     | text
+ error_message | text
+(8 rows)
+
+DROP EXTENSION pgraft;

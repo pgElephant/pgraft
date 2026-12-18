@@ -8,6 +8,11 @@ EXTENSION = pgraft
 DATA = pgraft--2.0.sql pgraft--1.0--2.0.sql
 PGFILEDESC = "pgraft - PostgreSQL extension with etcd-io/raft integration"
 
+# Regression tests, run with "make installcheck" against a server that has
+# pgraft in shared_preload_libraries.  test/README.md has the details.
+REGRESS = pgraft_objects pgraft_nulls pgraft_privileges pgraft_views
+REGRESS_OPTS = --inputdir=test --outputdir=test
+
 # PostgreSQL configuration
 # Use pg_config from PATH, can be overridden: make PG_CONFIG=/path/to/pg_config
 PG_CONFIG ?= pg_config
