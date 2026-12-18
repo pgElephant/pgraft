@@ -1652,24 +1652,14 @@ func pgraft_go_remove_peer(nodeID C.int) (rc C.int) {
 		Type:   raftpb.ConfChangeRemoveNode,
 		NodeID: id,
 	}
+	// The transport is left alone here.  The node being removed may well be
+	// needed for the quorum that commits its own removal, so its connection
+	// and address are dropped from the apply path once the change has been
+	// applied, on every node alike.
 	if err := proposeConfChangeAndWait(node, cc); err != nil {
 		logError("cannot remove node %d: %v", id, err)
 		return proposeErrorCode(err)
 	}
-
-	// Now drop the connection and the address.
-	connMutex.Lock()
-	if conn, exists := connections[id]; exists {
-		if conn.Conn != nil {
-			conn.Conn.Close()
-		}
-		delete(connections, id)
-	}
-	connMutex.Unlock()
-
-	nodesMutex.Lock()
-	delete(nodes, id)
-	nodesMutex.Unlock()
 
 	logInfo("removed node %d", id)
 	return 0
@@ -2630,6 +2620,9 @@ func applyConfChange(cc raftpb.ConfChange) {
 		updateTransportMembership()
 	case raftpb.ConfChangeRemoveNode:
 		logInfo("Removed node %d from cluster", cc.NodeID)
+		// The change is applied, so the member no longer counts towards
+		// any quorum: only now drop its connection and address.
+		dropPeer(cc.NodeID)
 		// Update transport membership
 		updateTransportMembership()
 	case raftpb.ConfChangeUpdateNode:
@@ -2637,6 +2630,32 @@ func applyConfChange(cc raftpb.ConfChange) {
 		// Update transport membership
 		updateTransportMembership()
 	}
+}
+
+// dropPeer forgets a member that has left the configuration: its connection,
+// its address and its activity record.  This node itself is never dropped.
+func dropPeer(id uint64) {
+	if id == raftConfig.ID {
+		logInfo("this node (%d) has been removed from the cluster", id)
+		return
+	}
+
+	connMutex.Lock()
+	if mc, ok := connections[id]; ok {
+		if mc.Conn != nil {
+			mc.Conn.Close()
+		}
+		delete(connections, id)
+	}
+	connMutex.Unlock()
+
+	nodesMutex.Lock()
+	delete(nodes, id)
+	nodesMutex.Unlock()
+
+	peerLastHeardMutex.Lock()
+	delete(peerLastHeard, id)
+	peerLastHeardMutex.Unlock()
 }
 
 // Update transport membership to match Raft configuration
