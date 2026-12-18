@@ -435,7 +435,11 @@ Store a key-value pair (Raft-replicated).
 SELECT pgraft.kv_put('config/setting', 'value123');
 ```
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `true` when the operation has been committed and applied on the
+leader, `false` on a known rejection, or SQL `NULL` when pgraft has not
+confirmed the operation within ten seconds. A timed-out operation can still
+be applied; use the client ID shown in the warning to check
+`pgraft.command_status`.
 
 !!! note "Leader Only"
     Must be called on the leader node.
@@ -460,7 +464,8 @@ Delete a key-value pair (Raft-replicated).
 SELECT pgraft.kv_delete('config/setting');
 ```
 
-**Returns:** `boolean`
+**Returns:** the same outcomes as `pgraft.kv_put()`. Deleting a missing
+key is a successful no-op once the operation has been committed and applied.
 
 !!! note "Leader Only"
     Must be called on the leader node.
