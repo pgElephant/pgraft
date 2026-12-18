@@ -128,6 +128,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -504,12 +505,23 @@ func walHardStateRecord(buf []byte, hs raftpb.HardState) ([]byte, error) {
 }
 
 func walEntryRecords(buf []byte, entries []raftpb.Entry) ([]byte, error) {
+	const payloadOffset = walHeaderSize + 1
+	size := 0
 	for i := range entries {
-		data, err := entries[i].Marshal()
-		if err != nil {
+		size += payloadOffset + entries[i].Size()
+	}
+	buf = slices.Grow(buf, size)
+	for i := range entries {
+		end := len(buf) + payloadOffset + entries[i].Size()
+		record := buf[len(buf):end]
+		// Marshal directly into the final record instead of allocating and copying a payload.
+		if _, err := entries[i].MarshalToSizedBuffer(record[payloadOffset:]); err != nil {
 			return nil, err
 		}
-		buf = appendWALRecord(buf, walEntry, data)
+		record[walHeaderSize] = walEntry
+		binary.BigEndian.PutUint32(record[0:4], uint32(len(record)-walHeaderSize))
+		binary.BigEndian.PutUint32(record[4:8], crc32.Checksum(record[walHeaderSize:], walCRCTable))
+		buf = buf[:end]
 	}
 	return buf, nil
 }
