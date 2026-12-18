@@ -8,6 +8,11 @@ version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Parallel `make install` no longer races to copy the Go library before its
+  destination directory exists.
+
 ## [2.0] - 2026-12-18
 
 Correctness and security release, with one breaking change: every SQL object

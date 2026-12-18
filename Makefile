@@ -102,7 +102,8 @@ DESTDIR ?=
 # Install targets
 install: all install-go-lib
 
-install-go-lib: $(GO_RAFT_LIB)
+# PGXS must create the destination before this parallel install rule runs.
+install-go-lib: $(GO_RAFT_LIB) | installdirs
 	$(INSTALL_SHLIB) $(GO_RAFT_LIB) '$(DESTDIR)$(pkglibdir)/pgraft_go.$(GO_RAFT_EXT)'
 
 # Development flags
