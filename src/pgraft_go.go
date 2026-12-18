@@ -111,6 +111,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/ioutil"
 	"log"
@@ -149,15 +150,22 @@ type ClusterState struct {
 	CommitIndex uint64            `json:"commit_index"`
 }
 
-// PersistentStorage wraps MemoryStorage with disk persistence
+// PersistentStorage wraps MemoryStorage with disk persistence: an
+// append-only write-ahead log (see "Raft write-ahead log" below).
 type PersistentStorage struct {
 	*raft.MemoryStorage
 	dataDir string
 	nodeID  uint64
-	mu      sync.RWMutex
+
+	mu     sync.Mutex // serializes writers of the log file
+	wal    *os.File   // open for appending
+	size   int64      // length of the valid log
+	broken error      // set once the log can no longer be trusted
+	closed bool       // set by Close
 }
 
-// StorageState represents the persistent state
+// StorageState is the layout of the JSON state file that this storage
+// replaced; it is read only to migrate an existing node.
 type StorageState struct {
 	HardState raftpb.HardState `json:"hard_state"`
 	Entries   []raftpb.Entry   `json:"entries"`
@@ -256,7 +264,13 @@ func logWarning(format string, args ...interface{}) {
 	logMessage("WARNING", format, args...)
 }
 
-// NewPersistentStorage creates a new persistent storage
+// NewPersistentStorage opens the node's raft storage in dataDir, migrating a
+// JSON state file left by an earlier version, and recovers its contents.
+//
+// Only the absence of any state means a fresh start.  State that exists but
+// cannot be read holds the term and vote this node has already given out,
+// and starting without them would let it vote twice in the same term, so it
+// is an error.
 func NewPersistentStorage(nodeID uint64, dataDir string) (*PersistentStorage, error) {
 	ps := &PersistentStorage{
 		MemoryStorage: raft.NewMemoryStorage(),
@@ -264,20 +278,13 @@ func NewPersistentStorage(nodeID uint64, dataDir string) (*PersistentStorage, er
 		nodeID:        nodeID,
 	}
 
-	// Create data directory if it doesn't exist
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create data directory: %v", err)
 	}
 
-	// Load existing state from disk.  Only a missing state file means a
-	// fresh start; loadFromDisk returns nil in that case.  A file that exists
-	// but cannot be read or parsed holds the term and vote this node has
-	// already given out, and starting without them would let it vote twice
-	// in the same term, so it has to stop startup instead.
-	if err := ps.loadFromDisk(); err != nil {
-		return nil, fmt.Errorf("cannot load raft state from %s: %v", ps.getStatePath(), err)
+	if err := ps.open(); err != nil {
+		return nil, fmt.Errorf("cannot load raft state from %s: %v", ps.walPath(), err)
 	}
-
 	return ps, nil
 }
 
@@ -286,11 +293,9 @@ func (ps *PersistentStorage) getStatePath() string {
 	return filepath.Join(ps.dataDir, fmt.Sprintf("node_%d_state.json", ps.nodeID))
 }
 
-// loadFromDisk loads the persistent state from disk
-func (ps *PersistentStorage) loadFromDisk() error {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
+// loadLegacyJSON loads the JSON state file written by earlier versions into
+// the in-memory storage.  It returns nil if there is no such file.
+func (ps *PersistentStorage) loadLegacyJSON() error {
 	statePath := ps.getStatePath()
 	if _, err := os.Stat(statePath); err != nil {
 		if os.IsNotExist(err) {
@@ -422,188 +427,554 @@ func syncDir(dir string) error {
 	return d.Close()
 }
 
-// saveToDisk saves the current state to disk.
+// Raft write-ahead log.
 //
-// Takes the write lock, not a read lock: this function is the sole writer of
-// the state file, and two concurrent callers would race on the single
-// "<state>.tmp" path and publish an interleaved, corrupt file.
-func (ps *PersistentStorage) saveToDisk() error {
+// The raft state lives in one append-only file, node_<id>.wal.  It used to
+// be a JSON file that was rewritten in full, with fsync, on every append and
+// every HardState change, so every write cost as much as the whole log.  Now
+// a Ready appends just its own records and syncs once.
+//
+// Each record is
+//
+//	length (4 bytes) | CRC-32C (4 bytes) | type (1 byte) | payload
+//
+// where length counts the type byte and the payload, and the CRC covers the
+// same bytes.  Record types:
+//
+//	walHardState  a raftpb.HardState
+//	walEntry      one raftpb.Entry
+//	walSnapshot   the log's base (index and term of the entry just before
+//	              the first one held) followed by a raftpb.Snapshot
+//
+// Replaying the records in order into an empty MemoryStorage rebuilds it:
+// entries overwrite conflicting ones exactly as Append does, and a snapshot
+// record discards everything before it.  When the log is compacted or a
+// snapshot is taken, the file is rewritten as a checkpoint - one snapshot
+// record, the HardState and the remaining entries - into a temporary file
+// that is synced and renamed over the old one, so the file stays bounded and
+// a crash leaves either the old or the new one.
+//
+// On startup a damaged record is a hard error, except at the very end of the
+// file: a record that runs past the end, or a final record whose CRC does
+// not match, is what a crash in the middle of an append leaves behind, and
+// it is cut off.  Nothing after it was ever acknowledged.
+const (
+	walHardState byte = 1
+	walEntry     byte = 2
+	walSnapshot  byte = 3
+
+	walHeaderSize    = 8
+	walMaxRecordSize = 1 << 30
+)
+
+var walCRCTable = crc32.MakeTable(crc32.Castagnoli)
+
+func (ps *PersistentStorage) walPath() string {
+	return filepath.Join(ps.dataDir, fmt.Sprintf("node_%d.wal", ps.nodeID))
+}
+
+// appendWALRecord appends one encoded record to buf.
+func appendWALRecord(buf []byte, typ byte, payload []byte) []byte {
+	var hdr [walHeaderSize]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(1+len(payload)))
+	crc := crc32.Update(0, walCRCTable, []byte{typ})
+	crc = crc32.Update(crc, walCRCTable, payload)
+	binary.BigEndian.PutUint32(hdr[4:8], crc)
+	buf = append(buf, hdr[:]...)
+	buf = append(buf, typ)
+	return append(buf, payload...)
+}
+
+func walHardStateRecord(buf []byte, hs raftpb.HardState) ([]byte, error) {
+	data, err := hs.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return appendWALRecord(buf, walHardState, data), nil
+}
+
+func walEntryRecords(buf []byte, entries []raftpb.Entry) ([]byte, error) {
+	for i := range entries {
+		data, err := entries[i].Marshal()
+		if err != nil {
+			return nil, err
+		}
+		buf = appendWALRecord(buf, walEntry, data)
+	}
+	return buf, nil
+}
+
+func walSnapshotRecord(buf []byte, baseIndex, baseTerm uint64, snap raftpb.Snapshot) ([]byte, error) {
+	data, err := snap.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	payload := make([]byte, 16, 16+len(data))
+	binary.BigEndian.PutUint64(payload[0:8], baseIndex)
+	binary.BigEndian.PutUint64(payload[8:16], baseTerm)
+	return appendWALRecord(buf, walSnapshot, append(payload, data...)), nil
+}
+
+// walRecord is one record read back from the log.
+type walRecord struct {
+	typ     byte
+	payload []byte
+}
+
+// readWAL splits the contents of a log file into records.  It returns the
+// records and the length of the valid prefix; if that is shorter than data,
+// the rest is a torn final record that the caller must cut off.  A damaged
+// record anywhere else is an error.
+func readWAL(data []byte) ([]walRecord, int64, error) {
+	var records []walRecord
+	off := 0
+	for off < len(data) {
+		rest := len(data) - off
+		if rest < walHeaderSize {
+			return records, int64(off), nil // torn header
+		}
+		length := int(binary.BigEndian.Uint32(data[off : off+4]))
+		crc := binary.BigEndian.Uint32(data[off+4 : off+8])
+
+		if length == 0 {
+			if allZero(data[off:]) {
+				return records, int64(off), nil // zero-filled tail
+			}
+			return nil, 0, fmt.Errorf("invalid record length 0 at offset %d", off)
+		}
+		if walHeaderSize+length > rest {
+			return records, int64(off), nil // runs past the end
+		}
+		if length > walMaxRecordSize {
+			return nil, 0, fmt.Errorf("invalid record length %d at offset %d", length, off)
+		}
+
+		body := data[off+walHeaderSize : off+walHeaderSize+length]
+		if crc32.Checksum(body, walCRCTable) != crc {
+			if off+walHeaderSize+length == len(data) {
+				return records, int64(off), nil // torn final record
+			}
+			return nil, 0, fmt.Errorf("checksum mismatch in record at offset %d", off)
+		}
+
+		records = append(records, walRecord{typ: body[0], payload: body[1:]})
+		off += walHeaderSize + length
+	}
+	return records, int64(off), nil
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// replayWAL rebuilds a MemoryStorage from log records.
+func replayWAL(ms *raft.MemoryStorage, records []walRecord) error {
+	var pending *raftpb.Snapshot // snapshot taken above the log's base
+
+	for i, rec := range records {
+		switch rec.typ {
+		case walHardState:
+			var hs raftpb.HardState
+			if err := hs.Unmarshal(rec.payload); err != nil {
+				return fmt.Errorf("record %d: bad HardState: %v", i, err)
+			}
+			if err := ms.SetHardState(hs); err != nil {
+				return fmt.Errorf("record %d: %v", i, err)
+			}
+
+		case walEntry:
+			var e raftpb.Entry
+			if err := e.Unmarshal(rec.payload); err != nil {
+				return fmt.Errorf("record %d: bad entry: %v", i, err)
+			}
+			last, _ := ms.LastIndex()
+			if e.Index > last+1 {
+				return fmt.Errorf("record %d: entry %d leaves a gap after %d", i, e.Index, last)
+			}
+			if err := ms.Append([]raftpb.Entry{e}); err != nil {
+				return fmt.Errorf("record %d: %v", i, err)
+			}
+
+		case walSnapshot:
+			if len(rec.payload) < 16 {
+				return fmt.Errorf("record %d: short snapshot record", i)
+			}
+			baseIndex := binary.BigEndian.Uint64(rec.payload[0:8])
+			baseTerm := binary.BigEndian.Uint64(rec.payload[8:16])
+			var snap raftpb.Snapshot
+			if err := snap.Unmarshal(rec.payload[16:]); err != nil {
+				return fmt.Errorf("record %d: bad snapshot: %v", i, err)
+			}
+
+			// Reset the log to start after the base.  When the snapshot is
+			// at the base it is the base; otherwise the base carries the
+			// snapshot's configuration, and the snapshot itself is restored
+			// once the entries up to it have been replayed.
+			pending = nil
+			start := raftpb.Snapshot{Metadata: raftpb.SnapshotMetadata{
+				Index: baseIndex, Term: baseTerm, ConfState: snap.Metadata.ConfState,
+			}}
+			if !raft.IsEmptySnap(snap) {
+				if snap.Metadata.Index == baseIndex {
+					start = snap
+				} else if snap.Metadata.Index > baseIndex {
+					pending = &snap
+				}
+			}
+			if baseIndex > 0 {
+				if err := ms.ApplySnapshot(start); err != nil && err != raft.ErrSnapOutOfDate {
+					return fmt.Errorf("record %d: %v", i, err)
+				}
+			}
+
+		default:
+			return fmt.Errorf("record %d: unknown type %d", i, rec.typ)
+		}
+	}
+
+	if pending != nil {
+		cs := pending.Metadata.ConfState
+		if _, err := ms.CreateSnapshot(pending.Metadata.Index, &cs, pending.Data); err != nil &&
+			err != raft.ErrSnapOutOfDate {
+			return fmt.Errorf("cannot restore snapshot at index %d: %v", pending.Metadata.Index, err)
+		}
+	}
+
+	// The commit index may not point past the log we actually hold.
+	hs, _, _ := ms.InitialState()
+	last, _ := ms.LastIndex()
+	if hs.Commit > last {
+		logWarning("HardState.Commit (%d) exceeds the last log index (%d), clamping", hs.Commit, last)
+		hs.Commit = last
+		if err := ms.SetHardState(hs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// open recovers the storage from the log, migrating a JSON state file first
+// if that is all there is, and opens the log for appending.
+func (ps *PersistentStorage) open() error {
+	path := ps.walPath()
+	legacy := ps.getStatePath()
+
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		records, valid, err := readWAL(data)
+		if err != nil {
+			return err
+		}
+		if valid < int64(len(data)) {
+			logWarning("discarding %d bytes of a torn record at the end of %s",
+				int64(len(data))-valid, path)
+			if err := os.Truncate(path, valid); err != nil {
+				return fmt.Errorf("cannot truncate torn record: %v", err)
+			}
+		}
+		if err := replayWAL(ps.MemoryStorage, records); err != nil {
+			return err
+		}
+		// A migration that wrote the log but stopped before renaming the
+		// old file leaves it behind; the log is authoritative.
+		if _, err := os.Stat(legacy); err == nil {
+			if err := retireLegacyState(legacy, ps.dataDir); err != nil {
+				return err
+			}
+		}
+
+	case os.IsNotExist(err):
+		if _, err := os.Stat(legacy); err == nil {
+			// Upgrade from the JSON state file, once.
+			if err := ps.loadLegacyJSON(); err != nil {
+				return fmt.Errorf("cannot migrate %s: %v", legacy, err)
+			}
+			if err := ps.checkpointLocked(); err != nil {
+				return fmt.Errorf("cannot migrate %s: %v", legacy, err)
+			}
+			if err := retireLegacyState(legacy, ps.dataDir); err != nil {
+				return err
+			}
+			logInfo("migrated raft state from %s to %s", legacy, path)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to stat state file: %v", err)
+		} else {
+			logInfo("no existing raft state for node %d", ps.nodeID)
+		}
+
+	default:
+		return err
+	}
+
+	if ps.wal == nil {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+		if err != nil {
+			return err
+		}
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return err
+		}
+		ps.wal, ps.size = f, st.Size()
+		if err := syncDir(ps.dataDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// retireLegacyState renames a migrated JSON state file out of the way, so it
+// is neither read again nor lost.
+func retireLegacyState(legacy, dir string) error {
+	if err := os.Rename(legacy, legacy+".migrated"); err != nil {
+		return fmt.Errorf("cannot rename %s after migration: %v", legacy, err)
+	}
+	return syncDir(dir)
+}
+
+// writeWAL appends encoded records and syncs them.  If the write fails, the
+// file is cut back to where it was, so that a retry does not leave a damaged
+// record in the middle of the log.  A failed fsync cannot be retried safely
+// (the kernel may have dropped the dirty pages), so it makes the storage
+// unusable until the process restarts and replays what is really on disk.
+func (ps *PersistentStorage) writeWAL(buf []byte) error {
+	if ps.broken != nil {
+		return ps.broken
+	}
+	if ps.wal == nil {
+		return errors.New("raft log is closed")
+	}
+	if len(buf) == 0 {
+		return nil
+	}
+
+	if _, err := ps.wal.Write(buf); err != nil {
+		if terr := ps.wal.Truncate(ps.size); terr != nil {
+			ps.broken = fmt.Errorf("raft log is damaged and must be recovered by a restart: "+
+				"write failed (%v) and could not be undone (%v)", err, terr)
+		}
+		recordPersistenceFailure(err)
+		return err
+	}
+	if err := ps.wal.Sync(); err != nil {
+		ps.broken = fmt.Errorf("raft log could not be synced and must be recovered by a restart: %v", err)
+		recordPersistenceFailure(err)
+		return ps.broken
+	}
+	ps.size += int64(len(buf))
+	persistenceSucceeded()
+	return nil
+}
+
+// SaveReady makes the snapshot, entries and HardState of a Ready durable
+// with a single write and a single sync, and then installs them in memory.
+// It can be called again for the same Ready after a failure.
+func (ps *PersistentStorage) SaveReady(snap raftpb.Snapshot, entries []raftpb.Entry, hs raftpb.HardState) error {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
-	// Get current state from memory storage
-	hardState, _, err := ps.MemoryStorage.InitialState()
-	if err != nil {
-		recordPersistenceFailure(err)
-		return fmt.Errorf("failed to get initial state: %v", err)
+	var buf []byte
+	var err error
+	if !raft.IsEmptySnap(snap) {
+		if buf, err = walSnapshotRecord(buf, snap.Metadata.Index, snap.Metadata.Term, snap); err != nil {
+			return err
+		}
+	}
+	if buf, err = walEntryRecords(buf, entries); err != nil {
+		return err
+	}
+	if !raft.IsEmptyHardState(hs) {
+		if buf, err = walHardStateRecord(buf, hs); err != nil {
+			return err
+		}
+	}
+	if err := ps.writeWAL(buf); err != nil {
+		return fmt.Errorf("failed to persist raft state: %w", err)
 	}
 
-	firstIndex, err := ps.MemoryStorage.FirstIndex()
+	// ErrSnapOutOfDate means memory already holds this snapshot or a newer
+	// one, which is the case when this is a retry.
+	if !raft.IsEmptySnap(snap) {
+		if err := ps.MemoryStorage.ApplySnapshot(snap); err != nil && err != raft.ErrSnapOutOfDate {
+			return err
+		}
+	}
+	if len(entries) > 0 {
+		if err := ps.MemoryStorage.Append(entries); err != nil {
+			return err
+		}
+	}
+	if !raft.IsEmptyHardState(hs) {
+		if err := ps.MemoryStorage.SetHardState(hs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetHardState persists the HardState and then installs it in memory.
+func (ps *PersistentStorage) SetHardState(hs raftpb.HardState) error {
+	return ps.SaveReady(raftpb.Snapshot{}, nil, hs)
+}
+
+// Append persists entries and then installs them in memory.
+func (ps *PersistentStorage) Append(entries []raftpb.Entry) error {
+	return ps.SaveReady(raftpb.Snapshot{}, entries, raftpb.HardState{})
+}
+
+// ApplySnapshot persists a snapshot received from the leader and then
+// installs it in memory.
+func (ps *PersistentStorage) ApplySnapshot(snapshot raftpb.Snapshot) error {
+	return ps.SaveReady(snapshot, nil, raftpb.HardState{})
+}
+
+// CreateSnapshot takes a snapshot of the in-memory storage and checkpoints
+// the log so that the snapshot survives a restart.
+func (ps *PersistentStorage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (raftpb.Snapshot, error) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	snap, err := ps.MemoryStorage.CreateSnapshot(i, cs, data)
 	if err != nil {
-		recordPersistenceFailure(err)
-		return fmt.Errorf("failed to get first index: %v", err)
+		return snap, err
+	}
+	if err := ps.checkpointLocked(); err != nil {
+		return snap, fmt.Errorf("failed to persist snapshot: %w", err)
+	}
+	return snap, nil
+}
+
+// Compact discards the log up to compactIndex and checkpoints it.
+func (ps *PersistentStorage) Compact(compactIndex uint64) error {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if err := ps.MemoryStorage.Compact(compactIndex); err != nil {
+		return err
+	}
+	if err := ps.checkpointLocked(); err != nil {
+		return fmt.Errorf("failed to persist after compaction: %w", err)
+	}
+	return nil
+}
+
+// checkpointLocked rewrites the log from the in-memory storage: a snapshot
+// record for the base and the latest snapshot, the HardState, and every
+// entry still held.  The new file is synced and renamed over the old one.
+func (ps *PersistentStorage) checkpointLocked() error {
+	if ps.broken != nil {
+		return ps.broken
+	}
+	if ps.closed {
+		return errors.New("raft log is closed")
 	}
 
-	lastIndex, err := ps.MemoryStorage.LastIndex()
+	ms := ps.MemoryStorage
+	first, err := ms.FirstIndex()
 	if err != nil {
-		recordPersistenceFailure(err)
-		return fmt.Errorf("failed to get last index: %v", err)
+		return err
+	}
+	last, err := ms.LastIndex()
+	if err != nil {
+		return err
+	}
+	baseIndex := first - 1
+	baseTerm, err := ms.Term(baseIndex)
+	if err != nil {
+		return err
+	}
+	snap, err := ms.Snapshot()
+	if err != nil {
+		return err
+	}
+	hs, _, err := ms.InitialState()
+	if err != nil {
+		return err
 	}
 
-	var entries []raftpb.Entry
-	if lastIndex >= firstIndex {
-		// maxSize MUST be unbounded here.
-		//
-		// Entries() runs its result through limitSize(), which stops as soon as
-		// the accumulated size exceeds maxSize but always keeps at least the
-		// first entry. Passing 0 therefore returned exactly ONE entry, so every
-		// copy of the log written to disk held only entry firstIndex - the rest
-		// was silently dropped on every save, and a restart recovered a
-		// one-entry log with a commit index far past it.
-		entries, err = ps.MemoryStorage.Entries(firstIndex, lastIndex+1, math.MaxUint64)
+	var buf []byte
+	if buf, err = walSnapshotRecord(buf, baseIndex, baseTerm, snap); err != nil {
+		return err
+	}
+	if last >= first {
+		// maxSize must be unbounded, or Entries returns a single entry.
+		entries, err := ms.Entries(first, last+1, math.MaxUint64)
 		if err != nil {
-			recordPersistenceFailure(err)
-			return fmt.Errorf("failed to get entries: %v", err)
+			return err
 		}
-
-		if want := int(lastIndex - firstIndex + 1); len(entries) != want {
-			logWarning("persisting %d of %d log entries (%d..%d)",
-				len(entries), want, firstIndex, lastIndex)
+		if buf, err = walEntryRecords(buf, entries); err != nil {
+			return err
 		}
 	}
-
-	// Get snapshot if available
-	snapshot, err := ps.MemoryStorage.Snapshot()
-	var snapshotPtr *raftpb.Snapshot
-	if err == nil && !raft.IsEmptySnap(snapshot) {
-		snapshotPtr = &snapshot
+	if !raft.IsEmptyHardState(hs) {
+		if buf, err = walHardStateRecord(buf, hs); err != nil {
+			return err
+		}
 	}
 
-	// CRITICAL FIX: Validate that commit index doesn't exceed available entries
-	// If HardState.Commit > lastIndex, clamp it to lastIndex to prevent corruption
-	validatedHardState := hardState
-	if validatedHardState.Commit > lastIndex {
-		logWarning("WARNING: HardState.Commit (%d) exceeds lastIndex (%d), clamping to %d to prevent corruption",
-			validatedHardState.Commit, lastIndex, lastIndex)
-		validatedHardState.Commit = lastIndex
-	}
-
-	state := StorageState{
-		HardState: validatedHardState,
-		Entries:   entries,
-		Snapshot:  snapshotPtr,
-	}
-
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
+	path := ps.walPath()
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, buf, 0600); err != nil {
 		recordPersistenceFailure(err)
-		return fmt.Errorf("failed to marshal state: %v", err)
+		return err
 	}
-
-	statePath := ps.getStatePath()
-	tmpPath := statePath + ".tmp"
-
-	// Write to a temporary file, fsync it, rename, then fsync the directory.
-	// Every step is required for the rename to leave durable state behind.
-	if err := writeFileSync(tmpPath, data, 0644); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		recordPersistenceFailure(err)
-		return fmt.Errorf("failed to write temporary state file: %v", err)
+		return err
 	}
-
-	if err := os.Rename(tmpPath, statePath); err != nil {
-		recordPersistenceFailure(err)
-		return fmt.Errorf("failed to rename state file: %v", err)
-	}
-
 	if err := syncDir(ps.dataDir); err != nil {
+		ps.broken = fmt.Errorf("raft log directory could not be synced and must be recovered by a restart: %v", err)
 		recordPersistenceFailure(err)
-		return fmt.Errorf("failed to sync data directory: %v", err)
+		return ps.broken
 	}
 
+	// The old file handle points at the replaced file.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		ps.broken = fmt.Errorf("cannot reopen the raft log after a checkpoint: %v", err)
+		return ps.broken
+	}
+	if ps.wal != nil {
+		ps.wal.Close()
+	}
+	ps.wal, ps.size = f, int64(len(buf))
+	persistenceSucceeded()
+	return nil
+}
+
+// Close syncs and closes the log.
+func (ps *PersistentStorage) Close() error {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if ps.wal == nil {
+		return nil
+	}
+	err := ps.wal.Sync()
+	if cerr := ps.wal.Close(); err == nil {
+		err = cerr
+	}
+	ps.wal = nil
+	ps.closed = true
+	return err
+}
+
+// persistenceSucceeded records a successful write.
+func persistenceSucceeded() {
 	persistenceMutex.Lock()
 	lastPersistenceTime = time.Now()
 	persistenceMutex.Unlock()
 
-	if atomic.LoadInt64(&persistenceFailureCount) > 0 {
-		logInfo("persistence recovered after %d failures",
-			atomic.LoadInt64(&persistenceFailureCount))
-		atomic.StoreInt64(&persistenceFailureCount, 0)
+	if n := atomic.SwapInt64(&persistenceFailureCount, 0); n > 0 {
+		logInfo("persistence recovered after %d failures", n)
 	}
-
-	return nil
-}
-
-// SetHardState sets the hard state and persists it.
-//
-// The persistence error is returned, NOT swallowed. HardState carries the term
-// and the vote; if it is not durable and we report success anyway, raft goes on
-// to send messages and Advance() believing a vote is recorded that a crash will
-// erase - which is exactly how one term ends up with two leaders.
-func (ps *PersistentStorage) SetHardState(hs raftpb.HardState) error {
-	if err := ps.MemoryStorage.SetHardState(hs); err != nil {
-		return err
-	}
-
-	if err := ps.saveToDisk(); err != nil {
-		return fmt.Errorf("failed to persist hard state: %w", err)
-	}
-
-	return nil
-}
-
-// Append appends entries and persists them.
-//
-// As with SetHardState, a persistence failure is returned rather than logged
-// and ignored: acknowledging entries that are not on disk loses committed data.
-func (ps *PersistentStorage) Append(entries []raftpb.Entry) error {
-	if err := ps.MemoryStorage.Append(entries); err != nil {
-		return err
-	}
-
-	if err := ps.saveToDisk(); err != nil {
-		return fmt.Errorf("failed to persist %d entries: %w", len(entries), err)
-	}
-
-	return nil
-}
-
-// ApplySnapshot applies a snapshot and persists it.
-//
-// ErrSnapOutOfDate from the in-memory storage means it already holds this
-// snapshot or a newer one.  That is the normal case when the write is being
-// retried after a persistence failure, since the first attempt installed the
-// snapshot in memory before failing to save it, so it is not an error here:
-// what is in memory still has to reach the disk.
-func (ps *PersistentStorage) ApplySnapshot(snapshot raftpb.Snapshot) error {
-	if err := ps.MemoryStorage.ApplySnapshot(snapshot); err != nil && err != raft.ErrSnapOutOfDate {
-		return err
-	}
-
-	// Persist to disk
-	if err := ps.saveToDisk(); err != nil {
-		return fmt.Errorf("failed to persist snapshot: %w", err)
-	}
-
-	return nil
-}
-
-// Compact compacts the log up to compactIndex and persists
-func (ps *PersistentStorage) Compact(compactIndex uint64) error {
-	if err := ps.MemoryStorage.Compact(compactIndex); err != nil {
-		return err
-	}
-
-	// Persist to disk
-	if err := ps.saveToDisk(); err != nil {
-		return fmt.Errorf("failed to persist after compaction: %w", err)
-	}
-
-	return nil
-}
-
-// Close ensures all data is persisted and resources are cleaned up
-func (ps *PersistentStorage) Close() error {
-	return ps.saveToDisk()
 }
 
 // Additional required global variables
@@ -1796,36 +2167,16 @@ func raftProcessingLoop() {
 }
 
 // persistReady makes the snapshot, entries and HardState of a Ready durable,
-// in that order.  It can be called again for the same Ready after a failure:
-// every step first updates the in-memory storage, which accepts being given
-// the same data twice, and then rewrites the state file from it.
+// with one write and one sync.  It can be called again for the same Ready
+// after a failure.
 func persistReady(rd raft.Ready) error {
-	// 1. Persist snapshot to storage first (before appending entries).
+	if err := raftStorage.SaveReady(rd.Snapshot, rd.Entries, rd.HardState); err != nil {
+		return err
+	}
 	if !raft.IsEmptySnap(rd.Snapshot) {
-		logInfo("Applying snapshot at index %d, term %d to storage", rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term)
-		if err := raftStorage.ApplySnapshot(rd.Snapshot); err != nil {
-			return err
-		}
+		logInfo("installed snapshot at index %d, term %d",
+			rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term)
 	}
-
-	// 2. Persist entries BEFORE HardState so HardState.Commit never references
-	//    entries that are not yet on disk.
-	if len(rd.Entries) > 0 {
-		if err := raftStorage.Append(rd.Entries); err != nil {
-			return err
-		}
-		debugLog("Persisted %d entries", len(rd.Entries))
-	}
-
-	// 3. Persist HardState after entries are safely on disk.
-	if !raft.IsEmptyHardState(rd.HardState) {
-		if err := raftStorage.SetHardState(rd.HardState); err != nil {
-			return fmt.Errorf("HardState term=%d, vote=%d: %w",
-				rd.HardState.Term, rd.HardState.Vote, err)
-		}
-		debugLog("Persisted HardState: term=%d, vote=%d, commit=%d", rd.HardState.Term, rd.HardState.Vote, rd.HardState.Commit)
-	}
-
 	return nil
 }
 
