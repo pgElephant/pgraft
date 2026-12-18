@@ -5,7 +5,9 @@ package main
 // pgraft_go.go and does not need this file.
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -205,5 +207,59 @@ func TestCorruptJSONStateIsAnError(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "node_1_state.json"), []byte("{\"hard_state\":"), 0600)
 	if _, err := NewPersistentStorage(1, dir); err == nil {
 		t.Fatal("a corrupt JSON state file was accepted")
+	}
+}
+
+func TestWALEntryBytesMatchMarshal(t *testing.T) {
+	prefix, err := walHardStateRecord(nil, raftpb.HardState{Term: 25, Commit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := []raftpb.Entry{
+		{Index: 1, Term: 25},
+		{Index: 130, Term: 25, Data: []byte{}},
+		{Index: 16383, Term: 25, Type: raftpb.EntryConfChange, Data: bytes.Repeat([]byte("kv"), 256)},
+	}
+	want := append([]byte(nil), prefix...)
+	for i := range entries {
+		payload, err := entries[i].Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = appendWALRecord(want, walEntry, payload)
+	}
+	for _, spare := range []int{0, len(want)} {
+		buf := make([]byte, len(prefix), len(prefix)+spare)
+		copy(buf, prefix)
+		got, err := walEntryRecords(buf, entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("entry encoding differs from Marshal (spare capacity %d)", spare)
+		}
+	}
+}
+
+var benchmarkWALBytes []byte
+
+func BenchmarkWALEntryEncoding(b *testing.B) {
+	for _, count := range []int{1, 64, 1024} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			entries := testEntries(1, uint64(count), 3)
+			for i := range entries {
+				entries[i].Data = bytes.Repeat([]byte("kv"), 128)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(count * 256))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var err error
+				benchmarkWALBytes, err = walEntryRecords(nil, entries)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
