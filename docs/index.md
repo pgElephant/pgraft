@@ -18,21 +18,21 @@
 
 ## Overview
 
-**pgraft** is a PostgreSQL extension that implements the Raft consensus algorithm for distributed PostgreSQL clusters. It provides:
+**pgraft** embeds a Raft group in PostgreSQL for leader election and
+a replicated key/value store. It replicates pgraft key/value writes and
+Raft membership changes, not PostgreSQL tables, SQL statements, or DDL.
+It does not promote PostgreSQL standbys or move client connections.
 
-- **Automatic leader election**
-- **Crash-safe log replication**
-- **100% split-brain prevention**
-- **Zero-downtime failover**
-- **Unified configuration and monitoring**
+See [limits and operational behavior](operations/limits.md) for the
+boundary between pgraft and PostgreSQL replication.
 
 ## Detailed Features List
 
 - **Raft Consensus Engine**: Embedded etcd-io/raft for proven, production-grade consensus
-- **Automatic Leader Election**: Quorum-based, deterministic, and fully automated
-- **Crash-Safe Log Replication**: All state changes are replicated and persisted across nodes
-- **100% Split-Brain Prevention**: Mathematical guarantee—never more than one leader per term
-- **Zero-Downtime Failover**: Seamless failover with sub-second detection and recovery
+- **Automatic Leader Election**: Raft elects a leader when a voting majority is available
+- **Replicated pgraft State**: The Raft log carries pgraft key/value writes and membership changes
+- **Single Raft Leader Per Term**: Raft election safety applies to the pgraft group, not PostgreSQL primary roles
+- **Raft Leader Recovery**: The group can elect a replacement leader; writes can pause during the election
 - **Leader-Driven Cluster Management**: Node addition/removal and configuration changes are always performed by the elected leader and automatically replicated
 - **Background Worker Architecture**: PostgreSQL C background worker drives Raft ticks and state transitions
 - **Persistent Storage**: HardState, log entries, and snapshots survive crashes and restarts
@@ -85,14 +85,13 @@ Persist → Send → Apply → Advance
 
 ## Why pgraft?
 
-### Split-Brain Protection
+### Raft Quorum
 
-pgraft provides **100% split-brain protection** through:
-
-- **Quorum Requirement**: Leader needs majority votes (N/2 + 1)
-- **Term Monotonicity**: Higher term always wins
-- **Log Completeness**: Only up-to-date nodes can be elected
-- **Single Leader Per Term**: Mathematical guarantee from Raft algorithm
+A candidate needs votes from a majority of the Raft group. Raft elects at
+most one leader per term, and a leader that can no longer contact a quorum
+steps down after a timeout. These properties govern the Raft group; they
+do not prevent separate PostgreSQL servers from accepting ordinary SQL
+writes.
 
 ### Automatic Replication
 
