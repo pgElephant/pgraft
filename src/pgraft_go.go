@@ -249,6 +249,37 @@ var (
 	connections map[uint64]*ManagedConnection
 )
 
+// Peer activity.  peerLastHeard records when a raft message last arrived from
+// each peer, and peerActivityWindow is the election timeout in wall-clock
+// time: a peer that has been silent for longer than that is not active.
+//
+// This is deliberately not raft's Progress.RecentActive.  With CheckQuorum
+// raft clears that flag for every follower at each quorum check and sets it
+// again only when the follower's next message arrives, so a reader that looks
+// just after a check sees a healthy follower as inactive.
+var (
+	peerLastHeard      = make(map[uint64]time.Time)
+	peerLastHeardMutex sync.RWMutex
+	peerActivityWindow time.Duration
+)
+
+// notePeerHeard records that a raft message from the peer has just arrived.
+func notePeerHeard(id uint64) {
+	now := time.Now()
+	peerLastHeardMutex.Lock()
+	peerLastHeard[id] = now
+	peerLastHeardMutex.Unlock()
+}
+
+// peerHeardRecently says whether a raft message arrived from the peer within
+// the last election timeout.
+func peerHeardRecently(id uint64, now time.Time) bool {
+	peerLastHeardMutex.RLock()
+	last, ok := peerLastHeard[id]
+	peerLastHeardMutex.RUnlock()
+	return ok && now.Sub(last) <= peerActivityWindow
+}
+
 // Debug logging control
 var debugEnabled bool = false
 
@@ -864,13 +895,12 @@ func pgraft_go_get_nodes() *C.char {
 		isLeader = (status.RaftState == raft.StateLeader)
 
 		if isLeader {
-			// The leader tracks each follower's activity: RecentActive is
-			// set when a message arrives from the follower and cleared at
-			// every election timeout by CheckQuorum, so it says whether the
-			// follower has been heard from within the last timeout.  The
-			// leader itself is always active.
-			for id, pr := range status.Progress {
-				activeNodes[id] = pr.RecentActive || id == status.ID
+			// Every follower answers the leader's heartbeats, so a follower
+			// is active if a message has arrived from it within the last
+			// election timeout.  The leader itself is always active.
+			now := time.Now()
+			for id := range status.Progress {
+				activeNodes[id] = id == status.ID || peerHeardRecently(id, now)
 			}
 		} else {
 			// Followers: can't use Progress (only leaders track that)
@@ -1205,11 +1235,10 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 		PreVote:         true,        // Enable PreVote for better elections (etcd best practice)
 		// A leader that cannot hear from a majority within an election
 		// timeout steps down, so an isolated leader stops reporting itself
-		// as leader instead of doing so indefinitely.  This is also what
-		// makes Progress.RecentActive meaningful: without it the flag is
-		// never cleared.
+		// as leader instead of doing so indefinitely.
 		CheckQuorum: true,
 	}
+	peerActivityWindow = time.Duration(electionTick*tickIntervalMs) * time.Millisecond
 	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
 
 	var peers []raft.Peer
@@ -1343,6 +1372,7 @@ func pgraft_go_init(nodeID C.int, address *C.char, port C.int) C.int {
 		PreVote:         true,        // Enable PreVote for better elections
 		CheckQuorum:     true,        // See the comment on the main config above
 	}
+	peerActivityWindow = time.Second // ElectionTick above, at 100ms a tick
 	logInfo("DEBUG - Raft configuration created")
 	logInfo("Go library version: %s", C.GoString(pgraft_go_version()))
 
@@ -2469,6 +2499,7 @@ func handleConnectionMessages(nodeID uint64, conn net.Conn) {
 			}
 
 			logInfo("Received message from node %d: type=%s, term=%d", nodeID, msg.Type.String(), msg.Term)
+			notePeerHeard(msg.From)
 
 			// Send message to Raft node
 			select {
