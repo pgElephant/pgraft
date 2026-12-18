@@ -226,7 +226,13 @@ pgraft_core_is_leader(void)
 		return false;
 	}
 	
-	is_leader = (cluster->node_id == cluster->leader_id);
+	/*
+	 * Until the worker has initialized raft and an election has completed,
+	 * both IDs hold placeholders (0 or -1) and compare equal.  No leader is
+	 * known then, so this node is not it.
+	 */
+	is_leader = (cluster->leader_id > 0 && cluster->node_id > 0 &&
+				 cluster->node_id == cluster->leader_id);
 	SpinLockRelease(&cluster->mutex);
 	
 	return is_leader;
