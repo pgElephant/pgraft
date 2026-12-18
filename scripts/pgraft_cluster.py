@@ -241,23 +241,38 @@ cat /tmp/pgraft_replica.conf >> /var/lib/postgresql/data/postgresql.conf
         self.show_status()
     
     def show_status(self):
-        print("\n" + "="*70)
-        print("📊 CLUSTER STATUS")
-        print("="*70)
-        result = self.run_cmd("docker ps --filter name=pgraft --format '{{.Names}}\t{{.Status}}\t{{.Ports}}'", check=False)
-        if result and result.stdout:
-            print(result.stdout)
-        
-        print("\n" + "="*70)
-        print("🔍 PGRAFT MEMBER LIST (from primary)")
-        print("="*70)
-        self.run_cmd("PGPASSWORD=postgres psql -h localhost -p 7001 -U postgres -c 'SELECT * FROM pgraft.member_list;'", check=False)
-        
-        print("\n" + "="*70)
-        print("🔄 REPLICATION STATUS")
-        print("="*70)
-        self.run_cmd("PGPASSWORD=postgres psql -h localhost -p 7001 -U postgres -c 'SELECT client_addr, application_name, state, sync_state FROM pg_stat_replication;'", check=False)
-        
+        sections = (
+            (
+                "📊 CLUSTER STATUS",
+                "docker ps --filter name=pgraft "
+                "--format '{{.Names}}\t{{.Status}}\t{{.Ports}}'",
+            ),
+            (
+                "🔍 PGRAFT MEMBER LIST (from primary)",
+                "PGPASSWORD=postgres psql -h localhost -p 7001 -U postgres "
+                "-c 'SELECT * FROM pgraft.member_list;'",
+            ),
+            (
+                "🔄 REPLICATION STATUS",
+                "PGPASSWORD=postgres psql -h localhost -p 7001 -U postgres "
+                "-c 'SELECT client_addr, application_name, state, sync_state "
+                "FROM pg_stat_replication;'",
+            ),
+        )
+        failed = False
+        for title, command in sections:
+            print("\n" + "=" * 70)
+            print(title)
+            print("=" * 70)
+            result = self.run_cmd(command, check=False)
+            if result.stdout:
+                print(result.stdout, end="")
+            if result.stderr:
+                print(result.stderr, end="", file=sys.stderr)
+            if result.returncode != 0:
+                failed = True
+                print(f"{title}: probe failed (exit {result.returncode})", file=sys.stderr)
+
         print("\n" + "="*70)
         print("🔑 CONNECTION INFO")
         print("="*70)
@@ -265,7 +280,8 @@ cat /tmp/pgraft_replica.conf >> /var/lib/postgresql/data/postgresql.conf
         print("Replica1 (read-only + pgraft):  psql postgresql://postgres:postgres@localhost:7002/postgres")
         print("Replica2 (read-only + pgraft):  psql postgresql://postgres:postgres@localhost:7003/postgres")
         print("="*70)
-    
+        return int(failed)
+
     def destroy_cluster(self):
         self.log("Destroying cluster...")
         self.run_cmd("docker rm -f pgraft-primary pgraft-replica1 pgraft-replica2 2>/dev/null || true", check=False)
@@ -292,7 +308,7 @@ if __name__ == "__main__":
     elif args.destroy:
         cluster.destroy_cluster()
     elif args.status:
-        cluster.show_status()
+        sys.exit(cluster.show_status())
     else:
         parser.print_help()
 

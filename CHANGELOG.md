@@ -247,6 +247,9 @@ libraries must be reloaded together), but callers have to be updated too.
   created the library directory.
 - `make uninstall` removes the Go library along with the extension's other
   files.
+- `scripts/pgraft_cluster.py --status` prints the results of its queries,
+  which it used to discard, and exits with a failure status if one of them
+  fails.
 
 ### Known limitations
 
