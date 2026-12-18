@@ -217,11 +217,16 @@ libraries must be reloaded together), but callers have to be updated too.
   `processCommittedEntry` mutated indices non-atomically, and `getClusterNodes`
   iterated array indices as if they were node IDs and fell back to a hardcoded
   `{1, 2, 3}` voter set.
-- CI now builds with Go 1.23, matching `src/go.mod`, runs regression,
+- CI builds with the Go version `src/go.mod` names, runs regression,
   upgrade and three-node cluster tests on PostgreSQL 14 through 18, and also
-  builds on Rocky Linux 9 and macOS.  The build no longer needs network
-  access beyond the Go module cache, and the packaging workflows and
-  documentation were brought up to date.
+  builds and tests on macOS.  The build no longer needs network access
+  beyond the Go module cache.
+- Packages are built for PostgreSQL 14 through 18 from the PGDG
+  repositories: DEBs for Ubuntu 22.04 and 24.04 and RPMs for Enterprise
+  Linux 8 and 9, on amd64 and arm64.  Each is installed in a clean
+  container and tested there, and a pushed release tag builds them all and
+  attaches them to the GitHub release with the source tarball and
+  checksums.  The RPM no longer ships JIT bitcode.
 - Raft `CheckQuorum` is enabled.  A leader that cannot hear from a majority
   within an election timeout steps down, instead of reporting itself as
   leader indefinitely while isolated.

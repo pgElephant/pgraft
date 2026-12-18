@@ -1,204 +1,174 @@
+# Lint, the Go tests, the regression, upgrade and cluster tests on every
+# supported PostgreSQL, a macOS build, and one DEB and one RPM package built
+# and tested the way Release builds them all.
+
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'V*_STABLE']
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  docs:
-    name: Documentation
-    runs-on: ubuntu-latest
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
     steps:
-      # The revision-date plugin reads each page's history, and warns on a
-      # shallow clone; under --strict that warning fails the build.
-      - name: Checkout
+      - name: Check out
         uses: actions/checkout@v7
+
+      # actionlint also runs shellcheck on every run: block.
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
+
+      - name: shellcheck
+        run: |
+          shellcheck --version | head -n 2
+          git ls-files -z '*.sh' | xargs -0 shellcheck
+
+  helper:
+    name: Docker helper tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Run the tests
+        run: python3 -m unittest discover -s test/cli
+
+  go:
+    name: Go tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: src
+    # The C functions the Go layer calls are provided by the PostgreSQL module
+    # that loads it, so a stand-alone test binary is linked with them
+    # unresolved; the tests do not call them.  macOS gets the same effect from
+    # the #cgo darwin LDFLAGS line in pgraft_go.go.
+    env:
+      CGO_LDFLAGS: -Wl,--unresolved-symbols=ignore-all
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
         with:
-          fetch-depth: 0
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - name: go vet
+        run: go vet pgraft_go.go wal_test.go nodes_test.go
 
-      - name: Install MkDocs
-        run: pip install -r docs-requirements.txt
+      # The raft goroutines, the tick goroutine and the cgo entry points share
+      # state, hence the race detector.
+      - name: go test
+        run: go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go
 
-      - name: Build the site
-        run: mkdocs build --strict
-
-  build-and-test:
-    name: PostgreSQL ${{ matrix.pgversion }}
-    runs-on: ubuntu-latest
+  test:
+    name: PostgreSQL ${{ matrix.postgresql }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        pgversion: [14, 15, 16, 17, 18]
-
+        postgresql: ['14', '15', '16', '17', '18']
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgresql }}/bin/pg_config
     steps:
-      - name: Checkout
+      - name: Check out
         uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - name: Set up Go
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.23'
+          go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
-      - name: Install PostgreSQL ${{ matrix.pgversion }} and build deps
+      - name: Install PostgreSQL ${{ matrix.postgresql }}
         run: |
-          sudo apt-get update
-          sudo sh -c 'echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
-          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            postgresql-${{ matrix.pgversion }} \
-            postgresql-server-dev-${{ matrix.pgversion }} \
-            libjson-c-dev gcc make
+          sudo apt-get install -q -y --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -q -y --no-install-recommends \
+            libjson-c-dev \
+            postgresql-${{ matrix.postgresql }} \
+            postgresql-server-dev-${{ matrix.postgresql }}
 
       - name: Build
-        run: make PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
+        run: make -j "$(nproc)"
 
       - name: Install
-        run: sudo make install PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
-
-      # The Go layer on its own, with the race detector: the raft goroutines,
-      # the tick goroutine and the cgo entry points share state.
-      # The C functions the Go layer calls are provided by the PostgreSQL
-      # module that loads it, so a stand-alone test binary has to be linked
-      # with them unresolved; the tests do not call them.  macOS gets the
-      # same effect from the #cgo darwin LDFLAGS line in pgraft_go.go.
-      - name: Go tests
-        working-directory: src
-        env:
-          CGO_LDFLAGS: -Wl,--unresolved-symbols=ignore-all
-        run: go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go
-
-      # A single node with pgraft preloaded, for the SQL-level tests.
-      - name: Start a single-node server
-        run: |
-          export PATH=/usr/lib/postgresql/${{ matrix.pgversion }}/bin:$PATH
-          sudo chmod o+rwx .
-          initdb -D "$PWD/ci_data" -U postgres --no-sync
-          mkdir -p "$PWD/ci_state"
-          # The packaged default socket directory, /var/run/postgresql, is not
-          # writable by the runner; everything below connects over TCP anyway.
-          cat >> "$PWD/ci_data/postgresql.conf" <<EOF
-          port = 55432
-          listen_addresses = 'localhost'
-          unix_socket_directories = '/tmp'
-          shared_preload_libraries = 'pgraft'
-          pgraft.name = 'ci'
-          pgraft.initial_cluster = 'ci=http://127.0.0.1:57432'
-          pgraft.listen_peer_urls = 'http://127.0.0.1:57432'
-          pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:57432'
-          pgraft.listen_client_urls = 'http://127.0.0.1:58432'
-          pgraft.advertise_client_urls = 'http://127.0.0.1:58432'
-          pgraft.initial_cluster_state = 'new'
-          pgraft.initial_cluster_token = 'ci'
-          pgraft.data_dir = '$PWD/ci_state'
-          EOF
-          pg_ctl -D "$PWD/ci_data" -l "$PWD/ci_pg.log" -w start
+        run: sudo make install
 
       # Objects, privileges, NULL arguments and every view.
       - name: Regression tests
-        env:
-          PGHOST: localhost
-          PGPORT: 55432
-          PGUSER: postgres
-        run: make installcheck PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
-
-      - name: Regression differences on failure
-        if: failure()
-        run: cat test/regression.diffs || true
+        run: test/single-node.sh
 
       # Install 1.0, upgrade it, and compare with a fresh install.
       - name: Upgrade test
-        env:
-          PGHOST: localhost
-          PGPORT: 55432
-          PGUSER: postgres
-          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
-          SUDO: sudo
-        run: test/upgrade/run.sh
-
-      - name: Stop the single-node server
-        if: always()
-        run: /usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_ctl -D "$PWD/ci_data" -m fast stop || true
+        run: SUDO=sudo test/single-node.sh test/upgrade/run.sh
 
       # Three nodes: election, replication, failover, snapshot catch-up,
       # membership changes and peer authentication.
       - name: Cluster test
         env:
-          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
           WORKDIR: ${{ runner.temp }}/cluster
         run: test/cluster/run.sh
 
+      - name: Regression differences on failure
+        if: failure()
+        run: cat test/regression.diffs || true
+
       - name: Cluster logs on failure
         if: failure()
-        run: tail -n 200 "${{ runner.temp }}"/cluster/node*.log || true
+        run: tail -n 200 "$RUNNER_TEMP"/cluster/node*.log || true
 
-      - name: Server log on failure
-        if: failure()
-        run: cat ci_pg.log || true
-
-  # The matrix above covers the Debian family.  These two build on the other
-  # platforms pgraft supports, where the compiler, the PostgreSQL layout and
-  # the shared-library conventions all differ.
-  build-rocky:
-    name: Rocky Linux 9
-    runs-on: ubuntu-latest
-    container: rockylinux:9
-
+  macos:
+    name: macOS (PostgreSQL 18)
+    runs-on: macos-15
     steps:
-      - name: Install PostgreSQL 17 and build deps
-        run: |
-          dnf install -y epel-release dnf-plugins-core
-          dnf config-manager --set-enabled crb
-          dnf install -y --nogpgcheck \
-            https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm
-          dnf -qy module disable postgresql
-          dnf install -y --setopt=install_weak_deps=false \
-            git tar gzip gcc make redhat-rpm-config \
-            postgresql17-devel json-c-devel
-
-      # Not actions/setup-go: inside a container it replaces PATH rather than
-      # extending it, and every later step then fails to find a shell.
-      - name: Install Go
-        run: |
-          curl -fsSL https://go.dev/dl/go1.23.12.linux-amd64.tar.gz | tar -C /usr/local -xz
-
-      - name: Checkout
+      - name: Check out
         uses: actions/checkout@v7
 
-      - name: Build
-        run: |
-          export PATH="$PATH:/usr/local/go/bin"
-          make PG_CONFIG=/usr/pgsql-17/bin/pg_config
-
-      - name: Install
-        run: |
-          export PATH="$PATH:/usr/local/go/bin"
-          make install PG_CONFIG=/usr/pgsql-17/bin/pg_config
-
-  build-macos:
-    name: macOS
-    runs-on: macos-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v5
+      - name: Set up Go
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.23'
+          go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
-      - name: Install PostgreSQL 17 and build deps
-        run: brew install postgresql@17 json-c pkg-config
+      - name: Install PostgreSQL 18
+        run: |
+          brew install postgresql@18 json-c pkg-config
+          echo "PG_CONFIG=$(brew --prefix postgresql@18)/bin/pg_config" >> "$GITHUB_ENV"
 
       - name: Build
-        run: make PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config"
+        run: make -j "$(sysctl -n hw.ncpu)"
 
       - name: Install
-        run: make install PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config"
+        run: make install
+
+      - name: Regression tests
+        run: test/single-node.sh
+
+      - name: Regression differences on failure
+        if: failure()
+        run: cat test/regression.diffs || true
+
+  packages:
+    name: Packages
+    uses: ./.github/workflows/packages.yml
+    with:
+      postgresql: '["18"]'
+      ubuntu: '["24.04"]'
+      el: '["9"]'
+      arch: '["amd64"]'

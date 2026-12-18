@@ -4,6 +4,7 @@
 
 **Raft consensus for distributed PostgreSQL clusters**
 
+[![CI](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%20%E2%80%93%2018-336791.svg?logo=postgresql&logoColor=white)](https://postgresql.org/)
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg?logo=go&logoColor=white)](https://golang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -77,16 +78,19 @@ sudo make install PG_CONFIG=/usr/pgsql-17/bin/pg_config
 <details>
 <summary><strong>Pre-built packages</strong></summary>
 
-Download the appropriate package from the
-[Releases](https://github.com/pgelephant/pgraft/releases) page.
+Each [release](https://github.com/pgElephant/pgraft/releases) has packages
+for PostgreSQL 14 to 18 from the PGDG repositories: DEBs for Ubuntu 22.04
+and 24.04, RPMs for Enterprise Linux 8 and 9, on amd64 and arm64.
 
 ```bash
-# RHEL / Rocky / AlmaLinux
-sudo dnf install pgraft_17-2.0-1.el9.x86_64.rpm
+# Enterprise Linux (RHEL, Rocky, AlmaLinux)
+sudo dnf install ./pgraft_18-2.0-1.el9.x86_64.rpm
 
-# Ubuntu / Debian
-sudo apt install ./postgresql-17-pgraft_2.0-1_amd64.deb
+# Ubuntu
+sudo apt install ./postgresql-18-pgraft_2.0-1~noble_amd64.deb
 ```
+
+See [packaging/README.md](packaging/README.md) for how they are built.
 
 </details>
 

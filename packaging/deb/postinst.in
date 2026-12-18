@@ -1,0 +1,13 @@
+#!/bin/sh
+# /var/lib/pgraft is the suggested pgraft.data_dir.  The package installs it
+# owned by root; the server runs as postgres and keeps its raft state there.
+set -e
+
+if [ "$1" = configure ] && getent passwd postgres >/dev/null; then
+    chown postgres:postgres /var/lib/pgraft
+    chmod 700 /var/lib/pgraft
+fi
+
+#DEBHELPER#
+
+exit 0

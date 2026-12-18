@@ -5,35 +5,29 @@ yourself.
 
 ## Continuous Integration
 
-`.github/workflows/ci.yml` runs on every push to `main` and every pull
-request. It:
+Four workflows in `.github/workflows` build and test pgraft:
 
-- builds and installs pgraft against PostgreSQL 14, 15, 16, 17 and 18
-  on Ubuntu, and against PostgreSQL 17 on Rocky Linux 9 and macOS;
-- on Ubuntu, starts a server with `shared_preload_libraries = 'pgraft'`,
-  runs `CREATE EXTENSION pgraft`, checks that every extension object
-  lives in the `pgraft` schema, and selects from every view;
-- builds the documentation with `mkdocs build --strict`.
+| Workflow | Runs on | What it does |
+|---|---|---|
+| **CI** (`ci.yml`) | every push to `main` and `V*_STABLE`, every pull request | lints the workflows and shell scripts; runs the Go tests with the race detector; on PostgreSQL 14 to 18 builds pgraft and runs the regression, upgrade and three-node cluster tests; builds and tests on macOS; builds one DEB and one RPM package and tests them installed |
+| **Packages** (`packages.yml`) | called by CI and Release, or by hand | makes the source tarball and builds DEB packages for Ubuntu 22.04 and 24.04 and RPM packages for Enterprise Linux 8 and 9, for PostgreSQL 14 to 18 on amd64 and arm64; each package is installed in a clean container and the regression tests run against it |
+| **Release** (`release.yml`) | a pushed `vX.Y` tag, or by hand | checks that the tag, `pgraft.control`, the RPM spec and `CHANGELOG.md` agree on the version, builds every package, and attaches them with the source tarball and `SHA256SUMS` to the GitHub release |
+| **Docs** (`docs.yml`) | changes to the documentation | builds this site with `mkdocs build --strict`, and publishes it from `main` |
+
+The tests themselves are described in `test/README.md`.
 
 ## Regression Tests
 
-`make installcheck` runs the SQL regression tests listed in the
-Makefile's `REGRESS` variable with `pg_regress`, against a server that
-is **already running** with pgraft installed and preloaded. It does not
-start a server of its own:
+`make installcheck` runs the SQL regression tests in `test/sql` with
+`pg_regress`, against a running server with pgraft preloaded.
+`test/single-node.sh` starts such a server in a temporary directory, runs
+the tests against it, and stops it again:
 
 ```bash
-# postgresql.conf of the test server: a single-node cluster, using the
-# default initial_cluster ('default=http://localhost:2380')
-#   shared_preload_libraries = 'pgraft'
-#   pgraft.name = 'default'
-#   pgraft.data_dir = '/path/to/an/empty/directory'
-
-make installcheck PG_CONFIG=/path/to/pg_config PGPORT=5432
+PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 ```
 
-When `REGRESS` is empty, `make installcheck` has nothing to run. There
-is no `make test` target.
+`test/README.md` describes this and the Go, upgrade and cluster tests.
 
 ## Manual Testing on One Machine
 

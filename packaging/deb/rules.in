@@ -1,0 +1,39 @@
+#!/usr/bin/make -f
+
+PG_CONFIG = /usr/lib/postgresql/@PG_MAJOR@/bin/pg_config
+PKG_DIR = $(CURDIR)/debian/postgresql-@PG_MAJOR@-pgraft
+
+# The Go library needs Go @GO_MINOR@ or later, which Ubuntu's golang-go does
+# not provide, so the go command comes from PATH rather than from
+# Build-Depends; packaging/README.md explains.  The Makefile builds with
+# -mod=readonly, using src/go.mod and src/go.sum exactly as shipped.
+# with_llvm=no: no JIT bitcode, so the build does not need clang.
+MAKE_ARGS = PG_CONFIG=$(PG_CONFIG) with_llvm=no
+
+export GOFLAGS = -buildvcs=false
+export GOCACHE = $(CURDIR)/debian/.gocache
+export GOMODCACHE ?= $(CURDIR)/debian/.gomodcache
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) $(MAKE_ARGS)
+
+override_dh_auto_install:
+	$(MAKE) $(MAKE_ARGS) DESTDIR=$(PKG_DIR) install
+	install -d $(PKG_DIR)/var/lib/pgraft
+
+# The tests need a running server; CI runs them against the installed package.
+override_dh_auto_test:
+
+override_dh_auto_clean:
+	$(MAKE) $(MAKE_ARGS) clean
+	rm -rf debian/.gocache
+
+# dwz cannot process the Go library's debug information.
+override_dh_dwz:
+
+override_dh_fixperms:
+	dh_fixperms
+	chmod 700 $(PKG_DIR)/var/lib/pgraft

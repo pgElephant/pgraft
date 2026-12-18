@@ -1,77 +1,80 @@
-# pgraft Package Building
+# Packaging pgraft
 
-Automated RPM and DEB package building via GitHub Actions.
+pgraft is packaged as one package per PostgreSQL major version, for the
+PostgreSQL packages of the PostgreSQL Global Development Group
+([apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt) and
+[yum.postgresql.org](https://yum.postgresql.org/)).
 
-## Quick Start
+| Format | Platforms | Package | Installs into |
+|---|---|---|---|
+| DEB | Ubuntu 22.04, 24.04; amd64, arm64 | `postgresql-18-pgraft_2.0-1~noble_amd64.deb` | `/usr/lib/postgresql/18`, `/usr/share/postgresql/18` |
+| RPM | Enterprise Linux 8, 9; x86_64, aarch64 | `pgraft_18-2.0-1.el9.x86_64.rpm` | `/usr/pgsql-18` |
 
-Packages are built by the `Build Matrix` workflow
-(`.github/workflows/build-matrix.yml`), which is started manually. For
-each selected PostgreSQL version it calls `reusable-build-deb.yml`
-(when `ubuntu` is selected) and `reusable-build-rpm.yml` (when `rocky` is
-selected). With `create_release` set, the packages and the per-platform
-binary tarballs are attached to a GitHub release.
+Each release on GitHub carries these packages for PostgreSQL 14 to 18, the
+source tarball `pgraft-2.0.tar.gz`, and `SHA256SUMS`.
 
-## Download Packages
-
-1. Go to [Actions tab](../../actions)
-2. Select latest successful build
-3. Download artifacts:
-   - `rpm-pg16`, `rpm-pg17`, `rpm-pg18`
-   - `deb-pg16`, `deb-pg17`, `deb-pg18`
-
-## Package Details
-
-### RPM (RHEL/CentOS/Fedora)
-- **Name**: `pgraft_17-2.0-1.el9.x86_64.rpm`
-- **Requires**: `postgresql17-server`, `json-c`
-- **Install**: `sudo dnf install pgraft_17-*.rpm`
-- **Path**: `/usr/pgsql-17/lib/pgraft*.so`
-
-### DEB (Ubuntu/Debian)
-- **Name**: `postgresql-17-pgraft_2.0-1_amd64.deb`
-- **Depends**: `postgresql-17`, `libjson-c5`
-- **Install**: `sudo dpkg -i postgresql-17-pgraft_*.deb`
-- **Path**: `/usr/lib/postgresql/17/lib/pgraft*.so`
-
-## Structure
-
-```
-packaging/
-├── rpm/
-│   └── pgraft.spec              # RPM specification
-├── deb/
-│   ├── control.template         # DEB metadata
-│   ├── rules.template           # Build rules
-│   ├── changelog.template       # Changelog
-│   ├── postinst.template        # Gives /var/lib/pgraft to postgres
-│   └── compat                   # Debhelper v10
-├── docker/
-│   └── Dockerfile.centos9       # RPM builder (for testing)
-└── scripts/
-    └── verify-package.sh        # Package verification
-```
-
-## Local Testing
+## Installing
 
 ```bash
-# Verify package
-./scripts/verify-package.sh path/to/package.rpm rpm
-./scripts/verify-package.sh path/to/package.deb deb
+# Ubuntu
+sudo apt install ./postgresql-18-pgraft_2.0-1~noble_amd64.deb
+
+# Enterprise Linux
+sudo dnf install ./pgraft_18-2.0-1.el9.x86_64.rpm
 ```
 
-## Supported PostgreSQL Versions
+The package depends on the matching PostgreSQL server package. It creates
+`/var/lib/pgraft`, owned by `postgres` with mode 700, as a place for
+`pgraft.data_dir`. Then add `pgraft` to `shared_preload_libraries`,
+configure the cluster, restart PostgreSQL and run `CREATE EXTENSION pgraft`;
+see the [installation guide](../docs/getting-started/installation.md).
 
-| Version | RPM | DEB | Status |
-|---------|-----|-----|--------|
-| PG 16   | ✅  | ✅  | Tested |
-| PG 17   | ✅  | ✅  | Tested |
-| PG 18   | ✅  | ✅  | Tested |
+## How the packages are built
 
-## Trigger Manual Build
+The [Packages workflow](../.github/workflows/packages.yml) builds and tests
+every package; [Release](../.github/workflows/release.yml) runs it for a
+`vX.Y` tag and publishes the result, and CI runs it for one DEB and one RPM
+on every change. Each package is built in a clean container from the source
+tarball, installed there, and tested with the regression suite against the
+installed files.
+
+The same scripts build packages locally:
+
+| Script | Does |
+|---|---|
+| `source-tarball.sh [REV [OUTDIR]]` | `pgraft-VERSION.tar.gz` from a git revision, VERSION being its `default_version` |
+| `deb/build.sh TARBALL PG_MAJOR OUTDIR` | the DEB, with `dpkg-buildpackage`, from `deb/control.in`, `deb/rules.in`, `deb/postinst.in` and `deb/copyright` |
+| `rpm/build.sh TARBALL PG_MAJOR OUTDIR` | the RPM, with `rpmbuild`, from `rpm/pgraft.spec` |
 
 ```bash
-gh workflow run build-matrix.yml -f pg_versions=16,17,18 -f platforms=ubuntu,rocky
+tarball=$(packaging/source-tarball.sh)
+packaging/deb/build.sh "$tarball" 18 dist     # on Ubuntu
+packaging/rpm/build.sh "$tarball" 18 dist     # on Enterprise Linux
 ```
 
-Or use GitHub UI: Actions → Build Matrix → Run workflow
+Install the build dependencies first: on Ubuntu `debhelper`,
+`postgresql-server-dev-18`, `libjson-c-dev` and `pkg-config`; on
+Enterprise Linux,
+`dnf builddep --define "pgmajorversion 18" packaging/rpm/pgraft.spec`.
 
+### Go
+
+The Go library needs Go 1.23 or later (the `go` line of `src/go.mod`).
+The `golang-go` of both Ubuntu releases is older, so neither package
+declares Go as a build dependency: the build uses the `go` command on
+`PATH`. CI installs it from go.dev with `.github/scripts/install-go.sh`.
+The Go modules are downloaded during the build, at the versions pinned in
+`src/go.sum`.
+
+## Making a release
+
+1. Set the version in `pgraft.control` (`default_version`), the `Version`
+   of `rpm/pgraft.spec` with a `%changelog` entry, and a `## [X.Y]` section
+   in `CHANGELOG.md`.
+2. Push a tag `vX.Y` on that commit. Release checks that all four agree,
+   builds and tests every package, and creates the GitHub release with the
+   changelog section as its text.
+
+To rebuild the packages of an existing release, run Release by hand on its
+branch (for example `V1_STABLE` for `v1.0`) with its tag; with `publish`
+set it replaces the release's files and leaves its text alone.

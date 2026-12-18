@@ -1,8 +1,0 @@
-pgraft-postgresql-PGVERSION (PKGVERSION-1) unstable; urgency=medium
-
-  * Every SQL object moves into the pgraft schema (breaking change).
-  * Raft state is persisted completely and fsynced before it is acknowledged.
-  * CheckQuorum: an isolated leader steps down after one election timeout.
-  * Fixes for crashes, data durability and Raft safety; see CHANGELOG.md.
-
- -- pgElephant Team <team@pgelephant.org>  Fri, 18 Dec 2026 12:00:00 +0000

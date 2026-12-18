@@ -1,0 +1,26 @@
+Source: pgraft
+Section: database
+Priority: optional
+Maintainer: pgElephant Team <team@pgelephant.org>
+Build-Depends: debhelper-compat (= 13),
+               postgresql-server-dev-@PG_MAJOR@,
+               libjson-c-dev,
+               pkg-config
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/pgElephant/pgraft
+Vcs-Git: https://github.com/pgElephant/pgraft.git
+Vcs-Browser: https://github.com/pgElephant/pgraft
+
+Package: postgresql-@PG_MAJOR@-pgraft
+Architecture: any
+Depends: ${misc:Depends},
+         ${shlibs:Depends},
+         postgresql-@PG_MAJOR@
+Description: Raft consensus for PostgreSQL @PG_MAJOR@
+ pgraft runs the Raft consensus algorithm inside PostgreSQL, in a background
+ worker: leader election among a group of servers, a replicated log, and a
+ replicated key/value store that SQL functions read and write.
+ .
+ This package is built for PostgreSQL @PG_MAJOR@.  pgraft must be listed in
+ shared_preload_libraries.
