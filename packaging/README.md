@@ -4,10 +4,12 @@ Automated RPM and DEB package building via GitHub Actions.
 
 ## Quick Start
 
-Packages are built automatically on:
-- Push to `main` or `develop`
-- Git tags (e.g., `v1.0.0`)
-- Manual trigger via GitHub Actions UI
+Packages are built by the `Build Matrix` workflow
+(`.github/workflows/build-matrix.yml`), which is started manually. For
+each selected PostgreSQL version it calls `reusable-build-deb.yml`
+(when `ubuntu` is selected) and `reusable-build-rpm.yml` (when `rocky` is
+selected). With `create_release` set, the packages and the per-platform
+binary tarballs are attached to a GitHub release.
 
 ## Download Packages
 
@@ -41,6 +43,7 @@ packaging/
 │   ├── control.template         # DEB metadata
 │   ├── rules.template           # Build rules
 │   ├── changelog.template       # Changelog
+│   ├── postinst.template        # Gives /var/lib/pgraft to postgres
 │   └── compat                   # Debhelper v10
 ├── docker/
 │   └── Dockerfile.centos9       # RPM builder (for testing)
@@ -67,8 +70,8 @@ packaging/
 ## Trigger Manual Build
 
 ```bash
-gh workflow run build-packages.yml
+gh workflow run build-matrix.yml -f pg_versions=16,17,18 -f platforms=ubuntu,rocky
 ```
 
-Or use GitHub UI: Actions → Build Packages → Run workflow
+Or use GitHub UI: Actions → Build Matrix → Run workflow
 
