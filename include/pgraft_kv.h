@@ -3,6 +3,7 @@
 
 #include "postgres.h"
 #include "storage/shmem.h"
+#include "storage/lwlock.h"
 #include "storage/spin.h"
 
 /* Key/Value operation types */
@@ -41,6 +42,9 @@ typedef struct pgraft_kv_store
 	
 	/* Mutex for thread safety */
 	slock_t		mutex;
+
+	/* Serializes writers of the on-disk copy (see pgraft_kv_save_to_disk) */
+	LWLock	   *persist_lock;
 } pgraft_kv_store_t;
 
 /* Log entry for key/value operations */

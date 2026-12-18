@@ -121,13 +121,61 @@ pgraft_kv_apply_log_entry(const pgraft_kv_log_entry_t *log_entry, int64_t log_in
 #include <fcntl.h>
 #include <errno.h>
 
-#include "../include/pgraft_kv.h"
+#include "common/file_perm.h"
+#include "storage/fd.h"
+#include "../include/pgraft_guc.h"
 
 /* Global shared memory pointer */
 static pgraft_kv_store_t *g_kv_store = NULL;
 
-/* Persistence file path */
-#define PGRAFT_KV_PERSIST_FILE "/tmp/pgraft_kv_store.dat"
+/*
+ * Persistence.
+ *
+ * The store is saved as kv_store.dat in pgraft.data_dir, next to raft's own
+ * state for this member, so that every instance has its own copy and it
+ * survives a reboot.  It used to live at a fixed path in /tmp, shared by every
+ * instance on the host, cleared on reboot, and open to symlink attacks.  The
+ * old file is never read: its contents may belong to another instance.
+ *
+ * The file holds a small header, the counters and the used part of the entry
+ * array, followed by a CRC.  It is written to a temporary file, fsync'd and
+ * renamed into place with durable_rename(), and writers are serialized by
+ * the store's persistence lock so that an older snapshot can never overwrite
+ * a newer one.
+ */
+#define PGRAFT_KV_FILE_NAME			"kv_store.dat"
+#define PGRAFT_KV_LEGACY_FILE		"/tmp/pgraft_kv_store.dat"
+#define PGRAFT_KV_FILE_MAGIC		0x4B565247	/* "GRVK" */
+#define PGRAFT_KV_FILE_VERSION		1
+
+typedef struct pgraft_kv_file_header
+{
+	uint32		magic;
+	uint32		version;
+	uint32		entry_size;
+	int32		num_entries;
+	int64		total_operations;
+	int64		last_applied_index;
+	int64		puts;
+	int64		deletes;
+	int64		gets;
+} pgraft_kv_file_header;
+
+/* Path of the persisted store; computed once per process. */
+static const char *
+pgraft_kv_persist_path(void)
+{
+	static char path[MAXPGPATH] = "";
+
+	if (path[0] == '\0')
+	{
+		const char *dir = (pgraft_guc_data_dir && pgraft_guc_data_dir[0] != '\0') ?
+			pgraft_guc_data_dir : "pgraft-data";
+
+		snprintf(path, sizeof(path), "%s/%s", dir, PGRAFT_KV_FILE_NAME);
+	}
+	return path;
+}
 
 /*
  * Initialize shared memory for key/value store
@@ -166,10 +214,23 @@ pgraft_kv_init_shared_memory(void)
 		
 		elog(INFO, "pgraft: key/value store initialized");
 		
+		g_kv_store->persist_lock = &(GetNamedLWLockTranche("pgraft_kv"))[0].lock;
+
 		/* Try to load existing data from disk */
-		if (pgraft_kv_load_from_disk(PGRAFT_KV_PERSIST_FILE) == 0)
+		if (pgraft_kv_load_from_disk(pgraft_kv_persist_path()) == 0)
 		{
-			elog(INFO, "pgraft: loaded existing key/value data from disk");
+			elog(LOG, "pgraft: loaded existing key/value data from disk");
+		}
+		else
+		{
+			struct stat st;
+
+			if (lstat(PGRAFT_KV_LEGACY_FILE, &st) == 0)
+				ereport(LOG,
+						(errmsg("pgraft: ignoring legacy key/value file \"%s\"",
+								PGRAFT_KV_LEGACY_FILE),
+						 errdetail("The key/value store is now kept in \"%s\". The old file is shared by every instance on the host and is not read.",
+								   pgraft_kv_persist_path())));
 		}
 	}
 	else
@@ -315,7 +376,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	SpinLockRelease(&store->mutex);
 	
 	/* Persist to disk */
-	pgraft_kv_save_to_disk(PGRAFT_KV_PERSIST_FILE);
+	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
 	
 	return 0;
 }
@@ -410,7 +471,7 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	SpinLockRelease(&store->mutex);
 	
 	/* Persist to disk */
-	pgraft_kv_save_to_disk(PGRAFT_KV_PERSIST_FILE);
+	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
 	
 	elog(DEBUG1, "pgraft_kv: Deleted key '%s'", key);
 	
@@ -456,25 +517,38 @@ pgraft_kv_get_stats(pgraft_kv_store_t *stats)
 
 /*
  * Save key/value store to disk for persistence
+ *
+ * Returns 0 on success, -1 (after a WARNING) on failure.
  */
 int
 pgraft_kv_save_to_disk(const char *path)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	pgraft_kv_store_t *snapshot;
-	FILE *file;
-	size_t written;
-	int num_entries;
+	pgraft_kv_file_header hdr;
+	char		tmppath[MAXPGPATH];
+	char		dirpath[MAXPGPATH];
+	pg_crc32c	crc;
+	size_t		entries_len;
+	int			fd;
+	int			num_entries;
+	int			result = -1;
 
 	if (!store || !path)
 		return -1;
 
+	snprintf(tmppath, sizeof(tmppath), "%s.tmp", path);
+
+	/*
+	 * Serialize writers for the whole snapshot-and-write sequence; otherwise
+	 * two writers could take their snapshots in one order and rename them in
+	 * the other, leaving the older state on disk.
+	 */
+	LWLockAcquire(store->persist_lock, LW_EXCLUSIVE);
+
 	/*
 	 * Take a consistent snapshot of the store under the spinlock, then
-	 * release the lock BEFORE doing any blocking file I/O.  A PostgreSQL
-	 * spinlock must only be held for a handful of instructions; holding it
-	 * across fopen/fwrite of a ~MB structure would make every other backend
-	 * busy-wait for the duration of the disk write.
+	 * release the lock BEFORE doing any blocking file I/O.
 	 */
 	snapshot = (pgraft_kv_store_t *) palloc(sizeof(pgraft_kv_store_t));
 
@@ -483,91 +557,184 @@ pgraft_kv_save_to_disk(const char *path)
 	SpinLockRelease(&store->mutex);
 
 	num_entries = snapshot->num_entries;
+	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) num_entries;
 
-	file = fopen(path, "wb");
-	if (!file)
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic = PGRAFT_KV_FILE_MAGIC;
+	hdr.version = PGRAFT_KV_FILE_VERSION;
+	hdr.entry_size = sizeof(pgraft_kv_entry_t);
+	hdr.num_entries = num_entries;
+	hdr.total_operations = snapshot->total_operations;
+	hdr.last_applied_index = snapshot->last_applied_index;
+	hdr.puts = snapshot->puts;
+	hdr.deletes = snapshot->deletes;
+	hdr.gets = snapshot->gets;
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, &hdr, sizeof(hdr));
+	COMP_CRC32C(crc, snapshot->entries, entries_len);
+	FIN_CRC32C(crc);
+
+	/* Create pgraft.data_dir if raft has not done so yet. */
+	strlcpy(dirpath, path, sizeof(dirpath));
+	get_parent_directory(dirpath);
+	if (dirpath[0] != '\0')
+		(void) pg_mkdir_p(dirpath, pg_dir_create_mode);
+
+	fd = OpenTransientFile(tmppath, O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY);
+	if (fd < 0)
 	{
-		elog(WARNING, "pgraft_kv: failed to open file for writing: %s", path);
-		pfree(snapshot);
-		return -1;
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("pgraft_kv: could not create file \"%s\": %m", tmppath)));
+		goto done;
 	}
 
-	/* Write the snapshot copy (no lock held during I/O) */
-	written = fwrite(snapshot, sizeof(pgraft_kv_store_t), 1, file);
+	errno = 0;
+	if (write(fd, &hdr, sizeof(hdr)) != (ssize_t) sizeof(hdr) ||
+		(entries_len > 0 &&
+		 write(fd, snapshot->entries, entries_len) != (ssize_t) entries_len) ||
+		write(fd, &crc, sizeof(crc)) != (ssize_t) sizeof(crc))
+	{
+		if (errno == 0)
+			errno = ENOSPC;
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("pgraft_kv: could not write file \"%s\": %m", tmppath)));
+		CloseTransientFile(fd);
+		(void) unlink(tmppath);
+		goto done;
+	}
 
-	fclose(file);
+	if (pg_fsync(fd) != 0)
+	{
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("pgraft_kv: could not fsync file \"%s\": %m", tmppath)));
+		CloseTransientFile(fd);
+		(void) unlink(tmppath);
+		goto done;
+	}
+
+	if (CloseTransientFile(fd) != 0)
+	{
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("pgraft_kv: could not close file \"%s\": %m", tmppath)));
+		(void) unlink(tmppath);
+		goto done;
+	}
+
+	/* rename() into place, then fsync the file and its directory */
+	if (durable_rename(tmppath, path, WARNING) != 0)
+	{
+		(void) unlink(tmppath);
+		goto done;
+	}
+
+	result = 0;
+
+done:
+	LWLockRelease(store->persist_lock);
 	pfree(snapshot);
 
-	if (written != 1)
-	{
-		elog(WARNING, "pgraft_kv: failed to write store to disk");
-		return -1;
-	}
-
-	elog(DEBUG1, "pgraft_kv: Saved store to disk (%d entries)", num_entries);
-	return 0;
+	if (result == 0)
+		elog(DEBUG1, "pgraft_kv: saved store to disk (%d entries)", num_entries);
+	return result;
 }
 
 /*
  * Load key/value store from disk
+ *
+ * Called from the shmem startup hook, before any other process can use the
+ * store.  Returns 0 if a valid file was loaded, -1 otherwise.
  */
 int
 pgraft_kv_load_from_disk(const char *path)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	pgraft_kv_store_t temp_store;
-	FILE *file;
-	size_t read_size;
-	
+	pgraft_kv_file_header hdr;
+	pg_crc32c	crc;
+	pg_crc32c	file_crc;
+	size_t		entries_len;
+	char	   *entries;
+	int			fd;
+	struct stat st;
+
 	if (!store || !path)
 		return -1;
-	
-	/* Check if file exists */
-	file = fopen(path, "rb");
-	if (!file)
+
+	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+	if (fd < 0)
 	{
-		elog(DEBUG1, "pgraft_kv: No existing store file found at %s", path);
+		if (errno != ENOENT)
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("pgraft_kv: could not open file \"%s\": %m", path)));
 		return -1;
 	}
-	
-	/* Read into temporary structure first */
-	read_size = fread(&temp_store, sizeof(pgraft_kv_store_t), 1, file);
-	fclose(file);
-	
-	if (read_size != 1)
+
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+		read(fd, &hdr, sizeof(hdr)) != (ssize_t) sizeof(hdr))
 	{
-		elog(WARNING, "pgraft_kv: failed to read store from disk");
+		CloseTransientFile(fd);
+		elog(WARNING, "pgraft_kv: could not read header of \"%s\", ignoring it", path);
 		return -1;
 	}
 
 	/*
-	 * Validate the entry count read from disk before trusting it.  The file
-	 * lives at a fixed, potentially world-writable path, so a corrupt or
-	 * tampered num_entries could drive every subsequent loop past the end of
-	 * the fixed-size entries[] array.  Reject anything out of range.
+	 * Validate the header before trusting it; in particular num_entries
+	 * drives every later loop over the fixed-size entries[] array.
 	 */
-	if (temp_store.num_entries < 0 ||
-		temp_store.num_entries > (int32_t) (sizeof(store->entries) / sizeof(store->entries[0])))
+	if (hdr.magic != PGRAFT_KV_FILE_MAGIC ||
+		hdr.version != PGRAFT_KV_FILE_VERSION ||
+		hdr.entry_size != sizeof(pgraft_kv_entry_t) ||
+		hdr.num_entries < 0 ||
+		hdr.num_entries > (int32) lengthof(store->entries))
 	{
-		elog(WARNING, "pgraft_kv: on-disk store has invalid entry count %d, ignoring persisted data",
-			 temp_store.num_entries);
+		CloseTransientFile(fd);
+		elog(WARNING, "pgraft_kv: \"%s\" is not a valid key/value store file, ignoring it", path);
+		return -1;
+	}
+
+	entries_len = sizeof(pgraft_kv_entry_t) * (size_t) hdr.num_entries;
+	entries = palloc(entries_len > 0 ? entries_len : 1);
+
+	if ((entries_len > 0 && read(fd, entries, entries_len) != (ssize_t) entries_len) ||
+		read(fd, &file_crc, sizeof(file_crc)) != (ssize_t) sizeof(file_crc))
+	{
+		CloseTransientFile(fd);
+		pfree(entries);
+		elog(WARNING, "pgraft_kv: \"%s\" is truncated, ignoring it", path);
+		return -1;
+	}
+	CloseTransientFile(fd);
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, &hdr, sizeof(hdr));
+	COMP_CRC32C(crc, entries, entries_len);
+	FIN_CRC32C(crc);
+	if (!EQ_CRC32C(crc, file_crc))
+	{
+		pfree(entries);
+		elog(WARNING, "pgraft_kv: checksum mismatch in \"%s\", ignoring it", path);
 		return -1;
 	}
 
 	SpinLockAcquire(&store->mutex);
-
-	/* Copy data except the mutex */
-	memcpy(store->entries, temp_store.entries, sizeof(store->entries));
-	store->num_entries = temp_store.num_entries;
-	store->total_operations = temp_store.total_operations;
-	store->last_applied_index = temp_store.last_applied_index;
-	store->puts = temp_store.puts;
-	store->deletes = temp_store.deletes;
-	store->gets = temp_store.gets;
-	
+	memset(store->entries, 0, sizeof(store->entries));
+	memcpy(store->entries, entries, entries_len);
+	store->num_entries = hdr.num_entries;
+	store->total_operations = hdr.total_operations;
+	store->last_applied_index = hdr.last_applied_index;
+	store->puts = hdr.puts;
+	store->deletes = hdr.deletes;
+	store->gets = hdr.gets;
 	SpinLockRelease(&store->mutex);
-	
-	elog(INFO, "pgraft_kv: loaded store from disk (%d entries)", store->num_entries);
+
+	pfree(entries);
+
+	elog(LOG, "pgraft_kv: loaded store from \"%s\" (%d entries)", path, hdr.num_entries);
 	return 0;
 }
 
@@ -627,7 +794,7 @@ pgraft_kv_compact(void)
 	SpinLockRelease(&store->mutex);
 	
 	/* Persist the compacted store */
-	pgraft_kv_save_to_disk(PGRAFT_KV_PERSIST_FILE);
+	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
 	
 	elog(INFO, "pgraft_kv: compacted store to %d active entries", j);
 }
@@ -655,8 +822,8 @@ pgraft_kv_reset(void)
 	
 	SpinLockRelease(&store->mutex);
 	
-	/* Remove persistence file */
-	unlink(PGRAFT_KV_PERSIST_FILE);
+	/* Persist the now empty store */
+	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
 	
 	elog(INFO, "pgraft_kv: store reset");
 }
