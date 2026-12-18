@@ -11,8 +11,12 @@ jobs:
     name: Documentation
     runs-on: ubuntu-latest
     steps:
+      # The revision-date plugin reads each page's history, and warns on a
+      # shallow clone; under --strict that warning fails the build.
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -66,9 +70,12 @@ jobs:
           sudo chmod o+rwx .
           initdb -D "$PWD/ci_data" -U postgres --no-sync
           mkdir -p "$PWD/ci_state"
+          # The packaged default socket directory, /var/run/postgresql, is not
+          # writable by the runner; everything below connects over TCP anyway.
           cat >> "$PWD/ci_data/postgresql.conf" <<EOF
           port = 55432
           listen_addresses = 'localhost'
+          unix_socket_directories = '/tmp'
           shared_preload_libraries = 'pgraft'
           pgraft.data_dir = '$PWD/ci_state'
           pgraft.name = 'ci'
