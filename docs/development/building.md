@@ -24,6 +24,17 @@ cd pgraft
 
 ### 2. Build
 
+Use the same Makefile on Linux and macOS. It builds against the module
+versions recorded in `src/go.mod` and `src/go.sum`. To prepare an offline
+build, populate the Go module cache first:
+
+```bash
+(cd src && go mod download)  # while online
+GOPROXY=off make             # reuse the same module cache
+```
+
+A machine without the cached modules still needs a dependency source.
+
 ```bash
 make clean
 make
@@ -338,10 +349,8 @@ make clean && make
 ### Go Build Fails
 
 ```bash
-# Ensure Go modules are downloaded
-cd src
-go mod download
-go mod tidy
+# Populate the module cache while online, without editing dependency versions
+(cd src && go mod download)
 ```
 
 ### Link Errors

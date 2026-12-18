@@ -8,15 +8,7 @@ export PG_CONFIG = /usr/lib/postgresql/PGVERSION/bin/pg_config
 	dh $@
 
 override_dh_auto_build:
-	@echo "Building Go library..."
-	cd src && \
-		export CGO_ENABLED=1 && \
-		export GOCACHE=$(CURDIR)/.go-cache && \
-		mkdir -p $$GOCACHE && \
-		go build -buildmode=c-shared -o pgraft_go.so pgraft_go.go
-	
-	@echo "Building PostgreSQL extension..."
-	$(MAKE) USE_PGXS=1 PG_CONFIG=$(PG_CONFIG)
+	GOCACHE=$(CURDIR)/.go-cache $(MAKE) USE_PGXS=1 PG_CONFIG=$(PG_CONFIG)
 
 override_dh_auto_install:
 	$(MAKE) USE_PGXS=1 PG_CONFIG=$(PG_CONFIG) \

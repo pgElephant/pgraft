@@ -55,7 +55,7 @@ jobs:
         run: |
           BUILD_DIR="/tmp/pgraft-postgresql-${{ inputs.pg_version }}-${{ inputs.package_version }}"
           mkdir -p ${BUILD_DIR}/debian/source
-          cp -r src include Makefile *.control *.sql go.mod go.sum README.md LICENSE ${BUILD_DIR}/
+          cp -r src include Makefile *.control *.sql README.md LICENSE ${BUILD_DIR}/
           echo ${BUILD_DIR} > /tmp/build_dir.txt
       
       - name: Generate debian files

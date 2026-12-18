@@ -71,10 +71,9 @@ else
 endif
 
 # Build Go Raft library with platform-specific flags
-$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod
-	cd src && go mod tidy
+$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod src/go.sum
 	cd src && CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -fPIC" CGO_LDFLAGS="-shared -fPIC" \
-		go build -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
+		go build -mod=readonly -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
 
 # Dependencies
 $(OBJS): $(GO_RAFT_LIB)

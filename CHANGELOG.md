@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write is retried until it succeeds; it used to be abandoned, after which
   the node persisted, sent and applied nothing until PostgreSQL was
   restarted.
+- The source, Debian and RPM builds use the same Makefile and no longer
+  run `go mod tidy`; a build with its pinned modules cached works offline.
 
 ## [2.0.0] - 2026-09-02
 

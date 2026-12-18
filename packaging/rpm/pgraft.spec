@@ -35,13 +35,7 @@ Features:
 %setup -q -n %{sname}-%{version}
 
 %build
-cd src
-export CGO_ENABLED=1
 export GOCACHE=%{_builddir}/go-cache
-mkdir -p ${GOCACHE}
-go build -buildmode=c-shared -o pgraft_go.so pgraft_go.go
-cd ..
-
 export PATH=%{pginstdir}/bin:$PATH
 make USE_PGXS=1
 
