@@ -159,7 +159,13 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+
+// Set debug logging level
+//
 extern void pgraft_go_set_debug(int enabled);
+
+// Set log output to a file
+//
 extern int pgraft_go_set_log_file(char* logFilePath);
 extern int pgraft_go_start(void);
 extern int pgraft_go_propose(char* data, size_t len);
@@ -170,6 +176,10 @@ extern void cleanup_pgraft(void);
 extern char* pgraft_go_version(void);
 extern int pgraft_go_test(void);
 extern int pgraft_go_init_config(struct pgraft_go_config* config);
+
+// Helper function to establish initial connections to all peers
+// This should be called AFTER pgraft_go_start() from the background worker
+//
 extern int pgraft_go_connect_to_peers(void);
 extern int pgraft_go_init(int nodeID, char* address, int port);
 extern int pgraft_go_start_background(void);
@@ -187,6 +197,11 @@ extern int pgraft_go_commit_log(long index);
 extern int pgraft_go_step_message(char* data, int length);
 extern char* pgraft_go_get_network_status(void);
 extern void pgraft_go_free_string(char* str);
+
+// Main processing loop following etcd-io/raft patterns
+// pgraft_go_tick is called by the PostgreSQL background worker on each iteration
+// This is a non-blocking function that processes one tick of Raft work
+//
 extern int pgraft_go_tick(void);
 extern int pgraft_go_replicate_log_entry(char* data, int dataLen);
 extern char* pgraft_go_get_replication_status(void);
