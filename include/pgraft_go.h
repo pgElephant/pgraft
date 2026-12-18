@@ -78,6 +78,7 @@ typedef struct pgraft_go_config {
 } pgraft_go_config_t;
 
 /* Function pointers for Go functions */
+/* Legacy init; the Go library no longer exports it (see pgraft_go_get_init_func) */
 typedef int (*pgraft_go_init_func) (int nodeID, char *address, int port);
 typedef int (*pgraft_go_init_config_func) (pgraft_go_config_t *config);
 typedef int (*pgraft_go_start_func) (void);
@@ -86,14 +87,10 @@ typedef int (*pgraft_go_add_peer_func) (int nodeID, char *address, int port);
 typedef int (*pgraft_go_remove_peer_func) (int nodeID);
 typedef char *(*pgraft_go_get_state_func) (void);
 typedef int64_t (*pgraft_go_get_leader_func) (void);
-typedef int32_t (*pgraft_go_get_term_func) (void);
+typedef int64_t (*pgraft_go_get_term_func) (void);
 typedef int (*pgraft_go_is_initialized_func) (void);
 typedef int (*pgraft_go_is_leader_func) (void);
 typedef int (*pgraft_go_append_log_func) (char *data, int length);
-typedef char *(*pgraft_go_get_stats_func) (void);
-typedef char *(*pgraft_go_get_logs_func) (void);
-typedef int (*pgraft_go_commit_log_func) (long index);
-typedef int (*pgraft_go_step_message_func) (char *data, int length);
 typedef char *(*pgraft_go_get_network_status_func) (void);
 typedef void (*pgraft_go_free_string_func) (char *str);
 typedef int (*pgraft_go_set_debug_func) (int enabled);
@@ -110,7 +107,6 @@ typedef int (*pgraft_go_log_replicate_func) (unsigned long long leader_id, unsig
 
 
 /* C wrappers for Go functions */
-extern int pgraft_go_init(int nodeID, char *address, int port);  /* Legacy */
 extern int pgraft_go_init_with_config(pgraft_go_config_t *config);  /* New etcd-style */
 extern int pgraft_go_start(void);
 extern int pgraft_go_start_background(void);  /* Start ticker and background processing */
@@ -120,14 +116,10 @@ extern int pgraft_go_add_peer(int nodeID, char *address, int port);
 extern int pgraft_go_remove_peer(int nodeID);
 extern char *pgraft_go_get_state(void);
 extern int64_t pgraft_go_get_leader(void);
-extern int32_t pgraft_go_get_term(void);
+extern int64_t pgraft_go_get_term(void);
 extern int pgraft_go_is_initialized(void);
 extern int pgraft_go_is_leader(void);
 extern int pgraft_go_append_log(char *data, int length);
-extern char *pgraft_go_get_stats(void);
-extern char *pgraft_go_get_logs(void);
-extern int pgraft_go_commit_log(long index);
-extern int pgraft_go_step_message(char *data, int length);
 extern char *pgraft_go_get_network_status(void);
 extern void pgraft_go_free_string(char *str);
 extern int pgraft_go_set_debug(int enabled);

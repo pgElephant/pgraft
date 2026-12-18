@@ -103,7 +103,6 @@ typedef struct pgraft_go_config {
 import "C"
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -122,7 +121,6 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -132,57 +130,6 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 )
-
-// ClusterMember represents a member in the initial cluster configuration
-type ClusterMember struct {
-	Name    string
-	PeerURL string
-}
-
-// parseInitialCluster parses the initial-cluster configuration string
-// Format: "member1=http://peer1:2380,member2=http://peer2:2380"
-// Returns a map of member names to peer URLs
-func parseInitialCluster(initialCluster string) (map[string]string, error) {
-	if initialCluster == "" {
-		return nil, fmt.Errorf("initial_cluster is empty")
-	}
-
-	members := make(map[string]string)
-
-	// Split by comma to get individual members
-	memberStrs := strings.Split(initialCluster, ",")
-
-	for _, memberStr := range memberStrs {
-		memberStr = strings.TrimSpace(memberStr)
-		if memberStr == "" {
-			continue
-		}
-
-		// Split by '=' to separate name and URL
-		parts := strings.SplitN(memberStr, "=", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid member format: %s (expected name=url)", memberStr)
-		}
-
-		name := strings.TrimSpace(parts[0])
-		peerURL := strings.TrimSpace(parts[1])
-
-		if name == "" || peerURL == "" {
-			return nil, fmt.Errorf("empty name or URL in member: %s", memberStr)
-		}
-
-		// Validate URL format
-		if !strings.HasPrefix(peerURL, "http://") && !strings.HasPrefix(peerURL, "https://") {
-			return nil, fmt.Errorf("invalid peer URL format: %s (must start with http:// or https://)", peerURL)
-		}
-
-		members[name] = peerURL
-		logInfo("parsed cluster member: %s -> %s", name, peerURL)
-	}
-
-	logInfo("parsed initial_cluster with %d members", len(members))
-	return members, nil
-}
 
 // ManagedConnection wraps a net.Conn with a mutex for safe concurrent access.
 // It also tracks the last activity time for connection management.
@@ -244,12 +191,10 @@ var (
 	raftConfig  *raft.Config
 	raftCtx     context.Context
 	raftCancel  context.CancelFunc
-	raftTicker  *time.Ticker
 
 	// Communication channels
 	messageChan     chan raftpb.Message // Channel for incoming Raft messages
 	stopChan        chan struct{}
-	recordErrorChan chan error
 	reconnectChan   chan uint64 // New channel for reconnection requests
 
 	// Cluster state and synchronization
@@ -712,7 +657,6 @@ var (
 
 	// Health and monitoring
 	startupTime  time.Time
-	healthStatus atomic.Value // string
 )
 
 // Error recording function
@@ -852,7 +796,7 @@ func pgraft_go_propose(data *C.char, dataLen C.size_t) C.int {
 		return -1
 	}
 
-	logInfo("successfully proposed entry to raft")
+	debugLog("successfully proposed entry to raft")
 	return 0
 }
 
@@ -1474,134 +1418,6 @@ func pgraft_go_connect_to_peers() C.int {
 	return 0
 }
 
-//export pgraft_go_init
-func pgraft_go_init(nodeID C.int, address *C.char, port C.int) (rc C.int) {
-	defer func() {
-		if r := recover(); r != nil {
-			logError("panic in pgraft_go_init: %v", r)
-			rc = -1
-		}
-	}()
-
-	logInfo("Legacy pgraft_go_init called for node %d at %s:%d", nodeID, C.GoString(address), int(port))
-	logInfo("WARNING - Using legacy init function. Consider migrating to pgraft_go_init_config for etcd-style configuration")
-
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
-
-	if atomic.LoadInt32(&initialized) == 1 {
-		logInfo("WARNING - Node already initialized, skipping")
-		return 0 // Already initialized
-	}
-
-	// Create data directory for persistent storage
-	dataDir := fmt.Sprintf("/tmp/pgraft_node_%d", nodeID)
-
-	persistentStorage, err := NewPersistentStorage(uint64(nodeID), dataDir)
-	if err != nil {
-		logError("failed to create persistent storage for node %d: %v", nodeID, err)
-		return -1
-	}
-	raftStorage = persistentStorage
-	logInfo("Persistent storage initialized at %s", dataDir)
-
-	raftConfig = &raft.Config{
-		ID:              uint64(nodeID),
-		ElectionTick:    10, // 10 ticks * 100ms = 1 second election timeout
-		HeartbeatTick:   1,  // 1 tick * 100ms = 100ms heartbeat interval
-		Storage:         raftStorage,
-		MaxInflightMsgs: 256,
-		MaxSizePerMsg:   1024 * 1024, // 1MB
-		PreVote:         true,        // Enable PreVote for better elections
-		CheckQuorum:     true,        // See the comment on the main config above
-	}
-	peerActivityWindow = time.Second // ElectionTick above, at 100ms a tick
-	logInfo("DEBUG - Raft configuration created")
-	logInfo("Go library version: %s", C.GoString(pgraft_go_version()))
-
-	messageChan = make(chan raftpb.Message, 4096)
-	stopChan = make(chan struct{})
-	reconnectChan = make(chan uint64, 256) // Buffered channel for reconnect requests
-	connections = make(map[uint64]*ManagedConnection)
-	// connMutex is a global RWMutex, no need to re-initialize here
-	logInfo("DEBUG - Communication channels initialized")
-
-	nodesMutex.Lock()
-	if nodes == nil {
-		nodes = make(map[uint64]string)
-	}
-	nodes[uint64(nodeID)] = fmt.Sprintf("%s:%d", C.GoString(address), int(port))
-	nodesMutex.Unlock()
-	logInfo("Self node registered: %d -> %s", nodeID, nodes[uint64(nodeID)])
-
-	// Check if this is a restart by looking at persistent state
-	hardState, confState, err := raftStorage.InitialState()
-	isRestart := err == nil && (!raft.IsEmptyHardState(hardState) || len(confState.Voters) > 0)
-
-	var peers []raft.Peer
-	if isRestart {
-		// This is a restart - use RestartNode with existing state
-		logInfo("node %d restarting from persistent state (term=%d, commit=%d)",
-			nodeID, hardState.Term, hardState.Commit)
-	} else {
-		// This is a new node - start as single-node cluster
-		peers = []raft.Peer{{ID: uint64(nodeID)}}
-	}
-	node, err := startRaftNode(raftConfig, isRestart, peers)
-	if err != nil {
-		logError("cannot start raft node %d: %v", nodeID, err)
-		return -1
-	}
-	raftNode = node
-
-	// Verify raftNode was created successfully
-	if raftNode == nil {
-		logError("Failed to create Raft node for node %d", nodeID)
-		return -1
-	}
-
-	// Initialize context before using it
-	raftCtx, raftCancel = context.WithCancel(context.Background())
-	logInfo("DEBUG - Context initialized")
-
-	logInfo("Bootstrap node %d created with %d initial peers", nodeID, len(peers))
-
-	// Note: ConfChange will be handled by background processing after start
-	logInfo("INFO - Initial configuration will be handled by background processing")
-
-	logInfo("INFO - Raft node initialized, goroutines will be started separately")
-
-	// Initialize applied and committed indices
-	atomic.StoreUint64(&appliedIndex, 0)
-	atomic.StoreUint64(&committedIndex, 0)
-
-	// Note: Goroutines will be started separately via pgraft_go_start to avoid
-	// multithreading during PostgreSQL startup
-	logInfo("INFO - Raft node initialized, goroutines will be started separately")
-
-	// Ticker will be started separately via pgraft_go_start
-	logInfo("DEBUG - Ticker initialization deferred")
-	logInfo("INFO - Raft initialization complete, ready to start goroutines")
-
-	logInfo("DEBUG - All Raft processing goroutines started successfully")
-
-	// Initialize metrics
-	atomic.StoreInt64(&messagesProcessed, 0)
-	atomic.StoreInt64(&logEntriesCommitted, 0)
-	atomic.StoreInt64(&heartbeatsSent, 0)
-	atomic.StoreInt64(&electionsTriggered, 0)
-	atomic.StoreInt64(&errorCount, 0)
-
-	startupTime = time.Now()
-	healthStatus.Store("initializing")
-
-	atomic.StoreInt32(&initialized, 1)
-	logInfo("Initialization completed successfully for node %d at %s:%d", nodeID, C.GoString(address), int(port))
-
-	logInfo("INFO - Returning success from initialization")
-	return 0
-}
-
 //export pgraft_go_start_background
 func pgraft_go_start_background() C.int {
 	// Intentionally a no-op.
@@ -1749,7 +1565,7 @@ func pgraft_go_get_leader() (rc C.int64_t) {
 		}
 	}()
 
-	logInfo("pgraft_go_get_leader called")
+	debugLog("pgraft_go_get_leader called")
 
 	raftMutex.RLock()
 	defer raftMutex.RUnlock()
@@ -1758,12 +1574,12 @@ func pgraft_go_get_leader() (rc C.int64_t) {
 	// The Go library is already loaded and initialized
 
 	if raftNode == nil {
-		logInfo("get_leader - raftNode is nil")
+		debugLog("get_leader - raftNode is nil")
 		return -1
 	}
 
 	status := raftNode.Status()
-	logInfo("get_leader - status.Lead=%d, status.RaftState=%d", status.Lead, status.RaftState)
+	debugLog("get_leader - status.Lead=%d, status.RaftState=%d", status.Lead, status.RaftState)
 
 	// Return the leader ID - if this node is the leader, return its ID, otherwise return status.Lead
 	if status.RaftState == raft.StateLeader {
@@ -1773,7 +1589,9 @@ func pgraft_go_get_leader() (rc C.int64_t) {
 }
 
 //export pgraft_go_get_term
-func pgraft_go_get_term() (rc C.int32_t) {
+// pgraft_go_get_term returns the current term, or -1 if raft is not
+// initialized.  It returns 64 bits: the term used to be cut down to 32.
+func pgraft_go_get_term() (rc C.int64_t) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_get_term: %v", r)
@@ -1781,7 +1599,7 @@ func pgraft_go_get_term() (rc C.int32_t) {
 		}
 	}()
 
-	logInfo("pgraft_go_get_term called")
+	debugLog("pgraft_go_get_term called")
 
 	raftMutex.RLock()
 	defer raftMutex.RUnlock()
@@ -1790,13 +1608,15 @@ func pgraft_go_get_term() (rc C.int32_t) {
 	// The Go library is already loaded and initialized
 
 	if raftNode == nil {
-		logInfo("get_term - raftNode is nil")
+		debugLog("get_term - raftNode is nil")
 		return -1
 	}
 
 	status := raftNode.Status()
-	logInfo("get_term - returning term: %d", status.Term)
-	return C.int32_t(status.Term)
+	if status.Term > math.MaxInt64 {
+		return C.int64_t(math.MaxInt64)
+	}
+	return C.int64_t(status.Term)
 }
 
 //export pgraft_go_is_initialized
@@ -1816,24 +1636,24 @@ func pgraft_go_is_leader() (rc C.int) {
 		}
 	}()
 
-	logInfo("pgraft_go_is_leader called")
+	debugLog("pgraft_go_is_leader called")
 
 	raftMutex.RLock()
 	defer raftMutex.RUnlock()
 
 	if atomic.LoadInt32(&running) == 0 {
-		logInfo("is_leader - not running")
+		debugLog("is_leader - not running")
 		return -1 /* Not ready */
 	}
 
 	if raftNode == nil {
-		logInfo("is_leader - raftNode is nil")
+		debugLog("is_leader - raftNode is nil")
 		return -1 /* Not ready */
 	}
 
 	status := raftNode.Status()
 	isLeader := status.Lead == status.ID
-	logInfo("is_leader - status.ID=%d, status.Lead=%d, isLeader=%v", status.ID, status.Lead, isLeader)
+	debugLog("is_leader - status.ID=%d, status.Lead=%d, isLeader=%v", status.ID, status.Lead, isLeader)
 
 	if isLeader {
 		return 1
@@ -1867,122 +1687,6 @@ func pgraft_go_append_log(data *C.char, length C.int) C.int {
 	}
 
 	atomic.AddInt64(&logEntriesCommitted, 1)
-	return 0
-}
-
-//export pgraft_go_get_stats
-func pgraft_go_get_stats() *C.char {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	connMutex.RLock()
-	connectedNodes := len(connections)
-	connMutex.RUnlock()
-
-	stats := map[string]interface{}{
-		"initialized":           atomic.LoadInt32(&initialized) == 1,
-		"running":               atomic.LoadInt32(&running) == 1,
-		"messages_processed":    atomic.LoadInt64(&messagesProcessed),
-		"log_entries_committed": atomic.LoadInt64(&logEntriesCommitted),
-		"heartbeats_sent":       atomic.LoadInt64(&heartbeatsSent),
-		"elections_triggered":   atomic.LoadInt64(&electionsTriggered),
-		"error_count":           atomic.LoadInt64(&errorCount),
-		"applied_index":         atomic.LoadUint64(&appliedIndex),
-		"committed_index":       atomic.LoadUint64(&committedIndex),
-		"uptime_seconds":        time.Since(startupTime).Seconds(),
-		"health_status":         healthStatus.Load(),
-		"connected_nodes":       connectedNodes,
-	}
-
-	jsonData, err := json.Marshal(stats)
-	if err != nil {
-		return C.CString("{\"error\": \"failed to marshal stats\"}")
-	}
-
-	return C.CString(string(jsonData))
-}
-
-//export pgraft_go_get_logs
-func pgraft_go_get_logs() *C.char {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return C.CString("[]")
-	}
-
-	// Get logs from storage
-	firstIndex, _ := raftStorage.FirstIndex()
-	lastIndex, _ := raftStorage.LastIndex()
-
-	logs := make([]map[string]interface{}, 0)
-
-	for i := firstIndex; i <= lastIndex; i++ {
-		entries, err := raftStorage.Entries(i, i+1, 0)
-		if err != nil || len(entries) == 0 {
-			continue
-		}
-
-		entry := entries[0]
-		logEntry := map[string]interface{}{
-			"index":     entry.Index,
-			"term":      entry.Term,
-			"type":      entry.Type.String(),
-			"data":      string(entry.Data),
-			"committed": entry.Index <= atomic.LoadUint64(&committedIndex),
-		}
-
-		logs = append(logs, logEntry)
-	}
-
-	jsonData, err := json.Marshal(logs)
-	if err != nil {
-		return C.CString("{\"error\": \"failed to marshal logs\"}")
-	}
-
-	return C.CString(string(jsonData))
-}
-
-//export pgraft_go_commit_log
-func pgraft_go_commit_log(index C.long) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return -1
-	}
-
-	// In etcd-io/raft, commits happen automatically
-	// This function is mainly for compatibility
-	atomic.StoreUint64(&committedIndex, uint64(index))
-
-	return 0
-}
-
-//export pgraft_go_step_message
-func pgraft_go_step_message(data *C.char, length C.int) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return -1
-	}
-
-	// Convert C data to Go byte slice
-	goData := C.GoBytes(unsafe.Pointer(data), length)
-
-	// Parse as raftpb.Message
-	var msg raftpb.Message
-	if err := msg.Unmarshal(goData); err != nil {
-		logInfo("failed to unmarshal message: %v", err)
-		return -1
-	}
-
-	// Step the message
-	raftNode.Step(raftCtx, msg)
-
-	atomic.AddInt64(&messagesProcessed, 1)
-
 	return 0
 }
 
@@ -2085,7 +1789,7 @@ func raftProcessingLoop() {
 			logInfo("Ready processing loop stopping (stop signal)")
 			return
 		case rd := <-raftNode.Ready():
-			logInfo("DEBUG - Received Ready message from Raft node")
+			debugLog("DEBUG - Received Ready message from Raft node")
 			processReady(rd)
 		}
 	}
@@ -2110,7 +1814,7 @@ func persistReady(rd raft.Ready) error {
 		if err := raftStorage.Append(rd.Entries); err != nil {
 			return err
 		}
-		logInfo("Persisted %d entries", len(rd.Entries))
+		debugLog("Persisted %d entries", len(rd.Entries))
 	}
 
 	// 3. Persist HardState after entries are safely on disk.
@@ -2119,7 +1823,7 @@ func persistReady(rd raft.Ready) error {
 			return fmt.Errorf("HardState term=%d, vote=%d: %w",
 				rd.HardState.Term, rd.HardState.Vote, err)
 		}
-		logInfo("Persisted HardState: term=%d, vote=%d, commit=%d", rd.HardState.Term, rd.HardState.Vote, rd.HardState.Commit)
+		debugLog("Persisted HardState: term=%d, vote=%d, commit=%d", rd.HardState.Term, rd.HardState.Vote, rd.HardState.Commit)
 	}
 
 	return nil
@@ -2170,7 +1874,7 @@ func processReady(rd raft.Ready) {
 	// No mutex needed - only called from raftProcessingLoop goroutine
 
 	status := raftNode.Status()
-	logInfo("processing ready: messages=%d, entries=%d, committed=%d, hardstate=%v, snapshot=%v. current raft status: state=%s, term=%d, lead=%d",
+	debugLog("processing ready: messages=%d, entries=%d, committed=%d, hardstate=%v, snapshot=%v. current raft status: state=%s, term=%d, lead=%d",
 		len(rd.Messages), len(rd.Entries), len(rd.CommittedEntries), !raft.IsEmptyHardState(rd.HardState), !raft.IsEmptySnap(rd.Snapshot),
 		status.RaftState.String(), status.Term, status.Lead)
 
@@ -2206,12 +1910,12 @@ func processReady(rd raft.Ready) {
 	}
 
 	// 4. Send outgoing messages.
-	logInfo("About to send %d messages...", len(rd.Messages))
+	debugLog("About to send %d messages...", len(rd.Messages))
 	for _, msg := range rd.Messages {
 		deliverMessage(msg)
 	}
 	if len(rd.Messages) > 0 {
-		logInfo("Sent %d messages", len(rd.Messages))
+		debugLog("Sent %d messages", len(rd.Messages))
 	}
 
 	// 5a. Apply the snapshot to the state machine (advance appliedIndex).
@@ -2223,7 +1927,7 @@ func processReady(rd raft.Ready) {
 	// 5b. Apply committed entries to the state machine. applyEntry() owns the
 	//     appliedIndex update (atomically) for each entry type.
 	if len(rd.CommittedEntries) > 0 {
-		logInfo("Applying %d committed entries. Current applied index: %d", len(rd.CommittedEntries), atomic.LoadUint64(&appliedIndex))
+		debugLog("Applying %d committed entries. Current applied index: %d", len(rd.CommittedEntries), atomic.LoadUint64(&appliedIndex))
 		for _, entry := range rd.CommittedEntries {
 			if entry.Index <= atomic.LoadUint64(&appliedIndex) {
 				continue // already applied
@@ -2236,7 +1940,7 @@ func processReady(rd raft.Ready) {
 				return
 			}
 		}
-		logInfo("Applied %d committed entries", len(rd.CommittedEntries))
+		debugLog("Applied %d committed entries", len(rd.CommittedEntries))
 	}
 
 	// 6. After all local processing, advance the Raft node.
@@ -2251,7 +1955,7 @@ func processReady(rd raft.Ready) {
 	// and the per-write cost bounded.
 	maybeCompactLog()
 	status = raftNode.Status() // Get updated status after Advance
-	logInfo("post-advance raft status: state=%s, term=%d, lead=%d",
+	debugLog("post-advance raft status: state=%s, term=%d, lead=%d",
 		status.RaftState.String(), status.Term, status.Lead)
 
 	// Update clusterState.LeaderID and CurrentTerm based on the current Raft status.
@@ -2266,7 +1970,7 @@ func processReady(rd raft.Ready) {
 	}
 	clusterState.CurrentTerm = status.Term
 	clusterState.State = status.RaftState.String()
-	logInfo("Shared memory updated: LeaderID=%d, CurrentTerm=%d, State=%s", clusterState.LeaderID, clusterState.CurrentTerm, clusterState.State)
+	debugLog("Shared memory updated: LeaderID=%d, CurrentTerm=%d, State=%s", clusterState.LeaderID, clusterState.CurrentTerm, clusterState.State)
 
 	// Update clusterState.Nodes from Status().Progress. Reads of the shared
 	// 'nodes' map must be done under nodesMutex; add_peer/remove_peer and
@@ -2277,7 +1981,7 @@ func processReady(rd raft.Ready) {
 		if addr, ok := nodes[id]; ok {
 			currentNodes[id] = addr
 		} else {
-			logWarning("Node %d in Raft progress but not in local nodes map", id)
+			debugLog("Node %d in Raft progress but not in local nodes map", id)
 		}
 	}
 	if _, ok := currentNodes[raftConfig.ID]; !ok {
@@ -2287,7 +1991,7 @@ func processReady(rd raft.Ready) {
 	}
 	nodesMutex.RUnlock()
 	clusterState.Nodes = currentNodes
-	logInfo("clusterState.Nodes updated. Current nodes: %v", clusterState.Nodes)
+	debugLog("clusterState.Nodes updated. Current nodes: %v", clusterState.Nodes)
 }
 
 // Message receiver routes all messages through main loop
@@ -3075,110 +2779,6 @@ func handleConnectionMessages(nodeID uint64, conn net.Conn) {
 	}
 }
 
-// Load and connect to configured peers
-func loadAndConnectToPeers() {
-	logInfo("INFO - Starting peer discovery process")
-
-	// Start peer discovery in a separate goroutine to avoid blocking
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logError("panic in loadAndConnectToPeers goroutine: %v", r)
-			}
-		}()
-
-		// Add timeout to ensure function completes
-		done := make(chan bool, 1)
-		go func() {
-			// Load configuration from file
-			config, err := loadConfiguration()
-			if err != nil {
-				logWarning("Failed to load configuration: %v", err)
-				done <- true
-				return
-			}
-
-			// Parse peer addresses
-			peerAddresses := parsePeerAddresses(config.PeerAddresses)
-			logInfo("Found %d configured peer addresses", len(peerAddresses))
-
-			// Connect to each peer
-			for i, peerAddr := range peerAddresses {
-				nodeID := uint64(i + 1) // Node IDs: 1, 2, 3
-
-				// Skip self-connection (current node is 1)
-				if nodeID == 1 {
-					logInfo("Skipping self-connection to node %d (%s)", nodeID, peerAddr)
-					continue
-				}
-
-				// Check if connection already exists
-				connMutex.Lock()
-				_, exists := connections[nodeID]
-				connMutex.Unlock()
-
-				if exists {
-					logInfo("Connection to node %d already exists, skipping", nodeID)
-					continue
-				}
-
-				// Start connection in a separate goroutine to avoid blocking
-				go establishConnectionWithRetry(nodeID, peerAddr)
-			}
-			logInfo("INFO - Peer discovery process completed")
-			done <- true
-		}()
-
-		// Wait for completion or timeout
-		select {
-		case <-done:
-			logInfo("INFO - Peer discovery completed successfully")
-		case <-time.After(5 * time.Second):
-			logInfo("WARNING - Peer discovery timed out after 5 seconds")
-		}
-	}()
-
-	logInfo("INFO - Peer discovery goroutine started")
-}
-
-// Establish connection with retry logic
-func establishConnectionWithRetry(nodeID uint64, peerAddr string) {
-	// Check if connection already exists before attempting
-	connMutex.Lock()
-	_, exists := connections[nodeID]
-	connMutex.Unlock()
-
-	if exists {
-		logInfo("Connection to node %d already exists, skipping retry", nodeID)
-		return
-	}
-
-	// Start retry logic in a separate goroutine to avoid blocking
-	go func() {
-		maxRetries := 5
-		retryDelay := 2 * time.Second
-
-		for attempt := 0; attempt < maxRetries; attempt++ {
-			err := connectToPeer(nodeID, peerAddr)
-			if err == nil {
-				logInfo("Successfully connected to peer %s (node %d)", peerAddr, nodeID)
-				return
-			}
-
-			log.Printf("pgraft: WARNING - Failed to connect to peer %s (node %d, attempt %d/%d): %v",
-				peerAddr, nodeID, attempt+1, maxRetries, err)
-
-			if attempt < maxRetries-1 {
-				time.Sleep(retryDelay)
-				retryDelay *= 2 // Exponential backoff
-			}
-		}
-
-		logError("failed to connect to peer %s (node %d) after %d attempts",
-			peerAddr, nodeID, maxRetries)
-	}()
-}
-
 // connectToPeer dials a peer and starts reading from the new connection.  It
 // does nothing if a connection to the peer already exists or is being made.
 func connectToPeer(nodeID uint64, peerAddr string) error {
@@ -3297,96 +2897,6 @@ func dropConn(id uint64, conn net.Conn) {
 	connMutex.Unlock()
 }
 
-// Configuration structure
-type PGRaftConfig struct {
-	PeerAddresses string
-	LogLevel      string
-	Port          int
-}
-
-// Load configuration from file
-func loadConfiguration() (*PGRaftConfig, error) {
-	config := &PGRaftConfig{
-		PeerAddresses: "",
-		LogLevel:      "info",
-		Port:          7400,
-	}
-
-	// Try to read from common configuration locations
-	configPaths := []string{
-		"/Users/ibrarahmed/pgelephant/pge/ram/conf/pgraft.conf",
-		"/etc/pgraft/pgraft.conf",
-		"./pgraft.conf",
-	}
-
-	for _, path := range configPaths {
-		if data, err := os.ReadFile(path); err == nil {
-			logInfo("Loading configuration from %s", path)
-			return parseConfigurationFile(string(data)), nil
-		}
-	}
-
-	logInfo("WARNING - No configuration file found, using defaults")
-	return config, nil
-}
-
-// Parse configuration file content
-func parseConfigurationFile(content string) *PGRaftConfig {
-	config := &PGRaftConfig{
-		PeerAddresses: "",
-		LogLevel:      "info",
-		Port:          7400,
-	}
-
-	lines := strings.Split(content, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		key := strings.TrimSpace(parts[0])
-		value := strings.TrimSpace(parts[1])
-
-		switch key {
-		case "raft_peer_addresses":
-			config.PeerAddresses = value
-		case "raft_log_level":
-			config.LogLevel = value
-		case "raft_port":
-			if port, err := strconv.Atoi(value); err == nil {
-				config.Port = port
-			}
-		}
-	}
-
-	return config
-}
-
-// Parse peer addresses from configuration string
-func parsePeerAddresses(peerAddressesStr string) []string {
-	if peerAddressesStr == "" {
-		return []string{}
-	}
-
-	addresses := strings.Split(peerAddressesStr, ",")
-	var result []string
-
-	for _, addr := range addresses {
-		addr = strings.TrimSpace(addr)
-		if addr != "" {
-			result = append(result, addr)
-		}
-	}
-
-	return result
-}
-
 // ============================================================================
 // REPLICATION FUNCTIONS - Using etcd-io/raft patterns
 // ============================================================================
@@ -3418,7 +2928,7 @@ func pgraft_go_replicate_log_entry(data *C.char, dataLen C.int) C.int {
 		return C.int(0)
 	}
 
-	logInfo("proposed log entry for replication, size: %d bytes", len(goData))
+	debugLog("proposed log entry for replication, size: %d bytes", len(goData))
 	return C.int(1)
 }
 
@@ -3609,122 +3119,6 @@ func pgraft_go_create_snapshot() *C.char {
 	return C.CString(string(snapshotData))
 }
 
-//export pgraft_go_apply_snapshot
-func pgraft_go_apply_snapshot(snapshotData *C.char) C.int {
-	defer func() {
-		if r := recover(); r != nil {
-			logError("panic in pgraft_go_apply_snapshot: %v", r)
-		}
-	}()
-
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if raftNode == nil {
-		return C.int(0)
-	}
-
-	// Parse snapshot data
-	var snapshotInfo map[string]interface{}
-	err := json.Unmarshal([]byte(C.GoString(snapshotData)), &snapshotInfo)
-	if err != nil {
-		recordError(fmt.Errorf("failed to parse snapshot data: %w", err))
-		return C.int(0)
-	}
-
-	// Validate all fields with checked type assertions rather than blind
-	// assertions, which would panic across the cgo boundary (crashing the
-	// backend) on a malformed or partial snapshot.
-	dataStr, ok := snapshotInfo["data"].(string)
-	if !ok {
-		recordError(fmt.Errorf("snapshot missing/invalid 'data' field"))
-		return C.int(0)
-	}
-	indexF, ok := snapshotInfo["index"].(float64)
-	if !ok {
-		recordError(fmt.Errorf("snapshot missing/invalid 'index' field"))
-		return C.int(0)
-	}
-	termF, ok := snapshotInfo["term"].(float64)
-	if !ok {
-		recordError(fmt.Errorf("snapshot missing/invalid 'term' field"))
-		return C.int(0)
-	}
-
-	// Create snapshot from data
-	snapshot := raftpb.Snapshot{
-		Data: []byte(dataStr),
-		Metadata: raftpb.SnapshotMetadata{
-			Index: uint64(indexF),
-			Term:  uint64(termF),
-		},
-	}
-
-	// Apply snapshot to storage
-	err = raftStorage.ApplySnapshot(snapshot)
-	if err != nil {
-		recordError(fmt.Errorf("failed to apply snapshot: %w", err))
-		return C.int(0)
-	}
-
-	// Update replication state
-	replicationState.replicationMutex.Lock()
-	replicationState.lastSnapshotIndex = snapshot.Metadata.Index
-	replicationState.lastAppliedIndex = snapshot.Metadata.Index
-	replicationState.replicationMutex.Unlock()
-
-	logInfo("applied snapshot at index %d", snapshot.Metadata.Index)
-	return C.int(1)
-}
-
-//export pgraft_go_replicate_to_node
-func pgraft_go_replicate_to_node(nodeID C.uint64_t, data *C.char, dataLen C.int) C.int {
-	// Replication of application data MUST go through the leader's Raft log
-	// via Propose (see pgraft_go_replicate_log_entry). This function used to
-	// hand-craft a MsgApp with a fabricated index/term and inject it directly
-	// into the message stream, which bypasses raft's log-matching invariants
-	// and can diverge peer logs. It is unsupported; callers should use
-	// pgraft_go_replicate_log_entry instead.
-	_ = nodeID
-	_ = data
-	_ = dataLen
-	logWarning("pgraft_go_replicate_to_node is unsupported; use pgraft_go_replicate_log_entry (Propose-based)")
-	return C.int(0)
-}
-
-//export pgraft_go_get_replication_lag
-func pgraft_go_get_replication_lag() C.double {
-	replicationState.replicationMutex.RLock()
-	defer replicationState.replicationMutex.RUnlock()
-
-	// Calculate replication lag based on committed vs applied index
-	lag := float64(atomic.LoadUint64(&committedIndex) - replicationState.lastAppliedIndex)
-
-	// Update replication lag duration
-	replicationState.replicationLag = time.Duration(lag) * time.Millisecond
-
-	return C.double(lag)
-}
-
-//export pgraft_go_sync_replication
-func pgraft_go_sync_replication() C.int {
-	// Intentionally does NOT read raftNode.Ready() or call Advance().
-	//
-	// The single owner of the Ready() channel is processReady() (see
-	// pgraft_go_start). This function previously stole a Ready struct here and
-	// called Advance() for it, corrupting raft's unstable-log bookkeeping and
-	// dropping the messages/entries that the real loop never saw. Replication
-	// is driven entirely by the normal Ready-processing loop, so this is now a
-	// no-op retained for API compatibility.
-	return C.int(1)
-}
-
-func getCurrentTerm() uint64 {
-	// Get current term from storage
-	hs, _, _ := raftStorage.InitialState()
-	return hs.Term
-}
-
 // requestReconnect enqueues a reconnection request without ever blocking the
 // caller. The Ready-processing loop calls sendMessage (which requests
 // reconnects); a blocking send on a full reconnectChan would stall Raft
@@ -3771,11 +3165,11 @@ func deliverMessage(msg raftpb.Message) {
 // sendMessage sends a Raft message to a peer, returning an error if it could
 // not be written to the peer's connection.
 func sendMessage(msg raftpb.Message) error {
-	logInfo("Sending message to node %d: type=%s", msg.To, msg.Type)
+	debugLog("Sending message to node %d: type=%s", msg.To, msg.Type)
 
 	// Avoid sending messages to self
 	if msg.To == raftConfig.ID {
-		logInfo("Skipping sending message to self (node %d)", msg.To)
+		debugLog("Skipping sending message to self (node %d)", msg.To)
 		raftNode.Step(raftCtx, msg) // Process message locally for self
 		return nil
 	}
@@ -3785,7 +3179,7 @@ func sendMessage(msg raftpb.Message) error {
 	nodesMutex.RUnlock()
 
 	if !ok {
-		logWarning("Attempted to send message to unknown node %d", msg.To)
+		debugLog("Attempted to send message to unknown node %d", msg.To)
 		return fmt.Errorf("no address known for node %d", msg.To)
 	}
 
@@ -3843,7 +3237,7 @@ func updateSharedMemoryClusterState(leaderID int64, currentTerm int64, state str
 	raftMutex.Lock()
 	defer raftMutex.Unlock()
 
-	logInfo("Updating internal cluster state: leader=%d, term=%d, state=%s", leaderID, currentTerm, state)
+	debugLog("Updating internal cluster state: leader=%d, term=%d, state=%s", leaderID, currentTerm, state)
 
 	// Update the internal cluster state
 	clusterStateMu.Lock()
@@ -3852,13 +3246,13 @@ func updateSharedMemoryClusterState(leaderID int64, currentTerm int64, state str
 	clusterState.CurrentTerm = uint64(currentTerm)
 	clusterState.State = state
 
-	logInfo("Internal cluster state updated: %+v", clusterState)
+	debugLog("Internal cluster state updated: %+v", clusterState)
 }
 
 //export pgraft_go_update_cluster_state
 func pgraft_go_update_cluster_state(leaderID C.longlong, currentTerm C.longlong, state *C.char) C.int {
 	// This function will be called from C to update the cluster state
-	logInfo("pgraft_go_update_cluster_state called: leader=%d, term=%d, state=%s", int64(leaderID), int64(currentTerm), C.GoString(state))
+	debugLog("pgraft_go_update_cluster_state called: leader=%d, term=%d, state=%s", int64(leaderID), int64(currentTerm), C.GoString(state))
 
 	// Update the internal cluster state
 	updateSharedMemoryClusterState(int64(leaderID), int64(currentTerm), C.GoString(state))
@@ -3895,13 +3289,13 @@ func pgraft_go_trigger_heartbeat() C.int {
 	defer raftMutex.Unlock()
 
 	if raftNode == nil {
-		logInfo("ERROR - Raft node is nil, cannot trigger heartbeat")
+		debugLog("ERROR - Raft node is nil, cannot trigger heartbeat")
 		return -1
 	}
 
 	status := raftNode.Status()
 	if status.RaftState != raft.StateLeader {
-		logInfo("WARNING - Not leader, cannot trigger heartbeat")
+		debugLog("WARNING - Not leader, cannot trigger heartbeat")
 		return -1
 	}
 
@@ -3956,62 +3350,9 @@ func connectionMonitor() {
 	}
 }
 
-// Key/Value log entry structure (must match C struct)
-type kvLogEntry struct {
-	OpType    int32
-	Key       [256]byte
-	Value     [1024]byte
-	Timestamp int64
-	ClientID  [64]byte
-}
-
-// Check if the data represents a key/value log entry
-func isKeyValueLogEntry(data []byte) bool {
-	// A key/value log entry has a specific minimum size
-	expectedSize := 4 + 256 + 1024 + 8 + 64 // OpType + Key + Value + Timestamp + ClientID
-	return len(data) == expectedSize
-}
-
-// Apply a key/value log entry using C function
-func applyKeyValueLogEntry(data []byte, logIndex uint64) {
-	logInfo("Applying key/value log entry (size=%d, index=%d)", len(data), logIndex)
-
-	// Parse the key/value log entry
-	if len(data) < 4 {
-		logInfo("ERROR - Invalid key/value log entry size")
-		return
-	}
-
-	var kvEntry kvLogEntry
-	if len(data) != int(unsafe.Sizeof(kvEntry)) {
-		logError("key/value log entry size mismatch: expected %d, got %d",
-			unsafe.Sizeof(kvEntry), len(data))
-		return
-	}
-
-	// Copy data to struct
-	copy((*[unsafe.Sizeof(kvEntry)]byte)(unsafe.Pointer(&kvEntry))[:], data)
-
-	// Extract null-terminated strings
-	key := string(bytes.Trim(kvEntry.Key[:], "\x00"))
-	value := string(bytes.Trim(kvEntry.Value[:], "\x00"))
-	clientID := string(bytes.Trim(kvEntry.ClientID[:], "\x00"))
-
-	logInfo("kv operation - type: %d, key: '%s', value: '%s', client: '%s'",
-		kvEntry.OpType, key, value, clientID)
-
-	// Call C function to apply the operation
-	cKey := C.CString(key)
-	cValue := C.CString(value)
-	defer C.free(unsafe.Pointer(cKey))
-	defer C.free(unsafe.Pointer(cValue))
-
-	logInfo("Applying KV operation to store: %s=%s (log_index=%d)", key, value, logIndex)
-}
-
 //export pgraft_go_log_replicate
 func pgraft_go_log_replicate(leaderID C.ulonglong, fromIndex C.ulonglong) C.int {
-	logInfo("pgraft_go_log_replicate called with leaderID=%d, fromIndex=%d", leaderID, fromIndex)
+	debugLog("pgraft_go_log_replicate called with leaderID=%d, fromIndex=%d", leaderID, fromIndex)
 
 	// This function is called when a follower needs to catch up with the leader
 	// The actual replication is handled by the Raft library through the message processing loop
@@ -4025,18 +3366,18 @@ func pgraft_go_log_replicate(leaderID C.ulonglong, fromIndex C.ulonglong) C.int 
 	// Check if we're a follower and the leader ID matches
 	status := raftNode.Status()
 	if status.RaftState != raft.StateFollower {
-		logInfo("pgraft_go_log_replicate: not a follower (state=%d), ignoring replication request", status.RaftState)
+		debugLog("pgraft_go_log_replicate: not a follower (state=%d), ignoring replication request", status.RaftState)
 		return 0
 	}
 
 	if status.Lead != uint64(leaderID) {
-		logInfo("pgraft_go_log_replicate: leader ID mismatch (expected=%d, actual=%d)", leaderID, status.Lead)
+		debugLog("pgraft_go_log_replicate: leader ID mismatch (expected=%d, actual=%d)", leaderID, status.Lead)
 		return 0
 	}
 
 	// The Raft library will handle the actual log replication through its internal mechanisms
 	// We just need to ensure the node is properly connected and processing messages
-	logInfo("pgraft_go_log_replicate: replication request acknowledged, Raft will handle it")
+	debugLog("pgraft_go_log_replicate: replication request acknowledged, Raft will handle it")
 	return 0
 }
 

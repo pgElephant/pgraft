@@ -37,7 +37,6 @@ static int pgraft_go_check_version(void);
 static void *go_lib_handle = NULL;
 
 /* Function pointers */
-static pgraft_go_init_func pgraft_go_init_ptr = NULL;
 static pgraft_go_init_config_func pgraft_go_init_config_ptr = NULL;
 static pgraft_go_start_func pgraft_go_start_ptr = NULL;
 static pgraft_go_start_func pgraft_go_start_background_ptr = NULL;  /* Same signature as start */
@@ -75,7 +74,6 @@ static pgraft_go_tick_func pgraft_go_tick_ptr = NULL;
 static void
 pgraft_go_reset_symbols(void)
 {
-	pgraft_go_init_ptr = NULL;
 	pgraft_go_init_config_ptr = NULL;
 	pgraft_go_start_ptr = NULL;
 	pgraft_go_start_background_ptr = NULL;
@@ -110,14 +108,14 @@ pgraft_go_load_library(void)
 	char	   *lib_path_to_load;
 
 	/* Check if already loaded in this process */
-	if (go_lib_handle != NULL && pgraft_go_init_ptr != NULL)
+	if (go_lib_handle != NULL && pgraft_go_init_config_ptr != NULL)
 	{
 		elog(DEBUG1, "pgraft: go library already loaded in this process");
 		return 0; /* Already loaded */
 	}
 	
 	/* If handle exists but function pointers are NULL, we need to reload symbols */
-	if (go_lib_handle != NULL && pgraft_go_init_ptr == NULL)
+	if (go_lib_handle != NULL && pgraft_go_init_config_ptr == NULL)
 	{
 		elog(LOG, "pgraft: go library handle exists but symbols not loaded, reloading symbols");
 		if (pgraft_go_load_symbols() != 0)
@@ -258,11 +256,18 @@ pgraft_go_is_loaded(void)
 	return (go_lib_handle != NULL);
 }
 
-/* Function pointer accessors */
+/*
+ * Function pointer accessors
+ *
+ * The legacy pgraft_go_init(), with its hardcoded /tmp data directory and a
+ * single-member bootstrap, is gone from the Go library; raft is initialized
+ * only through pgraft_go_init_with_config().  The accessor stays so existing
+ * callers fail cleanly.
+ */
 pgraft_go_init_func
 pgraft_go_get_init_func(void)
 {
-	return pgraft_go_init_ptr;
+	return NULL;
 }
 
 pgraft_go_start_func
@@ -369,35 +374,11 @@ pgraft_go_get_replicate_log_entry_func(void)
 }
 
 /*
- * Initialize the Go library (legacy version)
- */
-int
-pgraft_go_init(int node_id, char *address, int port)
-{
-	pgraft_go_init_func init_func;
-	
-	if (!pgraft_go_is_loaded()) {
-		elog(ERROR, "pgraft: go library not loaded");
-		return -1;
-	}
-	
-	init_func = pgraft_go_get_init_func();
-	if (init_func == NULL) {
-		elog(ERROR, "pgraft: failed to get init function");
-		return -1;
-	}
-	
-	return init_func(node_id, address, port);
-}
-
-/*
  * Initialize the Go library with etcd-style configuration
  */
 int
 pgraft_go_init_with_config(pgraft_go_config_t *config)
 {
-	pgraft_go_init_func init_func;
-	
 	if (!pgraft_go_is_loaded()) {
 		elog(ERROR, "pgraft: go library not loaded");
 		return -1;
@@ -405,17 +386,8 @@ pgraft_go_init_with_config(pgraft_go_config_t *config)
 	
 	if (pgraft_go_init_config_ptr == NULL)
 	{
-		elog(WARNING, "pgraft: new configuration function not available, falling back to legacy init");
-		init_func = pgraft_go_get_init_func();
-		if (init_func != NULL)
-		{
-			return init_func(config->node_id, config->address, config->port);
-		}
-		else
-		{
-			elog(ERROR, "pgraft: no init function available");
-			return -1;
-		}
+		elog(ERROR, "pgraft: go library has no pgraft_go_init_config function");
+		return -1;
 	}
 	
 	elog(INFO, "pgraft: initializing with configuration");
@@ -610,23 +582,11 @@ pgraft_go_load_symbols(void)
 	dlerror();
 	
 	/* Load function pointers with error checking */
-	pgraft_go_init_ptr = (pgraft_go_init_func) dlsym(go_lib_handle, "pgraft_go_init");
+	pgraft_go_init_config_ptr = (pgraft_go_init_config_func) dlsym(go_lib_handle, "pgraft_go_init_config");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_init': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_init_config': %s", error);
 		return -1;
-	}
-	
-	/* Load new etcd-style init function (optional for backward compatibility) */
-	pgraft_go_init_config_ptr = (pgraft_go_init_config_func) dlsym(go_lib_handle, "pgraft_go_init_config");
-	dlerror(); /* Clear error since this is optional */
-	if (pgraft_go_init_config_ptr != NULL)
-	{
-		elog(LOG, "pgraft: etcd-style init function 'pgraft_go_init_config' loaded");
-	}
-	else
-	{
-		elog(LOG, "pgraft: etcd-style init function not found, using legacy init");
 	}
 	
 	pgraft_go_start_ptr = (pgraft_go_start_func) dlsym(go_lib_handle, "pgraft_go_start");
