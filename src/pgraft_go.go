@@ -313,10 +313,13 @@ func NewPersistentStorage(nodeID uint64, dataDir string) (*PersistentStorage, er
 		return nil, fmt.Errorf("failed to create data directory: %v", err)
 	}
 
-	// Load existing state from disk
+	// Load existing state from disk.  Only a missing state file means a
+	// fresh start; loadFromDisk returns nil in that case.  A file that exists
+	// but cannot be read or parsed holds the term and vote this node has
+	// already given out, and starting without them would let it vote twice
+	// in the same term, so it has to stop startup instead.
 	if err := ps.loadFromDisk(); err != nil {
-		logWarning("failed to load state from disk: %v", err)
-		// Continue with empty state
+		return nil, fmt.Errorf("cannot load raft state from %s: %v", ps.getStatePath(), err)
 	}
 
 	return ps, nil
@@ -333,9 +336,12 @@ func (ps *PersistentStorage) loadFromDisk() error {
 	defer ps.mu.Unlock()
 
 	statePath := ps.getStatePath()
-	if _, err := os.Stat(statePath); os.IsNotExist(err) {
-		logInfo("no existing state file found for node %d", ps.nodeID)
-		return nil // No state file exists, start fresh
+	if _, err := os.Stat(statePath); err != nil {
+		if os.IsNotExist(err) {
+			logInfo("no existing state file found for node %d", ps.nodeID)
+			return nil // No state file exists, start fresh
+		}
+		return fmt.Errorf("failed to stat state file: %v", err)
 	}
 
 	data, err := ioutil.ReadFile(statePath)
