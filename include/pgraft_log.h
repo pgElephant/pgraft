@@ -17,11 +17,19 @@ typedef struct pgraft_log_entry
 	int32_t		applied;		/* 1 if applied, 0 if not */
 }			pgraft_log_entry_t;
 
+/* Number of entries kept in the shared-memory log */
+#define PGRAFT_LOG_CAPACITY 1000
+
 /* Log replication state */
 typedef struct pgraft_log_state
 {
-	/* Log entries array */
-	pgraft_log_entry_t entries[1000];	/* Support up to 1000 log entries */
+	/*
+	 * Bounded ring of the most recent log entries.  Entry i (0-based, oldest
+	 * first) lives in entries[(log_start + i) % PGRAFT_LOG_CAPACITY].  When
+	 * the ring is full, appending overwrites the oldest entry.
+	 */
+	pgraft_log_entry_t entries[PGRAFT_LOG_CAPACITY];
+	int32_t		log_start;		/* Slot of the oldest entry */
 	int32_t		log_size;		/* Current number of log entries */
 	int64_t		last_index;		/* Last log index */
 	int64_t		commit_index;	/* Last committed index */

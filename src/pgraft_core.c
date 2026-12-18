@@ -96,14 +96,14 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	if (!cluster->initialized)
 	{
 		SpinLockRelease(&cluster->mutex);
-		elog(ERROR, "pgraft: cannot add node %d - core system not initialized", node_id);
+		elog(WARNING, "pgraft: cannot add node %d - core system not initialized", node_id);
 		return -1;
 	}
 	
 	if (cluster->num_nodes >= PGRAFT_MAX_NODES)
 	{
 		SpinLockRelease(&cluster->mutex);
-		elog(ERROR, "pgraft: maximum number of nodes (%d) reached", PGRAFT_MAX_NODES);
+		elog(WARNING, "pgraft: maximum number of nodes (%d) reached", PGRAFT_MAX_NODES);
 		return -1;
 	}
 	
@@ -144,7 +144,7 @@ pgraft_core_remove_node(int32_t node_id)
 	if (!cluster->initialized)
 	{
 		SpinLockRelease(&cluster->mutex);
-		elog(ERROR, "pgraft: cannot remove node %d - core system not initialized", node_id);
+		elog(WARNING, "pgraft: cannot remove node %d - core system not initialized", node_id);
 		return -1;
 	}
 	

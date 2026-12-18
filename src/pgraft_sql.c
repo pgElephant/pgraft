@@ -717,8 +717,17 @@ pgraft_log_append(PG_FUNCTION_ARGS)
     int64_t term = PG_GETARG_INT64(0);
     text *data_text = PG_GETARG_TEXT_PP(1);
     char *data = text_to_cstring(data_text);
-    
-    
+
+    /*
+     * The queued command and the log entry both hold at most 1023 bytes;
+     * reject longer data here rather than truncating it silently.
+     */
+    if (strlen(data) >= sizeof(((pgraft_log_entry_t *) 0)->data))
+        ereport(ERROR,
+                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                 errmsg("pgraft: log entry data is too long (%zu bytes, maximum %zu)",
+                        strlen(data), sizeof(((pgraft_log_entry_t *) 0)->data) - 1)));
+
     /* Queue LOG_APPEND command for worker to process */
     if (!pgraft_queue_log_command(COMMAND_LOG_APPEND, data, (int)term)) {
         elog(ERROR, "pgraft: failed to queue LOG_APPEND command");
