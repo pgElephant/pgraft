@@ -1188,6 +1188,34 @@ pgraft_command_status_name(COMMAND_STATUS status)
 	return "unknown";
 }
 
+/* Only the fields returned by pgraft.get_command_status(). */
+typedef struct
+{
+	int64		timestamp;
+	COMMAND_TYPE type;
+	COMMAND_STATUS status;
+	int32		node_id;
+	bool		queued;
+	char		kv_key[sizeof(((pgraft_command_t *) 0)->kv_key)];
+	char		kv_client_id[sizeof(((pgraft_command_t *) 0)->kv_client_id)];
+	char		error_message[sizeof(((pgraft_command_t *) 0)->error_message)];
+} pgraft_command_status_row;
+
+static void
+pgraft_project_command_status(pgraft_command_status_row *row,
+							  const pgraft_command_t *cmd, bool queued)
+{
+	row->timestamp = cmd->timestamp;
+	row->type = cmd->type;
+	row->status = cmd->status;
+	row->node_id = cmd->node_id;
+	row->queued = queued;
+
+	memcpy(row->kv_key, cmd->kv_key, sizeof(row->kv_key));
+	memcpy(row->kv_client_id, cmd->kv_client_id, sizeof(row->kv_client_id));
+	memcpy(row->error_message, cmd->error_message, sizeof(row->error_message));
+}
+
 /*
  * pgraft.get_command_status()
  *
@@ -1204,8 +1232,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 	Tuplestorestate *tupstore;
 	MemoryContext oldcontext;
 	pgraft_worker_state_t *state;
-	pgraft_command_t *rows;
-	bool	   *queued;
+	pgraft_command_status_row *rows;
 	int			nrows = 0;
 	int			i;
 
@@ -1223,27 +1250,31 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 	rsinfo->setDesc = tupdesc;
 	MemoryContextSwitchTo(oldcontext);
 
-	/* Copy both rings under the lock; build the tuples after releasing it. */
-	rows = palloc(sizeof(pgraft_command_t) * MAX_COMMANDS * 2);
-	queued = palloc(sizeof(bool) * MAX_COMMANDS * 2);
+	/*
+	 * Project both rings under the lock; do not copy payloads that this
+	 * view never returns. Build the tuples after releasing the lock.
+	 */
+	rows = palloc(sizeof(*rows) * MAX_COMMANDS * 2);
 	state = pgraft_worker_get_state();
 
 	SpinLockAcquire(&state->mutex);
 	for (i = 0; i < state->status_count && i < MAX_COMMANDS; i++)
 	{
-		rows[nrows] = state->status_commands[(state->status_head + i) % MAX_COMMANDS];
-		queued[nrows++] = false;
+		pgraft_project_command_status(&rows[nrows++],
+									  &state->status_commands[(state->status_head + i) % MAX_COMMANDS],
+									  false);
 	}
 	for (i = 0; i < state->command_count && i < MAX_COMMANDS; i++)
 	{
-		rows[nrows] = state->commands[(state->command_head + i) % MAX_COMMANDS];
-		queued[nrows++] = true;
+		pgraft_project_command_status(&rows[nrows++],
+									  &state->commands[(state->command_head + i) % MAX_COMMANDS],
+									  true);
 	}
 	SpinLockRelease(&state->mutex);
 
 	for (i = 0; i < nrows; i++)
 	{
-		pgraft_command_t *cmd = &rows[i];
+		pgraft_command_status_row *cmd = &rows[i];
 		bool		is_kv = (cmd->type == COMMAND_KV_PUT ||
 							 cmd->type == COMMAND_KV_DELETE);
 		Datum		values[8];
@@ -1257,7 +1288,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 		values[0] = Int64GetDatum(cmd->timestamp);
 		values[1] = CStringGetTextDatum(pgraft_command_type_name(cmd->type));
 		values[2] = CStringGetTextDatum(pgraft_command_status_name(cmd->status));
-		values[3] = BoolGetDatum(queued[i]);
+		values[3] = BoolGetDatum(cmd->queued);
 
 		if (cmd->type == COMMAND_ADD_NODE || cmd->type == COMMAND_REMOVE_NODE)
 			values[4] = Int32GetDatum(cmd->node_id);
@@ -1283,7 +1314,6 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 	}
 
 	pfree(rows);
-	pfree(queued);
 
 	return (Datum) 0;
 }

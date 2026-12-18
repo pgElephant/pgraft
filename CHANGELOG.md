@@ -235,6 +235,9 @@ libraries must be reloaded together), but callers have to be updated too.
 - `pgraft.get_nodes_from_raft()` encodes each member with a typed structure
   instead of a map, so polling it allocates far less.  Its output is
   unchanged.
+- `pgraft.get_command_status()` copies only the fields it returns while it
+  holds the worker's spinlock, rather than whole command records with their
+  payloads.
 
 ### Fixed - build and tools
 - A parallel `make install` no longer copies the Go library before PGXS has
