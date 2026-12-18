@@ -1353,12 +1353,18 @@ PG_FUNCTION_INFO_V1(pgraft_kv_put_local_func);
 Datum
 pgraft_kv_put_local_func(PG_FUNCTION_ARGS)
 {
-	text	   *key_text = PG_GETARG_TEXT_PP(0);
-	text	   *value_text = PG_GETARG_TEXT_PP(1);
+	text	   *key_text;
+	text	   *value_text;
 	char	   *key;
 	char	   *value;
 	int			result;
 	
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		PG_RETURN_NULL();
+	
+	key_text = PG_GETARG_TEXT_PP(0);
+	value_text = PG_GETARG_TEXT_PP(1);
 	key = text_to_cstring(key_text);
 	value = text_to_cstring(value_text);
 	
@@ -1375,10 +1381,15 @@ PG_FUNCTION_INFO_V1(pgraft_kv_delete_local_func);
 Datum
 pgraft_kv_delete_local_func(PG_FUNCTION_ARGS)
 {
-	text	   *key_text = PG_GETARG_TEXT_PP(0);
+	text	   *key_text;
 	char	   *key;
 	int			result;
 	
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+	
+	key_text = PG_GETARG_TEXT_PP(0);
 	key = text_to_cstring(key_text);
 	
 	/* Local, unreplicated write: no Raft index to record. */

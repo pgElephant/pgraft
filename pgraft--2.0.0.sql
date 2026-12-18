@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS pgraft.log_index_mapping (
 -- Core Raft Functions
 -- ============================================================================
 
+-- Every function below that takes arguments is declared STRICT: called with
+-- a NULL argument it returns NULL without running, instead of handing a null
+-- pointer to the C code.
+
 -- Report whether the background worker has initialized raft on this node.
 -- Raft is started only by the pgraft background worker; this function never
 -- starts it and is kept for compatibility with earlier releases.
@@ -61,12 +65,14 @@ AS 'pgraft', 'pgraft_init';
 CREATE OR REPLACE FUNCTION pgraft.add_node(node_id integer, address text, port integer)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_add_node';
 
 -- Remove a node from the cluster
 CREATE OR REPLACE FUNCTION pgraft.remove_node(node_id integer)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_remove_node';
 
 -- Get cluster status as table with individual columns
@@ -130,6 +136,7 @@ AS 'pgraft', 'pgraft_test';
 CREATE OR REPLACE FUNCTION pgraft.set_debug(enabled boolean)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_set_debug';
 
 -- ============================================================================
@@ -140,24 +147,28 @@ AS 'pgraft', 'pgraft_set_debug';
 CREATE OR REPLACE FUNCTION pgraft.log_append(term bigint, data text)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_log_append';
 
 -- Commit log entry
 CREATE OR REPLACE FUNCTION pgraft.log_commit(index bigint)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_log_commit';
 
 -- Apply log entry
 CREATE OR REPLACE FUNCTION pgraft.log_apply(index bigint)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_log_apply';
 
 -- Get log entry
 CREATE OR REPLACE FUNCTION pgraft.log_get_entry(index bigint)
 RETURNS text
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_log_get_entry_sql';
 
 -- Get log statistics as table with individual columns
@@ -479,24 +490,28 @@ SELECT
 CREATE OR REPLACE FUNCTION pgraft.kv_put(key text, value text)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_kv_put_sql';
 
 -- GET operation - retrieve value for a key
 CREATE OR REPLACE FUNCTION pgraft.kv_get(key text)
 RETURNS text
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_kv_get_sql';
 
 -- DELETE operation - delete a key
 CREATE OR REPLACE FUNCTION pgraft.kv_delete(key text)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_kv_delete_sql';
 
 -- EXISTS operation - check if key exists
 CREATE OR REPLACE FUNCTION pgraft.kv_exists(key text)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_kv_exists_sql';
 
 -- LIST_KEYS operation - list all keys as JSON array
@@ -560,17 +575,20 @@ FROM pgraft.kv_get_stats() s;
 CREATE OR REPLACE FUNCTION pgraft.replicate_entry(entry_data text)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_replicate_entry_func';
 
 -- Local KV operations (used by apply callback, no Raft replication)
 CREATE OR REPLACE FUNCTION pgraft.kv_put_local(key text, value text)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_kv_put_local_func';
 
 CREATE OR REPLACE FUNCTION pgraft.kv_delete_local(key text)
 RETURNS boolean
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_kv_delete_local_func';
 
 -- Applied index tracking functions
@@ -582,6 +600,7 @@ AS 'pgraft', 'pgraft_get_applied_index_func';
 CREATE OR REPLACE FUNCTION pgraft.record_applied_index(index bigint)
 RETURNS void
 LANGUAGE C
+STRICT
 AS 'pgraft', 'pgraft_record_applied_index_func';
 
 -- ---------------------------------------------------------------------------
