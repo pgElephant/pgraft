@@ -22,17 +22,17 @@
 
 **pgraft** is a PostgreSQL extension that brings the [Raft consensus
 algorithm](https://raft.github.io/) to distributed PostgreSQL clusters. It
-provides automatic leader election, crash-safe log replication, and provable
-split-brain prevention, built on the production-grade
-[etcd-io/raft](https://github.com/etcd-io/raft) library and integrated through a
-native background worker — no external agents or dependencies.
+provides automatic leader election, a replicated log and key/value store, and
+a single leader per term, built on the
+[etcd-io/raft](https://github.com/etcd-io/raft) library and run inside
+PostgreSQL by a background worker — no external agents or dependencies.
 
 | | Feature | Description |
 |---|---|---|
 | **Consensus** | Automatic leader election | Quorum-based, deterministic, fully automated |
-| **Durability** | Crash-safe replication | State changes replicated and persisted across nodes |
-| **Safety** | Split-brain prevention | Guaranteed by the Raft quorum protocol |
-| **Availability** | Automatic failover | Sub-second detection and recovery |
+| **Durability** | Replicated log | Raft state is fsynced before it is acknowledged |
+| **Safety** | Split-brain prevention | One leader per term, by Raft's quorum rules; an isolated leader steps down |
+| **Availability** | Automatic failover | A new leader within about one to three election timeouts |
 | **Integration** | Native PostgreSQL | Background-worker architecture, managed via SQL |
 | **Storage** | etcd-compatible KV store | Raft-replicated key/value storage included |
 | **Observability** | Status & metrics | Cluster status, replication stats, structured logging |
@@ -131,8 +131,10 @@ pgraft.initial_cluster = 'node1=http://10.0.1.11:7001,node2=http://10.0.1.12:700
 pgraft.initial_cluster_state = 'new'
 pgraft.initial_cluster_token = 'pgraft-cluster-1'
 
-# Local Raft transport endpoint
-pgraft.listen_peer_urls = 'http://0.0.0.0:7001'
+# Local Raft transport endpoint: this node's own address.  The peer port
+# carries raft traffic; keep it on a trusted network (see Security below).
+pgraft.listen_peer_urls = 'http://10.0.1.11:7001'
+pgraft.initial_advertise_peer_urls = 'http://10.0.1.11:7001'
 
 # Persistent storage for raft state; keep it outside the PostgreSQL data directory
 pgraft.data_dir = '/var/lib/pgraft'
@@ -194,7 +196,7 @@ Two things change, and both need attention before you upgrade.
 
 **Every object moved into the `pgraft` schema and lost its `pgraft_` prefix.**
 `pgraft_get_cluster_status()` is now `pgraft.get_cluster_status()`, and so on
-for all 34 functions and 19 views. The upgrade drops the old unqualified
+for every function and view. The upgrade drops the old unqualified
 objects, so update your application first, or at least at the same time. It
 does not use `CASCADE`: if something of yours depends on an old function, the
 upgrade stops rather than dropping your object along with it.
@@ -205,6 +207,8 @@ edit a caller needs.
 **Privileges are stricter.** Functions that mutate cluster or key/value state
 are no longer executable by `PUBLIC`. Grant them explicitly to the roles that
 need them.
+
+The [changelog](CHANGELOG.md) lists every change in 2.0.0.
 
 ---
 
@@ -259,14 +263,17 @@ for the complete API.
 
 ```mermaid
 flowchart TD
-    subgraph PG["PostgreSQL process"]
+    subgraph PG["PostgreSQL server"]
         direction TB
-        BW["Background worker (C)<br/>ticks every 100&nbsp;ms"]
-        API["SQL API (C)<br/>cluster · status · KV · log"]
+        BW["Background worker (C)<br/>starts raft, applies entries"]
+        SHM["Shared memory<br/>status · command queue · KV"]
+        API["SQL functions (C)<br/>in each backend"]
     end
 
-    BW -->|pgraft_go_tick| GO["Go Raft engine<br/>(etcd-io/raft)"]
-    API -.->|manage / query| GO
+    BW -->|starts| GO["Go Raft engine<br/>(etcd-io/raft)<br/>ticks every 100&nbsp;ms"]
+    GO -->|committed entries, status| BW
+    BW <--> SHM
+    API -->|read status, queue commands| SHM
 
     GO --> ELECT["Leader election"]
     GO --> REPL["Log replication"]
@@ -318,8 +325,6 @@ See the [cluster script guide](https://pgelephant.github.io/pgraft/user-guide/pg
 | Tick interval | 100 ms | Raft tick; timing settings are rounded down to whole ticks |
 | Election timeout | 1000 ms | Configurable (500 – 3000 ms recommended) |
 | Heartbeat interval | 100 ms | Configurable (100 – 500 ms recommended) |
-| Memory per node | ~50 MB | Go runtime and Raft state |
-| CPU (idle) | < 1 % | Background-worker overhead |
 | Failover time | 1 – 3 s | Election timeout plus detection |
 
 ---
@@ -348,6 +353,27 @@ Recommended practices:
 - **Test failover** thoroughly before going to production.
 
 See the [best-practices guide](https://pgelephant.github.io/pgraft/operations/best-practices/).
+
+---
+
+## Security and limitations
+
+- **Peer port.** Raft traffic between nodes is not encrypted. Peers prove
+  membership with a handshake keyed by `pgraft.initial_cluster_token`, so set a
+  long, secret token and keep it identical on every node. The TLS settings are
+  accepted but not yet used: keep the peer port on a trusted network and
+  firewall it from everything else.
+- **Key/value writes.** `pgraft.kv_put` returning `true` means the write was
+  accepted for replication, not that it has committed. Reads on followers may
+  lag the leader.
+- **Membership.** Node IDs come from each member's position in
+  `pgraft.initial_cluster`; only append to it. Add or remove one member at a
+  time.
+- **Replication scope.** Only the key/value store is replicated through raft;
+  SQL and DDL are not.
+
+See [limits and operational behaviour](https://pgelephant.github.io/pgraft/operations/limits/)
+for the full list.
 
 ---
 
@@ -459,7 +485,7 @@ for what CI checks and how to test cluster behaviour by hand.
 
 ## License
 
-Released under the [MIT License](LICENSE). Copyright &copy; 2024–2025 pgElephant.
+Released under the [MIT License](LICENSE). Copyright &copy; 2024–2026 pgElephant.
 
 ---
 
