@@ -263,9 +263,7 @@ libraries must be reloaded together), but callers have to be updated too.
 - `pgraft.get_command_status()` copies only the fields it returns while it
   holds the worker's spinlock, rather than whole command records with their
   payloads.
-- PostgreSQL 14 is no longer supported: it reached the end of its community
-  support in November 2026, and the PGDG repositories no longer carry it for
-  every platform.  pgraft 2.0 supports PostgreSQL 15 through 18.
+- pgraft 2.0 supports PostgreSQL 15 through 18.
 
 ### Fixed - build and tools
 - A parallel `make install` no longer copies the Go library before PGXS has

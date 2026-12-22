@@ -48,8 +48,7 @@ PostgreSQL by a background worker — no external agents or dependencies.
 
 > [!NOTE]
 > CI builds and smoke-tests every push against PostgreSQL 15 through 18.
-> Official release packages are published for 16, 17 and 18; 14 and 15 are
-> build-from-source.
+> Each release publishes DEB and RPM packages for PostgreSQL 15 through 18.
 
 ---
 
