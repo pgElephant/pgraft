@@ -1641,6 +1641,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		return -1
 	}
 	if saved != nil {
+		checkMemberAddresses(clusterMembers, saved)
 		nodesMutex.Lock()
 		self, haveSelf := nodes[thisNodeRaftID]
 		nodes = saved
@@ -3144,6 +3145,27 @@ func recordIdentity(dataDir, token string, id uint64, name string) error {
 		return err
 	}
 	return syncDir(dataDir)
+}
+
+// checkMemberAddresses compares the member IDs that pgraft.initial_cluster
+// gives with the membership stored by earlier configuration changes, and
+// reports a member that the two place under different IDs.  The stored
+// membership is what this node uses, so a difference is not fatal here; it
+// means that the list was reordered, and the members whose own IDs changed
+// refuse to start.
+func checkMemberAddresses(members []clusterMember, saved map[uint64]string) {
+	for i, member := range members {
+		want := uint64(i + 1)
+		for id, addr := range saved {
+			if addr == member.addr && id != want {
+				logWarning("pgraft.initial_cluster makes %q (%s) member %d, but the "+
+					"stored membership has it as member %d; member IDs come from the "+
+					"order of pgraft.initial_cluster, which must be the same on every "+
+					"node and may only be appended to",
+					member.name, member.addr, want, id)
+			}
+		}
+	}
 }
 
 // startNetworkServer accepts peer connections until raft is stopped.

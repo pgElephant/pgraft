@@ -19,6 +19,8 @@ maintained on the `V2_STABLE` branch.
   is reordered. The data directory records its owner in
   `pgraft_identity.json`; state from an earlier release is accepted and
   stamped (#88, #78).
+- A member that `pgraft.initial_cluster` places under a different ID than
+  the stored membership is reported with a warning (#78).
 - The worker warns when a reload changes `pgraft.election_timeout`,
   `pgraft.heartbeat_interval` or `pgraft.snapshot_count`, which take
   effect only after a restart (#83).

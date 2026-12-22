@@ -24,7 +24,11 @@ compatibility and only reports whether the worker has initialized raft.
   Reordering it, or inserting a member anywhere but at the end, changes
   the IDs of the members that follow, so that they no longer match the
   raft state those nodes have stored or the membership the rest of the
-  cluster knows. Only ever append.
+  cluster knows. Only ever append. A node whose own ID has changed this
+  way refuses to start and logs its old and new IDs; put the list back as
+  it was. Other members that the list places under a new ID are reported
+  with a warning, and the membership stored by the cluster is used for
+  them.
 - A cluster has at most **10** members.
 - To add a member to a running cluster, start it with
   `pgraft.initial_cluster_state = 'existing'` and run
