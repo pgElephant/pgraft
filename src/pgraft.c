@@ -70,10 +70,11 @@ PG_MODULE_MAGIC;
 /* Emit periodic worker diagnostics roughly once a minute. */
 #define PGRAFT_WORKER_REPORT_TICKS 600
 
-/* Shared memory request hook (PG15+) */
-#if PG_VERSION_NUM >= 150000
-static shmem_request_hook_type prev_shmem_request_hook = NULL;
+#if PG_VERSION_NUM < 150000
+#error "pgraft requires PostgreSQL 15 or later"
 #endif
+
+static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 
 /*
@@ -85,9 +86,8 @@ static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static pgraft_worker_state_t *g_worker_state = NULL;
 
 /*
- * Shared memory request hook (PG15+)
+ * Shared memory request hook
  */
-#if PG_VERSION_NUM >= 150000
 static void
 pgraft_shmem_request_hook(void)
 {
@@ -116,7 +116,6 @@ pgraft_shmem_request_hook(void)
 
 	elog(LOG, "pgraft: shared memory request hook completed");
 }
-#endif
 
 
 /*
@@ -184,22 +183,10 @@ _PG_init(void)
 
 	elog(LOG, "pgraft: initializing extension version %s", PGRAFT_VERSION);
 
-	/* Install shared memory request hook (PG15+) */
-#if PG_VERSION_NUM >= 150000
+	/* Install shared memory request hook */
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = pgraft_shmem_request_hook;
 	elog(LOG, "pgraft: shared memory request hook installed");
-#else
-	/* For PG < 15, request shared memory in _PG_init */
-	RequestAddinShmemSpace(sizeof(pgraft_cluster_t));
-	RequestAddinShmemSpace(sizeof(pgraft_go_state_t));
-	RequestAddinShmemSpace(sizeof(pgraft_log_state_t));
-	RequestAddinShmemSpace(sizeof(pgraft_kv_store_t));
-	RequestAddinShmemSpace(sizeof(pgraft_worker_state_t));
-	RequestNamedLWLockTranche("pgraft_kv", 2);
-	RequestNamedLWLockTranche("pgraft_log", 1);
-	elog(LOG, "pgraft: shared memory requested (PG < 15)");
-#endif
 
 	/* Install shared memory startup hook */
 	prev_shmem_startup_hook = shmem_startup_hook;
