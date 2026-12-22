@@ -77,7 +77,8 @@ from the log instead of receiving a full snapshot.
   less than five times.
 - Both settings, and `pgraft.snapshot_count`, can be changed with a
   reload without error, but they are **read only when the worker
-  starts**. A change takes effect after a restart.
+  starts**. A change takes effect after a restart; the worker logs a
+  warning when a reload changes one of them.
 - `pgraft.is_leader()` returns false on every node until a leader has
   been elected.
 
