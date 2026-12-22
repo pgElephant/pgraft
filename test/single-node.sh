@@ -21,7 +21,6 @@ PG_CONFIG=${PG_CONFIG:-pg_config}
 PGPORT=${PGPORT:-55432}
 bindir=$("$PG_CONFIG" --bindir)
 peer=$((PGPORT + 2000))
-client=$((PGPORT + 3000))
 
 if [ $# -eq 0 ]; then
     set -- make installcheck "PG_CONFIG=$PG_CONFIG"
@@ -68,9 +67,6 @@ shared_preload_libraries = 'pgraft'
 pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://127.0.0.1:$peer'
 pgraft.listen_peer_urls = 'http://127.0.0.1:$peer'
-pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:$peer'
-pgraft.listen_client_urls = 'http://127.0.0.1:$client'
-pgraft.advertise_client_urls = 'http://127.0.0.1:$client'
 pgraft.initial_cluster_state = 'new'
 pgraft.initial_cluster_token = 'single-node-test'
 pgraft.data_dir = '$work/state'

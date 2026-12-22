@@ -135,6 +135,7 @@ void		pgraft_guc_init(void);
 void		pgraft_guc_shutdown(void);
 void		pgraft_register_guc_variables(void);
 void		pgraft_validate_configuration(void);
+void		pgraft_warn_unused_settings(void);
 
 /* Configuration parsing functions */
 void		pgraft_parse_configuration(pgraft_parsed_config_t *config);

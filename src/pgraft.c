@@ -776,6 +776,9 @@ pgraft_main(Datum main_arg)
 	on_shmem_exit(pgraft_worker_on_exit, (Datum) 0);
 	pgraft_apply_queue_attach(state);
 
+	/* Say which settings are set but do nothing, before raft starts. */
+	pgraft_warn_unused_settings();
+
 	/*
 	 * No delay is needed before starting raft: the worker is registered with
 	 * BgWorkerStart_ConsistentState, so the postmaster starts it only once

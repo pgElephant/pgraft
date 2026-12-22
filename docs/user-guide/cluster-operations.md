@@ -40,9 +40,6 @@ shared_preload_libraries = 'pgraft'
 pgraft.name = 'node4'
 pgraft.initial_cluster = 'node1=http://192.168.1.11:7001,node2=http://192.168.1.12:7001,node3=http://192.168.1.13:7001,node4=http://192.168.1.14:7001'
 pgraft.listen_peer_urls = 'http://192.168.1.14:7001'
-pgraft.initial_advertise_peer_urls = 'http://192.168.1.14:7001'
-pgraft.listen_client_urls = 'http://192.168.1.14:2379'
-pgraft.advertise_client_urls = 'http://192.168.1.14:2379'
 pgraft.initial_cluster_state = 'existing'
 pgraft.initial_cluster_token = 'production-cluster'   # Must match the cluster
 pgraft.data_dir = '/var/lib/pgraft'                   # Must be empty

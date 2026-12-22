@@ -128,7 +128,10 @@ worker starts, so a change takes effect only after a restart.
 pgraft takes many of its parameter names from etcd. The following are
 defined, so setting them is not an error, and some are checked for
 format at startup, but pgraft does not otherwise act on them. pgraft
-does not open a client or metrics listener.
+does not open a client or metrics listener. When the background worker
+starts, it logs a warning for each of them that is set to anything but
+its default, so that a setting that does nothing is not mistaken for one
+that does. Leave them out of the configuration.
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
@@ -151,11 +154,6 @@ does not open a client or metrics listener.
 | `pgraft.batch_size` | integer | `100` (range 1 to 10000) | sighup |
 | `pgraft.max_batch_delay` | integer (ms) | `10` (range 1 to 1000) | sighup |
 
-The working configuration in the Quick Start sets
-`initial_advertise_peer_urls`, `listen_client_urls` and
-`advertise_client_urls` to the node's own address so that the values
-are correct if pgraft starts using them; any well-formed URL works today.
-
 pgraft writes its messages to the PostgreSQL server log. Use the
 server's own logging settings (`log_min_messages` and so on) to control
 them; `pgraft.log_level` has no effect.
@@ -166,7 +164,9 @@ These parameters are defined for etcd compatibility, but **TLS is not
 implemented**. Setting them does not enable encryption or certificate
 authentication; raft traffic between nodes is always unencrypted.
 Restrict the peer port to the cluster's nodes with a firewall, and
-rely on `pgraft.initial_cluster_token` for peer authentication.
+rely on `pgraft.initial_cluster_token` for peer authentication. The
+background worker logs a warning at startup for each of these that is
+set.
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
@@ -208,9 +208,6 @@ shared_preload_libraries = 'pgraft'
 pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001'
 pgraft.listen_peer_urls = 'http://10.0.0.1:7001'
-pgraft.initial_advertise_peer_urls = 'http://10.0.0.1:7001'
-pgraft.listen_client_urls = 'http://10.0.0.1:2379'
-pgraft.advertise_client_urls = 'http://10.0.0.1:2379'
 pgraft.initial_cluster_state = 'new'
 pgraft.initial_cluster_token = 'my-cluster'
 pgraft.data_dir = '/var/lib/pgraft'

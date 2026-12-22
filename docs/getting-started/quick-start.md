@@ -34,9 +34,6 @@ shared_preload_libraries = 'pgraft'
 pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001'
 pgraft.listen_peer_urls = 'http://10.0.0.1:7001'
-pgraft.initial_advertise_peer_urls = 'http://10.0.0.1:7001'
-pgraft.listen_client_urls = 'http://10.0.0.1:2379'
-pgraft.advertise_client_urls = 'http://10.0.0.1:2379'
 pgraft.initial_cluster_state = 'new'
 pgraft.initial_cluster_token = 'my-cluster'
 pgraft.data_dir = '/var/lib/pgraft'
@@ -49,18 +46,12 @@ On **node2** and **node3**, use the same settings, changing only
 # node2
 pgraft.name = 'node2'
 pgraft.listen_peer_urls = 'http://10.0.0.2:7001'
-pgraft.initial_advertise_peer_urls = 'http://10.0.0.2:7001'
-pgraft.listen_client_urls = 'http://10.0.0.2:2379'
-pgraft.advertise_client_urls = 'http://10.0.0.2:2379'
 ```
 
 ```ini
 # node3
 pgraft.name = 'node3'
 pgraft.listen_peer_urls = 'http://10.0.0.3:7001'
-pgraft.initial_advertise_peer_urls = 'http://10.0.0.3:7001'
-pgraft.listen_client_urls = 'http://10.0.0.3:2379'
-pgraft.advertise_client_urls = 'http://10.0.0.3:2379'
 ```
 
 !!! important "Rules for these settings"

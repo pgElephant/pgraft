@@ -1487,19 +1487,8 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	peerAuthKey = derivePeerAuthKey(clusterID)
 	peerListenHost = listenHost
 
-	// The TLS settings are accepted but not implemented.  Say so rather than
-	// let anyone believe peer traffic is encrypted.
-	for _, setting := range []struct{ name, value string }{
-		{"pgraft.peer_cert_file", C.GoString(config.peer_cert_file)},
-		{"pgraft.peer_key_file", C.GoString(config.peer_key_file)},
-		{"pgraft.peer_trusted_ca_file", C.GoString(config.peer_trusted_ca_file)},
-	} {
-		if setting.value != "" {
-			logWarning("%s is set but TLS is not implemented: peer traffic is "+
-				"authenticated with pgraft.initial_cluster_token but not encrypted", setting.name)
-			break
-		}
-	}
+	// The C layer warns about the TLS settings, which are accepted but
+	// not implemented.
 
 	logInfo("==== LOADED %d cluster members from parsed configuration ====", len(clusterMembers))
 

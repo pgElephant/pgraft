@@ -8,6 +8,12 @@ version.
 
 ## [Unreleased]
 
+### Fixed
+
+- The worker warns at startup about every setting that is accepted but
+  not used, TLS settings included, when it is set to anything but its
+  default (#84).
+
 ## [2.0] - 2026-12-18
 
 Correctness and security release, with one breaking change: every SQL object
