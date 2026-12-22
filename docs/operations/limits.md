@@ -46,6 +46,18 @@ file.
   standby, then copies one node's raft identity and log to another node.
   Always set `pgraft.data_dir` to an absolute path outside the data
   directory, for example `/var/lib/pgraft`.
+- The directory records the cluster and member its state belongs to, in
+  `pgraft_identity.json`: a digest of `pgraft.initial_cluster_token` (not
+  the token itself), the member ID and the member name. A node refuses to
+  start, with an error naming the owner, if the state belongs to another
+  member or to a cluster with another token, or if the directory holds
+  another member's raft files, as it does after being copied from
+  another node. State written by an earlier release, which has no such
+  record, is accepted if it holds only this member's files, and the
+  record is added. A node whose copied state is refused must be added
+  back as a new member, with an empty directory. If the cluster token is
+  changed on purpose, on every node, remove `pgraft_identity.json` on
+  each of them.
 - Put it on durable local storage. Raft's safety depends on a node never
   forgetting what it has acknowledged. A node that loses or rolls back
   this directory must not simply be restarted: remove it with

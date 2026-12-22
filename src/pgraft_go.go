@@ -116,6 +116,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,6 +132,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1599,6 +1601,14 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	currentNodeID = thisNodeRaftID
 	logInfo("using Raft ID %d for node '%s' (PostgreSQL node_id=%d, now using Raft ID)", thisNodeRaftID, nodeName, nodeID)
 
+	// Refuse raft state that belongs to another member or cluster before
+	// anything is created in the data directory.
+	identity, err := checkIdentity(dataDir, clusterID, thisNodeRaftID, nodeName)
+	if err != nil {
+		logError("cannot start raft: %v", err)
+		return -1
+	}
+
 	// NOW create persistent storage using the correct Raft ID
 	persistentStorage, err := NewPersistentStorage(thisNodeRaftID, dataDir)
 	if err != nil {
@@ -1607,6 +1617,13 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	}
 	raftStorage = persistentStorage
 	logInfo("Persistent storage initialized at %s with Raft ID %d", dataDir, thisNodeRaftID)
+
+	if identity == nil {
+		if err := recordIdentity(dataDir, clusterID, thisNodeRaftID, nodeName); err != nil {
+			logError("cannot record the node identity in %s: %v", dataDir, err)
+			return -1
+		}
+	}
 
 	// Check if this is a restart by looking at persistent state
 	hardState, confState, err := raftStorage.InitialState()
@@ -2991,6 +3008,142 @@ func loadMembers() (map[uint64]string, error) {
 		members[id] = v
 	}
 	return members, nil
+}
+
+// Node identity.
+//
+// A node's raft state belongs to one member of one cluster.  The member ID
+// comes from the node's position in pgraft.initial_cluster, and the files in
+// the data directory are named after it, so a node whose ID has changed - the
+// list was reordered, or a member was removed from the middle of it - or a
+// node whose data directory was copied from another one (pg_basebackup copies
+// a data directory inside PGDATA) would quietly find no state of its own and
+// start afresh, voting again in terms it has already voted in.
+//
+// To refuse that, the data directory records which cluster and member its
+// state belongs to, and startup checks the record against the configuration.
+// State written before the record existed is accepted, provided it holds no
+// other member's files, and stamped.
+const identityFile = "pgraft_identity.json"
+
+type nodeIdentity struct {
+	Cluster  string `json:"cluster"`
+	MemberID uint64 `json:"member_id"`
+	Name     string `json:"name"`
+}
+
+// clusterFingerprint identifies the cluster token without storing it: the
+// token is the key that authenticates the peers.
+func clusterFingerprint(token string) string {
+	sum := sha256.Sum256([]byte("pgraft cluster identity\x00" + token))
+	return hex.EncodeToString(sum[:16])
+}
+
+// stateFileOwner returns the member ID that a raft state file in the data
+// directory belongs to, or false if the file is not one.
+func stateFileOwner(name string) (uint64, bool) {
+	var rest string
+	switch {
+	case !strings.HasPrefix(name, "node_"):
+		return 0, false
+	case strings.HasSuffix(name, ".wal"):
+		rest = strings.TrimSuffix(name, ".wal")
+	case strings.HasSuffix(name, "_state.json"):
+		rest = strings.TrimSuffix(name, "_state.json")
+	case strings.HasSuffix(name, "_state.json.migrated"):
+		rest = strings.TrimSuffix(name, "_state.json.migrated")
+	case strings.HasSuffix(name, "_members.json"):
+		rest = strings.TrimSuffix(name, "_members.json")
+	default:
+		return 0, false
+	}
+	id, err := strconv.ParseUint(strings.TrimPrefix(rest, "node_"), 10, 64)
+	if err != nil || id == 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// checkIdentity refuses a data directory whose raft state belongs to another
+// member or another cluster.  It returns the recorded identity, or nil if
+// none has been recorded yet.
+func checkIdentity(dataDir, token string, id uint64, name string) (*nodeIdentity, error) {
+	entries, err := os.ReadDir(dataDir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var recorded *nodeIdentity
+	path := filepath.Join(dataDir, identityFile)
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		recorded = &nodeIdentity{}
+		if err := json.Unmarshal(data, recorded); err != nil || recorded.MemberID == 0 {
+			return nil, fmt.Errorf("%s is damaged; it records which member the raft state "+
+				"in %s belongs to", path, dataDir)
+		}
+	case !os.IsNotExist(err):
+		return nil, err
+	}
+
+	if recorded != nil {
+		if recorded.Cluster != clusterFingerprint(token) {
+			return nil, fmt.Errorf("the raft state in %s belongs to a cluster with a "+
+				"different pgraft.initial_cluster_token; if the token was changed on "+
+				"purpose on every node, remove %s", dataDir, path)
+		}
+		if recorded.Name == name && recorded.MemberID != id {
+			return nil, fmt.Errorf("this node, %q, was member %d when its raft state in "+
+				"%s was written, but its position in pgraft.initial_cluster now makes "+
+				"it member %d; member IDs come from the order of "+
+				"pgraft.initial_cluster, which must be the same on every node and may "+
+				"only be appended to", name, recorded.MemberID, dataDir, id)
+		}
+		if recorded.Name != name || recorded.MemberID != id {
+			return nil, fmt.Errorf("the raft state in %s belongs to member %d (%q), not "+
+				"to this node, %q (member %d); it was probably copied from another "+
+				"node, for example with the PostgreSQL data directory, so remove it "+
+				"and add this node back as a new member",
+				dataDir, recorded.MemberID, recorded.Name, name, id)
+		}
+	}
+
+	for _, e := range entries {
+		owner, ok := stateFileOwner(e.Name())
+		if !ok || owner == id {
+			continue
+		}
+		return nil, fmt.Errorf("%s holds raft state of member %d, but this node, %q, "+
+			"is member %d; the directory was copied from another node, or "+
+			"pgraft.initial_cluster was reordered, which changes member IDs",
+			filepath.Join(dataDir, e.Name()), owner, name, id)
+	}
+	return recorded, nil
+}
+
+// recordIdentity writes the identity record into the data directory.
+func recordIdentity(dataDir, token string, id uint64, name string) error {
+	data, err := json.Marshal(nodeIdentity{
+		Cluster:  clusterFingerprint(token),
+		MemberID: id,
+		Name:     name,
+	})
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dataDir, identityFile)
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(dataDir)
 }
 
 // startNetworkServer accepts peer connections until raft is stopped.

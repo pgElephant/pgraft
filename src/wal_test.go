@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -261,5 +262,76 @@ func BenchmarkWALEntryEncoding(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestIdentityRecordedAndChecked(t *testing.T) {
+	dir := t.TempDir()
+
+	// A directory that does not exist yet has nothing to check.
+	if id, err := checkIdentity(filepath.Join(dir, "none"), "tok", 1, "a"); err != nil || id != nil {
+		t.Fatalf("missing directory: %v, %v", id, err)
+	}
+
+	if id, err := checkIdentity(dir, "tok", 1, "a"); err != nil || id != nil {
+		t.Fatalf("empty directory: %v, %v", id, err)
+	}
+	if err := recordIdentity(dir, "tok", 1, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := checkIdentity(dir, "tok", 1, "a"); err != nil || id == nil || id.MemberID != 1 {
+		t.Fatalf("own identity: %v, %v", id, err)
+	}
+
+	for _, c := range []struct {
+		token string
+		id    uint64
+		name  string
+		want  string
+	}{
+		{"other", 1, "a", "different pgraft.initial_cluster_token"},
+		{"tok", 2, "a", "now makes it member 2"},
+		{"tok", 2, "b", "belongs to member 1"},
+	} {
+		_, err := checkIdentity(dir, c.token, c.id, c.name)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: got %v", c, err)
+		}
+	}
+}
+
+func TestIdentityRefusesAnotherMembersState(t *testing.T) {
+	dir := t.TempDir()
+
+	// Unstamped state of this member's own is accepted.
+	mustOpen(t, dir).Close()
+	if _, err := checkIdentity(dir, "tok", 1, "a"); err != nil {
+		t.Fatalf("own unstamped state: %v", err)
+	}
+
+	// The same files seen by member 2, as after a copy or a reordered
+	// initial_cluster, are refused.
+	_, err := checkIdentity(dir, "tok", 2, "b")
+	if err == nil || !strings.Contains(err.Error(), "holds raft state of member 1") {
+		t.Fatalf("other member's state: %v", err)
+	}
+}
+
+func TestStateFileOwner(t *testing.T) {
+	for name, want := range map[string]uint64{
+		"node_3.wal":                 3,
+		"node_12_state.json":         12,
+		"node_2_state.json.migrated": 2,
+		"node_4_members.json":        4,
+		"node_4_members.json.tmp":    0,
+		"node_x.wal":                 0,
+		"node_0.wal":                 0,
+		"kv_store.dat":               0,
+		"pgraft_identity.json":       0,
+	} {
+		got, ok := stateFileOwner(name)
+		if got != want || ok != (want != 0) {
+			t.Errorf("%s: got %d, %v", name, got, ok)
+		}
 	}
 }

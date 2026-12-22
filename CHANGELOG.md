@@ -10,6 +10,12 @@ version.
 
 ### Fixed
 
+- A node refuses to start when the raft state in `pgraft.data_dir`
+  belongs to another member or another cluster, as it does after the
+  directory is copied from another node or after `pgraft.initial_cluster`
+  is reordered. The data directory records its owner in
+  `pgraft_identity.json`; state from an earlier release is accepted and
+  stamped (#88, #78).
 - The worker warns when a reload changes `pgraft.election_timeout`,
   `pgraft.heartbeat_interval` or `pgraft.snapshot_count`, which take
   effect only after a restart (#83).
