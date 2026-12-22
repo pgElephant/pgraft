@@ -152,8 +152,8 @@ pgraft.initial_cluster = 'primary=http://pgraft-primary:8001,replica1=http://pgr
 ```
 
 Each member URL contains a Docker hostname and a Raft peer port, not the
-PostgreSQL port used by `psql`. Each instance sets its own `pgraft.name`,
-listening and advertised peer/client URLs, and uses a separate container-local
+PostgreSQL port used by `psql`. Each instance sets its own `pgraft.name` and
+peer listen URL, and uses a separate container-local
 `/var/lib/postgresql/pgraft-data` directory for Raft state.
 
 ---

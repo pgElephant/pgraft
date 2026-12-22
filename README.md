@@ -138,7 +138,6 @@ pgraft.initial_cluster_token = 'pgraft-cluster-1'
 # Local Raft transport endpoint: this node's own address.  The peer port
 # carries raft traffic; keep it on a trusted network (see Security below).
 pgraft.listen_peer_urls = 'http://10.0.1.11:7001'
-pgraft.initial_advertise_peer_urls = 'http://10.0.1.11:7001'
 
 # Persistent storage for raft state; keep it outside the PostgreSQL data directory
 pgraft.data_dir = '/var/lib/pgraft'

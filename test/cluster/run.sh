@@ -24,8 +24,7 @@
 #   WORKDIR     where the servers live (default: a new temporary directory,
 #               removed on success)
 #   BASEPORT    first of the ports used (default 56400); the test uses
-#               BASEPORT+1..4 for PostgreSQL, +101..104 for raft peers and
-#               +201..204 for client URLs
+#               BASEPORT+1..4 for PostgreSQL and +101..104 for raft peers
 #   EXTRA_CONF  file appended to every postgresql.conf, e.g. to load pgraft
 #               from a non-standard location
 #
@@ -47,7 +46,6 @@ fail() { log "FAIL  $*"; failures=$((failures + 1)); }
 
 pgport()   { echo $((BASEPORT + $1)); }
 peerport() { echo $((BASEPORT + 100 + $1)); }
-cliport()  { echo $((BASEPORT + 200 + $1)); }
 datadir()  { echo "$WORKDIR/node$1"; }
 
 # q NODE SQL: run SQL on a node, print the unaligned result, keep stderr.
@@ -92,9 +90,6 @@ fsync = off
 pgraft.name = 'node$n'
 pgraft.initial_cluster = '$(initial_cluster "$@")'
 pgraft.listen_peer_urls = 'http://127.0.0.1:$(peerport "$n")'
-pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:$(peerport "$n")'
-pgraft.listen_client_urls = 'http://127.0.0.1:$(cliport "$n")'
-pgraft.advertise_client_urls = 'http://127.0.0.1:$(cliport "$n")'
 pgraft.initial_cluster_state = '$state'
 pgraft.initial_cluster_token = '$token'
 pgraft.data_dir = '$(datadir "$n")/pgraft'

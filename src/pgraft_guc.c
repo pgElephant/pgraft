@@ -757,6 +757,84 @@ pgraft_validate_configuration(void)
 }
 
 /*
+ * Settings that pgraft defines, mostly for etcd compatibility, but does not
+ * act on, with the value each one has when it is not set.  TLS is listed
+ * apart because believing it is in effect is the more serious mistake.
+ */
+typedef struct pgraft_unused_setting
+{
+	const char *name;
+	const char *default_value;
+	bool		tls;
+} pgraft_unused_setting;
+
+static const pgraft_unused_setting pgraft_unused_settings[] = {
+	{"pgraft.initial_advertise_peer_urls", "http://localhost:2380", false},
+	{"pgraft.listen_client_urls", "http://localhost:2379", false},
+	{"pgraft.advertise_client_urls", "http://localhost:2379", false},
+	{"pgraft.listen_metrics_urls", "", false},
+	{"pgraft.metrics", "basic", false},
+	{"pgraft.quota_backend_bytes", "2147483647", false},
+	{"pgraft.max_request_bytes", "1572864", false},
+	{"pgraft.log_level", "info", false},
+	{"pgraft.log_outputs", "default", false},
+	{"pgraft.log_package_levels", "", false},
+	{"pgraft.max_snapshots", "5", false},
+	{"pgraft.max_wals", "5", false},
+	{"pgraft.auto_compaction_mode", "periodic", false},
+	{"pgraft.auto_compaction_retention", "0", false},
+	{"pgraft.compaction_batch_limit", "1000", false},
+	{"pgraft.max_log_entries", "10000", false},
+	{"pgraft.batch_size", "100", false},
+	{"pgraft.max_batch_delay", "10", false},
+	{"pgraft.client_cert_auth", "off", true},
+	{"pgraft.trusted_ca_file", "", true},
+	{"pgraft.cert_file", "", true},
+	{"pgraft.key_file", "", true},
+	{"pgraft.client_cert_file", "", true},
+	{"pgraft.client_key_file", "", true},
+	{"pgraft.peer_trusted_ca_file", "", true},
+	{"pgraft.peer_cert_file", "", true},
+	{"pgraft.peer_key_file", "", true},
+	{"pgraft.peer_client_cert_auth", "off", true},
+	{"pgraft.peer_cert_allowed_cn", "", true},
+	{"pgraft.peer_cert_allowed_hostname", "off", true},
+	{"pgraft.cipher_suites", "", true},
+	{"pgraft.cors", "", true},
+	{"pgraft.host_whitelist", "", true},
+};
+
+/*
+ * Warn about every setting that pgraft accepts but does not use and that is
+ * set to something other than its default.  Such settings are accepted so
+ * that existing configuration files keep working, but an operator who sets
+ * one expects it to do something, and it silently did not.
+ */
+void
+pgraft_warn_unused_settings(void)
+{
+	int			i;
+
+	for (i = 0; i < lengthof(pgraft_unused_settings); i++)
+	{
+		const pgraft_unused_setting *setting = &pgraft_unused_settings[i];
+		const char *value = GetConfigOption(setting->name, true, false);
+
+		if (value == NULL || strcmp(value, setting->default_value) == 0)
+			continue;
+
+		if (setting->tls)
+			ereport(WARNING,
+					(errmsg("pgraft: \"%s\" is set but has no effect", setting->name),
+					 errdetail("TLS is not implemented: peer traffic is authenticated with pgraft.initial_cluster_token but not encrypted.")));
+		else
+			ereport(WARNING,
+					(errmsg("pgraft: \"%s\" is set but has no effect", setting->name),
+					 errdetail("pgraft accepts this setting for compatibility but does not use it.")));
+	}
+}
+
+/*
  * Initialize GUC variables
  */
 void
