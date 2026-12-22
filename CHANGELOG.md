@@ -10,6 +10,9 @@ version.
 
 ### Fixed
 
+- The worker warns when a reload changes `pgraft.election_timeout`,
+  `pgraft.heartbeat_interval` or `pgraft.snapshot_count`, which take
+  effect only after a restart (#83).
 - The worker warns at startup about every setting that is accepted but
   not used, TLS settings included, when it is set to anything but its
   default (#84).

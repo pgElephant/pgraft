@@ -737,6 +737,21 @@ pgraft_wait_event_membership_change(void)
 }
 
 /*
+ * Warn that a reload changed a setting that is read only when raft starts.
+ */
+static void
+pgraft_warn_restart_setting(const char *name, int old_value, int new_value)
+{
+	if (old_value == new_value)
+		return;
+
+	ereport(WARNING,
+			(errmsg("pgraft: \"%s\" was changed from %d to %d, but the change takes effect only after a restart",
+					name, old_value, new_value),
+			 errhint("Restart the server to apply the new value.")));
+}
+
+/*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
  */
@@ -857,8 +872,26 @@ pgraft_main(Datum main_arg)
 
 		if (ConfigReloadPending)
 		{
+			int			old_election_timeout = pgraft_guc_election_timeout;
+			int			old_heartbeat_interval = pgraft_guc_heartbeat_interval;
+			int			old_snapshot_count = pgraft_guc_snapshot_count;
+
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
+
+			/*
+			 * These are read only when raft starts.  A reload accepts a new
+			 * value without complaint, so say that it is not in effect yet.
+			 */
+			pgraft_warn_restart_setting("pgraft.election_timeout",
+										old_election_timeout,
+										pgraft_guc_election_timeout);
+			pgraft_warn_restart_setting("pgraft.heartbeat_interval",
+										old_heartbeat_interval,
+										pgraft_guc_heartbeat_interval);
+			pgraft_warn_restart_setting("pgraft.snapshot_count",
+										old_snapshot_count,
+										pgraft_guc_snapshot_count);
 		}
 
 		if (pgraft_go_is_loaded())
