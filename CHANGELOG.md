@@ -333,6 +333,12 @@ maintained on the `V2_STABLE` branch.
 
 ### Fixed
 
+- A node that was cut off as leader with a write outstanding, and leads
+  again soon after, takes new writes at once. It went on waiting for the
+  old write, which another leader had replaced in the meantime, for up to
+  10 seconds, and every other write made with the SQL functions waited
+  behind it. The old write is now reported as failed as soon as that is
+  certain (#109).
 - A new member catches up when the leader's last snapshot is older than the
   change that added it. The leader sent it that snapshot, which does not
   list it, again and again; the member ignored it and held no data until

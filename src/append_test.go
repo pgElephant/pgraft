@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,8 @@ func TestProposeErrorCode(t *testing.T) {
 	}{
 		{errApplyTimeout, proposeTimedOut},
 		{context.DeadlineExceeded, proposeTimedOut},
+		{errPassedOver, proposeTimedOut},
+		{errReplaced, proposeFailed},
 		{errStopped, proposeStopped},
 		{raft.ErrStopped, proposeStopped},
 		{context.Canceled, proposeStopped},
@@ -135,4 +138,71 @@ func TestAnnounceDoesNotWait(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Error("no result after the shutdown")
+}
+
+// The wait for an entry ends as soon as another one has taken its place, and
+// only then.
+func TestWaitEndsWhenEntryIsReplaced(t *testing.T) {
+	const term, index = 3, 10
+	open := errors.New("still waiting")
+
+	for _, c := range []struct {
+		name string
+		end  func()
+		want error
+	}{
+		{"earlier entry", func() { failReplaced(term, index-1) }, open},
+		{"earlier entry of an earlier term", func() { failReplaced(term-1, index-1) }, open},
+		{"the entry itself", func() { failReplaced(term, index) }, open},
+		{"another entry at its index", func() { failReplaced(term-1, index) }, errReplaced},
+		{"later term before its index", func() { failReplaced(term+1, index-5) }, errReplaced},
+		{"later term at its index", func() { failReplaced(term+1, index) }, errReplaced},
+		{"earlier snapshot", func() { snapshotReplaced(term, index-1) }, open},
+		{"earlier snapshot of a later term", func() { snapshotReplaced(term+1, index-1) }, errReplaced},
+		{"snapshot that covers it", func() { snapshotReplaced(term+1, index+5) }, errPassedOver},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ch := addWaiter(dataWaiters, "entry")
+			unsent := addWaiter(dataWaiters, "not in the log")
+			defer dropWaiter(dataWaiters, "entry", ch)
+			defer dropWaiter(dataWaiters, "not in the log", unsent)
+			noteAppended([]raftpb.Entry{{Term: term, Index: index, Data: []byte("entry")}})
+
+			c.end()
+			got := open
+			select {
+			case got = <-ch:
+			default:
+			}
+			if got != c.want {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+			select {
+			case err := <-unsent:
+				t.Errorf("the wait for an entry not in the log ended with %v", err)
+			default:
+			}
+		})
+	}
+	if n := atomic.LoadInt32(&applyWaiterRefs); n != 0 || len(waiterEntries) != 0 {
+		t.Errorf("%d waiters and %d positions left", n, len(waiterEntries))
+	}
+}
+
+// Of two entries with the same payload, the one that was replaced fails and
+// the other one succeeds.
+func TestWaitForRepeatedPayload(t *testing.T) {
+	first := addWaiter(dataWaiters, "same")
+	second := addWaiter(dataWaiters, "same")
+	noteAppended([]raftpb.Entry{{Term: 1, Index: 5, Data: []byte("same")}})
+	noteAppended([]raftpb.Entry{{Term: 2, Index: 5, Data: []byte("same")}})
+
+	failReplaced(2, 5)
+	notifyWaiter(dataWaiters, "same", nil)
+	if err := <-first; err != errReplaced {
+		t.Errorf("first: got %v, want %v", err, errReplaced)
+	}
+	if err := <-second; err != nil {
+		t.Errorf("second: got %v", err)
+	}
 }
