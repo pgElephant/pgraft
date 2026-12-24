@@ -1136,6 +1136,13 @@ leader. The wait is the same for all of them:
   and `pg_terminate_backend()` end the wait at once with the usual error.
   The `CONTEXT` line of the error names the client ID.
 
+A write returns `false`, or raises an error in the case of a conditional
+write or a transaction, only if it cannot take effect any more. If the
+leader loses the majority while a write waits, the outcome is not known and
+the function goes on waiting until its time is over. With a timeout of `0`
+it then waits until the write is applied or the wait is cancelled, which can
+be for ever, because another leader may have discarded the write.
+
 Neither a timeout nor a cancel withdraws the change: it stays queued and
 may still be committed. Look it up before retrying:
 
@@ -1151,7 +1158,8 @@ SELECT status, error_message
 ```
 
 A status of `applied` means the change took effect and `failed` that it
-did not. For a conditional write or a transaction, `applied` means that the
+did not. `proposed` means that a write was handed to raft and its outcome is
+not known yet. For a conditional write or a transaction, `applied` means that the
 entry was applied, not which branch was taken: read the keys to find out. `pgraft.command_status` keeps only the most recent commands of
 the node the function was called on, and is emptied by a restart.
 

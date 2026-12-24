@@ -30,7 +30,8 @@ functions the Go layer calls come from the PostgreSQL module that loads
 it, so the stand-alone test binary must link without them. The tests do
 not call them.
 
-These cover the raft log storage (restart, compaction, and recovery from a
+These cover which errors of a proposed write mean that it cannot be
+committed any more, the raft log storage (restart, compaction, and recovery from a
 torn or corrupt record), the member list the Go layer reports,
 leadership transfer (which targets are refused, which follower is
 picked, and how the outcome is recognised), the rewrite of the log

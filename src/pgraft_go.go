@@ -217,9 +217,9 @@ var (
 	raftCancel  context.CancelFunc
 
 	// Communication channels
-	messageChan     chan raftpb.Message // Channel for incoming Raft messages
-	stopChan        chan struct{}
-	reconnectChan   chan uint64 // New channel for reconnection requests
+	messageChan   chan raftpb.Message // Channel for incoming Raft messages
+	stopChan      chan struct{}
+	reconnectChan chan uint64 // New channel for reconnection requests
 
 	// Cluster state and synchronization
 	initialized int32
@@ -1151,7 +1151,7 @@ var (
 	leaderID    uint64
 
 	// Health and monitoring
-	startupTime  time.Time
+	startupTime time.Time
 )
 
 // Error recording function
@@ -2545,9 +2545,10 @@ func pgraft_go_get_leader() (rc C.int64_t) {
 	return C.int64_t(status.Lead)
 }
 
-//export pgraft_go_get_term
 // pgraft_go_get_term returns the current term, or -1 if raft is not
 // initialized.  It returns 64 bits: the term used to be cut down to 32.
+//
+//export pgraft_go_get_term
 func pgraft_go_get_term() (rc C.int64_t) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -2618,14 +2619,46 @@ func pgraft_go_is_leader() (rc C.int) {
 	return 0
 }
 
-// pgraft_go_append_log proposes an entry and waits until it has been
-// committed and handed to the apply queue.  It returns 0 on success and a
-// negative code otherwise (see the propose* constants); the entry may still
-// be committed later after a timeout, as with any raft proposal whose outcome
-// is not known.
+// appendResult receives the result of the entry last proposed through
+// pgraft_go_append_start.  Only the background worker, which proposes one
+// entry at a time, uses it.
+var appendResult chan C.int
+
+// startAppend runs propose in the background and leaves its result for
+// pollAppend.
+func startAppend(propose func() error) {
+	result := make(chan C.int, 1)
+	appendResult = result
+	go func() {
+		if err := propose(); err != nil {
+			result <- proposeErrorCode(err)
+			return
+		}
+		result <- 0
+	}()
+}
+
+// pollAppend waits for the result for at most the given time, and returns
+// proposePending if there is none yet.
+func pollAppend(wait time.Duration) C.int {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case rc := <-appendResult:
+		return rc
+	case <-timer.C:
+		return proposePending
+	}
+}
+
+// pgraft_go_append_start proposes an entry and returns without waiting for
+// it, so that the worker can go on publishing this node's state.  It returns
+// 0, and pgraft_go_append_poll then tells the outcome, or a negative code if
+// the entry was not proposed (see the propose* constants).
 //
-//export pgraft_go_append_log
-func pgraft_go_append_log(data *C.char, length C.int) C.int {
+//export pgraft_go_append_start
+func pgraft_go_append_start(data *C.char, length C.int) C.int {
 	node, ok := liveNode()
 	if !ok {
 		return proposeNotRunning
@@ -2638,13 +2671,25 @@ func pgraft_go_append_log(data *C.char, length C.int) C.int {
 		return proposeTooLarge
 	}
 
-	if err := proposeAndWait(node, goData); err != nil {
-		logError("log entry of %d bytes was not committed: %v", len(goData), err)
-		return proposeErrorCode(err)
-	}
-
-	atomic.AddInt64(&logEntriesCommitted, 1)
+	startAppend(func() error {
+		if err := proposeAndWait(node, goData); err != nil {
+			logError("log entry of %d bytes was not confirmed: %v", len(goData), err)
+			return err
+		}
+		atomic.AddInt64(&logEntriesCommitted, 1)
+		return nil
+	})
 	return 0
+}
+
+// pgraft_go_append_poll waits up to waitMs milliseconds for the entry given to
+// pgraft_go_append_start to be committed and handed to the apply queue.  It
+// returns 0 once it has been, proposePending if there is no outcome yet, and
+// a negative code when nothing more is waited for.
+//
+//export pgraft_go_append_poll
+func pgraft_go_append_poll(waitMs C.int) C.int {
+	return pollAppend(time.Duration(waitMs) * time.Millisecond)
 }
 
 //export pgraft_go_get_network_status
@@ -3802,13 +3847,16 @@ func passedOn(msg raftpb.Message, self uint64) bool {
 	return msg.Type == raftpb.MsgProp && msg.From != self
 }
 
-// Return codes of the proposing entry points (pgraft_go_append_log,
-// pgraft_go_add_peer, pgraft_go_remove_peer).
+// Return codes of the proposing entry points (pgraft_go_append_start,
+// pgraft_go_append_poll, pgraft_go_add_peer, pgraft_go_remove_peer).  After
+// proposeTimedOut and proposeStopped the entry may still be committed; after
+// the other negative codes it cannot be.
 const (
+	proposePending    = 1  // pgraft_go_append_poll only: no outcome yet
 	proposeNotRunning = -1 // raft is not running
 	proposeTooLarge   = -2 // payload exceeds what can be applied
-	proposeFailed     = -3 // raft did not accept the proposal in time
-	proposeTimedOut   = -4 // accepted, but not applied in time
+	proposeFailed     = -3 // raft refused the proposal
+	proposeTimedOut   = -4 // not applied in time
 	proposeStopped    = -5 // shut down while waiting
 
 	// Membership changes only; pgraft.c gives each its own message.
@@ -3836,11 +3884,17 @@ var (
 
 // proposeErrorCode maps an error from proposeAndWait or
 // proposeConfChangeAndWait to the code returned to C.
+//
+// raft's Propose gives up with the error of its context, or ErrStopped, both
+// before raft has taken the proposal and after, and does not tell which.  Only
+// an error that raft itself answered with, such as ErrProposalDropped, means
+// that the entry is not in the log.
 func proposeErrorCode(err error) C.int {
 	switch {
-	case errors.Is(err, errApplyTimeout):
+	case errors.Is(err, errApplyTimeout), errors.Is(err, context.DeadlineExceeded):
 		return proposeTimedOut
-	case errors.Is(err, errStopped):
+	case errors.Is(err, errStopped), errors.Is(err, raft.ErrStopped),
+		errors.Is(err, context.Canceled):
 		return proposeStopped
 	case errors.Is(err, errLastVoter):
 		return proposeLastVoter

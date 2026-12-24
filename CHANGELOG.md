@@ -226,6 +226,14 @@ maintained on the `V2_STABLE` branch.
   change made while an earlier one is still waiting to be committed now
   fails at once and says so, where it used to wait until its timeout
   (#100).
+- A write returns `false` only if it cannot take effect any more. When the
+  leader lost the majority while a write waited, `pgraft.kv_put()` and
+  `pgraft.kv_delete()` returned `false`, and conditional writes and
+  transactions failed, after ten seconds, although the write could still be
+  committed. With a longer `pgraft.write_timeout` they now go on waiting and
+  then return `NULL`. A leader that is cut off also stops reporting itself as
+  leader within about one election timeout while a write waits; it used to
+  do so only after the wait (#102).
 - A node that has stopped being the leader no longer passes on writes it
   still receives from other members. The new leader refused them and
   closed the connection between the two nodes (#99).

@@ -249,7 +249,8 @@ entry whatever its own settings say.
 `pgraft.write_timeout` is how long `pgraft.kv_put()`, `pgraft.kv_delete()`,
 `pgraft.add_node()` and `pgraft.remove_node()` wait for their change to be
 committed and applied before they return `NULL`. Any role can set it for
-its session or transaction, and `0` waits without limit. See
+its session or transaction, and `0` waits without limit, also for a write
+that is lost in a change of leader. See
 [Waiting for a commit](sql-functions.md#waiting-for-a-commit).
 
 It also bounds the wait of a read with `consistent => true`, which raises
