@@ -50,7 +50,7 @@ pgraft ($debversion) $codename; urgency=medium
 
   * pgraft $version for PostgreSQL $pg.  See CHANGELOG.md.
 
- -- pgElephant Team <team@pgelephant.org>  $(date -R)
+ -- pgElephant Team <team@pgelephant.com>  $(date -R)
 CHANGELOG
 
 (cd "$src" && dpkg-buildpackage -us -uc -b)

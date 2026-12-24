@@ -1,7 +1,7 @@
 Source: pgraft
 Section: database
 Priority: optional
-Maintainer: pgElephant Team <team@pgelephant.org>
+Maintainer: pgElephant Team <team@pgelephant.com>
 Build-Depends: debhelper-compat (= 13),
                postgresql-server-dev-@PG_MAJOR@,
                libjson-c-dev,
