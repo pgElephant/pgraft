@@ -86,7 +86,7 @@ and 24.04, RPMs for Enterprise Linux 8 and 9, on amd64 and arm64.
 sudo dnf install ./pgraft_18-2.0-1.el9.x86_64.rpm
 
 # Ubuntu
-sudo apt install ./postgresql-18-pgraft_2.0-1~noble_amd64.deb
+sudo apt install ./postgresql-18-pgraft_2.0-1.noble_amd64.deb
 ```
 
 See [packaging/README.md](packaging/README.md) for how they are built.
