@@ -2509,6 +2509,8 @@ func processReady(rd raft.Ready) {
 		atomic.StoreUint64(&committedIndex, rd.HardState.Commit)
 	}
 
+	noteAppended(rd.Entries)
+
 	// Tell whoever proposed a configuration change that raft has ignored it.
 	if atomic.LoadInt32(&applyWaiterRefs) > 0 && confChangeIgnored(raftStorage, rd.Entries) {
 		failConfWaiters(errConfChangePending)
@@ -2538,6 +2540,7 @@ func processReady(rd raft.Ready) {
 			return
 		}
 		atomic.StoreUint64(&appliedIndex, rd.Snapshot.Metadata.Index)
+		snapshotReplaced(rd.Snapshot.Metadata.Term, rd.Snapshot.Metadata.Index)
 		// The snapshot stands in for the configuration changes it covers,
 		// which this node never sees as entries, so the membership comes
 		// from it.
@@ -2678,6 +2681,8 @@ const (
 var (
 	errApplyTimeout = errors.New("not applied within the timeout")
 	errStopped      = errors.New("raft is shutting down")
+	errReplaced     = errors.New("replaced in the log by an entry of a later leader")
+	errPassedOver   = errors.New("a snapshot covers the entry, which may be in it")
 
 	errLastVoter         = errors.New("the cluster would be left without a voting member")
 	errConfChangePending = errors.New("an earlier membership change is still in progress")
@@ -2692,7 +2697,8 @@ var (
 // that the entry is not in the log.
 func proposeErrorCode(err error) C.int {
 	switch {
-	case errors.Is(err, errApplyTimeout), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, errApplyTimeout), errors.Is(err, errPassedOver),
+		errors.Is(err, context.DeadlineExceeded):
 		return proposeTimedOut
 	case errors.Is(err, errStopped), errors.Is(err, raft.ErrStopped),
 		errors.Is(err, context.Canceled):
@@ -2744,7 +2750,15 @@ var (
 	dataWaiters     = make(map[string][]chan error)
 	confWaiters     = make(map[string][]chan error)
 	applyWaiterRefs int32 // number of registered waiters, read without the lock
+
+	// Where the log of this node got the entries of dataWaiters.  A waiter
+	// is missing here until its entry has been appended.
+	waiterEntries = make(map[chan error]logPosition)
 )
+
+type logPosition struct {
+	term, index uint64
+}
 
 func confWaitKey(t raftpb.ConfChangeType, id uint64) string {
 	return fmt.Sprintf("%d/%d", int32(t), id)
@@ -2773,6 +2787,7 @@ func dropWaiter(m map[string][]chan error, key string, ch chan error) bool {
 			} else {
 				m[key] = list
 			}
+			delete(waiterEntries, ch)
 			atomic.AddInt32(&applyWaiterRefs, -1)
 			return true
 		}
@@ -2796,12 +2811,101 @@ func notifyWaiter(m map[string][]chan error, key string, err error) {
 		list[0] <- err
 	}
 	close(list[0])
+	delete(waiterEntries, list[0])
 	if len(list) == 1 {
 		delete(m, key)
 	} else {
 		m[key] = list[1:]
 	}
 	atomic.AddInt32(&applyWaiterRefs, -1)
+}
+
+// noteAppended records the position of each of entries, which have just been
+// appended to the log, that a waiter waits for.
+func noteAppended(entries []raftpb.Entry) {
+	if atomic.LoadInt32(&applyWaiterRefs) == 0 {
+		return
+	}
+	applyWaitMu.Lock()
+	defer applyWaitMu.Unlock()
+
+	for i := range entries {
+		e := &entries[i]
+		if e.Type != raftpb.EntryNormal || len(e.Data) == 0 {
+			continue
+		}
+		for _, ch := range dataWaiters[string(e.Data)] {
+			if _, ok := waiterEntries[ch]; !ok {
+				waiterEntries[ch] = logPosition{e.Term, e.Index}
+				break
+			}
+		}
+	}
+}
+
+// endWaiters ends, with the error that outcome returns, the wait for every
+// data entry in the log for which that is not nil.
+func endWaiters(outcome func(logPosition) error) {
+	if atomic.LoadInt32(&applyWaiterRefs) == 0 {
+		return
+	}
+	applyWaitMu.Lock()
+	defer applyWaitMu.Unlock()
+
+	for key, list := range dataWaiters {
+		var left []chan error
+		for _, ch := range list {
+			pos, ok := waiterEntries[ch]
+			if !ok {
+				left = append(left, ch)
+				continue
+			}
+			err := outcome(pos)
+			if err == nil {
+				left = append(left, ch)
+				continue
+			}
+			ch <- err
+			close(ch)
+			delete(waiterEntries, ch)
+			atomic.AddInt32(&applyWaiterRefs, -1)
+		}
+		if len(left) == 0 {
+			delete(dataWaiters, key)
+		} else {
+			dataWaiters[key] = left
+		}
+	}
+}
+
+// failReplaced ends the wait for every entry that cannot be committed any
+// more, now that the one at term and index is.  Entries are committed in the
+// order of the log, in which terms never go down, so these are the entries of
+// an earlier term, and any other entry up to that index.
+func failReplaced(term, index uint64) {
+	endWaiters(func(pos logPosition) error {
+		if pos == (logPosition{term, index}) {
+			return nil
+		}
+		if pos.term < term || pos.index <= index {
+			return errReplaced
+		}
+		return nil
+	})
+}
+
+// snapshotReplaced is failReplaced for a snapshot that takes the place of the
+// log up to term and index.  An entry it covers may be part of it.
+func snapshotReplaced(term, index uint64) {
+	endWaiters(func(pos logPosition) error {
+		if pos.index <= index {
+			return errPassedOver
+		}
+		if pos.term < term {
+			return errReplaced
+		}
+		return nil
+	})
 }
 
 // waitApplied waits for ch to be closed, giving up after applyTimeout or on
@@ -3139,6 +3243,9 @@ func recoverAppliedIndex() uint64 {
 func applyEntry(entry raftpb.Entry) bool {
 	debugLog("applying committed entry: index=%d, term=%d, type=%s",
 		entry.Index, entry.Term, entry.Type.String())
+
+	// Before the queue: the worker, which empties it, may be a waiter.
+	failReplaced(entry.Term, entry.Index)
 
 	// Process different entry types
 	switch entry.Type {
