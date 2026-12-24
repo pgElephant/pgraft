@@ -30,7 +30,8 @@ For a minimal working configuration, see the
 
 ## Cluster Membership and Networking
 
-These parameters are used by pgraft and must be set on every node.
+These parameters are used by pgraft and, except for
+`pgraft.force_new_cluster`, must be set on every node.
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
@@ -40,6 +41,7 @@ These parameters are used by pgraft and must be set on every node.
 | `pgraft.initial_cluster_token` | string | `etcd-cluster` | postmaster |
 | `pgraft.listen_peer_urls` | string | `http://localhost:2380` | postmaster |
 | `pgraft.data_dir` | string | `default.etcd` | postmaster |
+| `pgraft.force_new_cluster` | boolean | `off` | postmaster |
 
 `pgraft.name`
 :   This member's name. It must appear in `pgraft.initial_cluster` and be
@@ -82,6 +84,17 @@ These parameters are used by pgraft and must be set on every node.
     data directory, tools such as `pg_basebackup` would copy one node's
     raft state to another. See
     [Operational Behaviour and Limits](../operations/limits.md#raft-state-and-pgraftdata_dir).
+
+`pgraft.force_new_cluster`
+:   Disaster recovery only; leave it `off`. When it is `on`, the node
+    removes every other member from the cluster at its next start and
+    carries on as a cluster of one, from its own raft state. It is for
+    a cluster that has lost a majority of its members for good, and it
+    can split the cluster if another member is still alive. The
+    recovery is refused while another member answers at its peer
+    address, it runs once however long the setting stays on, and the
+    server log warns for as long as it is on. See
+    [Recovering from the Loss of a Majority](../operations/index.md#recovering-from-the-loss-of-a-majority).
 
 ## Raft Timing and Snapshots
 
@@ -203,7 +216,9 @@ fails to start, with a message in the server log, if:
 - a member of `pgraft.initial_cluster` is not of the form `name=URL`,
   has an empty name, or has a URL that does not start with `http://` or
   `https://`;
-- `pgraft.initial_cluster_state` is neither `new` nor `existing`.
+- `pgraft.initial_cluster_state` is neither `new` nor `existing`;
+- `pgraft.force_new_cluster` is on and another member still answers at
+  its peer address, or this node has no raft state to recover from.
 
 ## Example
 

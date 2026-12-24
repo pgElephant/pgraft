@@ -81,7 +81,7 @@ jobs:
       # The raft goroutines, the tick goroutine and the cgo entry points share
       # state, hence the race detector.
       - name: go test
-        run: go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go
+        run: go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go
 
   test:
     name: PostgreSQL ${{ matrix.postgresql }}

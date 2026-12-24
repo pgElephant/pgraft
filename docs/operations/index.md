@@ -80,9 +80,14 @@ SELECT * FROM pgraft.log_get_stats();
 
 **Lost quorum (majority of nodes failed):**
 1. Cluster becomes read-only
-2. Restore failed nodes or add new ones
+2. Bring the failed nodes back, with their raft state intact
 3. Once quorum restored, leader will be elected
 4. Cluster resumes normal operation
+
+New nodes cannot be added while there is no quorum, because adding a
+member is itself a change the majority has to commit. If the failed
+nodes cannot be brought back, see
+[Recovering from the Loss of a Majority](#recovering-from-the-loss-of-a-majority).
 
 **Complete cluster failure:**
 1. Restore nodes from backup
@@ -248,6 +253,92 @@ cp $PGDATA/postgresql.conf /backup/
 4. Restore configuration
 5. Start PostgreSQL
 6. Verify cluster rejoins
+
+## Recovering from the Loss of a Majority
+
+If a majority of the members is lost for good, for example two nodes of
+three with their disks, the members that are left can never elect a
+leader or commit anything again, and they cannot add or remove members
+either. `pgraft.force_new_cluster` is the way out: it restarts one
+surviving node as a cluster of one, from its own raft state, and the
+other members are then added back as new members.
+
+Use it only when the lost members will never run again with their old
+raft state. It overrides raft's safety rules, and nothing but the
+operator stands between it and a split cluster.
+
+### Procedure
+
+1. Make sure every other member is stopped for good. Stop PostgreSQL on
+   any that still runs, and remove or move away its `pgraft.data_dir`
+   so that it cannot come back by accident.
+2. Choose the survivor. If more than one node is left, take the one
+   that has applied the most, by comparing `"raftAppliedIndex"` in
+   `pgraft.endpoint_status` on each, and stop the others like the lost
+   ones; they will be added back as new members.
+3. On the survivor, set `pgraft.force_new_cluster = on` in
+   `postgresql.conf` and restart PostgreSQL. Leave its
+   `pgraft.data_dir` and the other settings as they are.
+4. Check the server log. The node reports that it is now the only
+   member and which members it removed, and
+   `SELECT pgraft.is_leader();` returns `t` within a few election
+   timeouts. The key/value store holds what it held before.
+5. Add the other members back one at a time, each as a new member with
+   an empty `pgraft.data_dir` and
+   `pgraft.initial_cluster_state = 'existing'`, as described in
+   [Adding a Node](../user-guide/cluster-operations.md#adding-a-node).
+   A new member may take the ID and address of a lost one. Wait for
+   each to catch up before adding the next: once the second member is
+   added, nothing commits until it is running.
+6. Set `pgraft.force_new_cluster = off`, or remove the line, and restart
+   the survivor at a convenient time.
+
+### What the Setting Does
+
+At startup the node appends one configuration change per other member
+to its own raft log, removing it, and marks its whole log as committed.
+Raft then starts normally, applies those changes, and the node elects
+itself. Nothing is taken out of the log or the key/value store.
+
+The recovery runs once. The node records it in `pgraft_recovery.json`
+in `pgraft.data_dir`, and while that file exists the setting is ignored,
+so a later restart with the setting still on does not drop the members
+added since. Starting the node with the setting off removes the file,
+after which the setting can be used for another recovery.
+
+The server log carries a warning when the worker starts and about once
+a minute for as long as the setting is on.
+
+The recovery is refused, and the worker does not start raft, when:
+
+- anything accepts a TCP connection at the peer address of another
+  member, whether from the stored membership or from
+  `pgraft.initial_cluster`. The check does not ask what is listening:
+  free the address, or turn the setting off. PostgreSQL restarts the
+  worker after 60 seconds, which repeats the check.
+- the node has no raft state, or its own log does not list it as a
+  voting member.
+
+### Risks
+
+- **Split cluster.** The check for live members only sees members that
+  are reachable at that moment. A member that is merely partitioned
+  away, or powered off, still has the old membership. If two such
+  members of a three-node cluster meet again they form a majority of
+  the old cluster, elect a leader and accept writes that the recovered
+  cluster never sees, under the same cluster token. Never start a lost
+  member again with its old `pgraft.data_dir`.
+- **Lost writes.** The survivor keeps everything in its own log, but a
+  write that the lost majority committed and the survivor never
+  received is gone. Choosing the survivor that has applied the most
+  keeps this as small as it can be.
+- **Writes that were never acknowledged may appear.** Entries at the
+  end of the survivor's log that were not yet committed are committed
+  by the recovery, as they would be if the node had won an ordinary
+  election. A client that saw such a write time out may find it
+  applied.
+- **Single point of failure.** Until the second member has joined and
+  caught up, the survivor is the only copy of the cluster's state.
 
 ## Resources
 

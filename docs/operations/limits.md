@@ -65,7 +65,9 @@ file.
 - Put it on durable local storage. Raft's safety depends on a node never
   forgetting what it has acknowledged. A node that loses or rolls back
   this directory must not simply be restarted: remove it with
-  `pgraft.remove_node()` and add it back as a new member.
+  `pgraft.remove_node()` and add it back as a new member. If so many
+  nodes lost their state that no majority is left to remove them, see
+  [Recovering from the Loss of a Majority](index.md#recovering-from-the-loss-of-a-majority).
 - It must be owned by, and writable only by, the operating system user
   that runs PostgreSQL (mode 700). The Debian and RPM packages create
   `/var/lib/pgraft` that way.
@@ -150,3 +152,10 @@ A cluster of N members needs a majority, floor(N/2) + 1 members, to
 elect a leader and commit anything. A three-node cluster tolerates one
 failed node and a five-node cluster two. A node cut off from the
 majority steps down within one election timeout, and writes on it fail.
+
+Membership changes need a majority too, so a cluster that has lost a
+majority of its members for good cannot repair itself by removing them.
+The only way forward is `pgraft.force_new_cluster` on one surviving
+node, which makes it a cluster of one and can lose or split data if
+used wrongly; see
+[Recovering from the Loss of a Majority](index.md#recovering-from-the-loss-of-a-majority).

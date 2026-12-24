@@ -92,7 +92,7 @@ SELECT * FROM pgraft.get_cluster_status();
 
 1. **Cluster just started**: Leader election takes ~1 second
 2. **Network issues**: Nodes cannot communicate
-3. **No quorum**: Insufficient nodes for majority
+3. **No quorum**: Insufficient nodes for majority. If the missing nodes are lost for good, see [Recovering from the Loss of a Majority](index.md#recovering-from-the-loss-of-a-majority)
 4. **Configuration mismatch**: Nodes have different `pgraft.initial_cluster` lists (or orders), or different `pgraft.initial_cluster_token` values
 
 ### Solution

@@ -459,9 +459,14 @@ FROM pgraft.get_nodes();
 If majority of nodes fail:
 
 1. **Do not panic** - remaining nodes are read-only
-2. **Restore failed nodes** or add new nodes
+2. **Bring the failed nodes back** with their raft state
 3. **Once quorum restored**, leader will be elected
 4. **Cluster resumes** normal operations
+
+Nodes cannot be added or removed without a quorum. If the failed nodes
+are lost for good, one surviving node can recover the cluster alone
+with `pgraft.force_new_cluster`; the procedure and its risks are in
+[Recovering from the Loss of a Majority](../operations/index.md#recovering-from-the-loss-of-a-majority).
 
 ### Split Brain Verification
 

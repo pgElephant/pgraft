@@ -28,6 +28,14 @@ maintained on the `V2_STABLE` branch.
   over, so the cluster is not left without a leader for an election
   timeout. A target that is not a voting member or not reachable is
   refused with an error (#80).
+- `pgraft.force_new_cluster` recovers a cluster that has lost a majority
+  of its members for good. A surviving node started with it removes
+  every other member and carries on as a cluster of one, keeping its
+  raft log and key/value store, and the others are added back as new
+  members. The recovery is refused while another member still answers
+  at its peer address, runs once however long the setting stays on, and
+  is reported with warnings in the server log. Operations documents the
+  procedure and its risks (#82).
 
 ### Fixed
 

@@ -778,6 +778,23 @@ pgraft_warn_restart_setting(const char *name, int old_value, int new_value)
 }
 
 /*
+ * Warn that pgraft.force_new_cluster is on.  The recovery it asks for is
+ * carried out once, when raft starts; leaving the setting on afterwards is a
+ * mistake waiting to happen, so keep saying so until it is turned off.
+ */
+static void
+pgraft_warn_force_new_cluster(void)
+{
+	if (!pgraft_guc_force_new_cluster)
+		return;
+
+	ereport(WARNING,
+			(errmsg("pgraft: \"pgraft.force_new_cluster\" is on"),
+			 errdetail("It makes this node the only member of the cluster, dropping every other member, and is meant only for a cluster that has lost a majority of its members for good."),
+			 errhint("Turn it off and restart the server once the cluster has been recovered.")));
+}
+
+/*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
  */
@@ -819,6 +836,7 @@ pgraft_main(Datum main_arg)
 
 	/* Say which settings are set but do nothing, before raft starts. */
 	pgraft_warn_unused_settings();
+	pgraft_warn_force_new_cluster();
 
 	/*
 	 * No delay is needed before starting raft: the worker is registered with
@@ -1016,6 +1034,7 @@ pgraft_main(Datum main_arg)
 		{
 			sleep_count = 0;
 			pgraft_worker_report_drops(state);
+			pgraft_warn_force_new_cluster();
 			elog(DEBUG1, "pgraft: background worker running (applied through " UINT64_FORMAT ")",
 				 pgraft_get_applied_index());
 		}

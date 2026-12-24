@@ -56,6 +56,7 @@ typedef struct pgraft_go_config {
 	pgraft_go_cluster_member *cluster_members;
 	int		cluster_member_count;
 	int		initial_cluster_state;
+	int		force_new_cluster;
 	char   *name;
 	char   *listen_peer_host;
 	int		listen_peer_port;
@@ -139,6 +140,7 @@ import (
 	"unsafe"
 
 	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 )
@@ -1650,6 +1652,19 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		}
 		nodesMutex.Unlock()
 		logInfo("loaded %d saved member addresses", len(saved))
+	}
+
+	// Disaster recovery: with pgraft.force_new_cluster the log is rewritten
+	// so that this node is the only member, before raft reads it.
+	if err := recoverCluster(raftStorage, thisNodeRaftID, config.force_new_cluster != 0,
+		otherMemberAddresses(thisNodeRaftID, clusterMembers)); err != nil {
+		logError("cannot start raft: %v", err)
+		return -1
+	}
+	hardState, confState, err = raftStorage.InitialState()
+	if err != nil {
+		logError("cannot read the raft state: %v", err)
+		return -1
 	}
 
 	// Determine where the state machine already is, so raft does not redeliver
@@ -3351,6 +3366,317 @@ func checkMemberAddresses(members []clusterMember, saved map[uint64]string) {
 			}
 		}
 	}
+}
+
+// Disaster recovery.
+//
+// A cluster that has lost a majority of its members for good can never
+// commit again, and so can never change its own membership either.  With
+// pgraft.force_new_cluster a surviving node rewrites its own log at startup
+// so that it is the only member: it appends one configuration change per
+// other member, removing it, and marks the whole log committed.  raft then
+// starts as usual, applies those changes, and the node elects itself.  The
+// other members are added back afterwards as new members.
+//
+// The whole log is kept, not only the part known to be committed.  An entry
+// beyond the commit index may have been committed by the lost leader and
+// acknowledged to a client before this node heard of it, and dropping it
+// would lose a committed write.  Keeping an entry that was never committed
+// is what any newly elected leader does with its own log.
+//
+// This is unsafe if another member is still alive: it keeps the old
+// membership, and with a second one it can form a majority and commit
+// entries this node never sees.  So the recovery is refused while anything
+// answers at another member's address, and it is carried out once: a record
+// of it is left in the data directory, and while the record is there the
+// setting is ignored.  Starting with the setting off removes the record.
+const recoveryFile = "pgraft_recovery.json"
+
+type recoveryRecord struct {
+	Time    string   `json:"time"`
+	Term    uint64   `json:"term"`
+	Index   uint64   `json:"index"`
+	Removed []uint64 `json:"removed"`
+}
+
+// otherMemberAddresses returns the address of every member but this one that
+// the stored membership or pgraft.initial_cluster knows of.
+func otherMemberAddresses(self uint64, members []clusterMember) map[string]string {
+	var own string
+	addrs := make(map[string]string)
+
+	nodesMutex.RLock()
+	own = nodes[self]
+	for id, addr := range nodes {
+		if id != self {
+			addrs[addr] = fmt.Sprintf("member %d", id)
+		}
+	}
+	nodesMutex.RUnlock()
+
+	for i, member := range members {
+		if uint64(i+1) == self {
+			if own == "" {
+				own = member.addr
+			}
+			continue
+		}
+		if _, ok := addrs[member.addr]; !ok {
+			addrs[member.addr] = fmt.Sprintf("%q", member.name)
+		}
+	}
+	delete(addrs, own)
+	return addrs
+}
+
+// reachableMembers returns a description of every address that accepts a
+// connection.  Only a connection is attempted, with no handshake: whatever
+// answers at a member's address is taken to be that member, because wrongly
+// deciding that a member is gone is the mistake that splits the cluster.
+func reachableMembers(addrs map[string]string) []string {
+	var (
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		found []string
+	)
+
+	for addr, who := range addrs {
+		wg.Add(1)
+		go func(addr, who string) {
+			defer wg.Done()
+			conn, err := net.DialTimeout("tcp", addr, peerDialTimeout)
+			if err != nil {
+				return
+			}
+			conn.Close()
+			mu.Lock()
+			found = append(found, fmt.Sprintf("%s at %s", who, addr))
+			mu.Unlock()
+		}(addr, who)
+	}
+	wg.Wait()
+	sort.Strings(found)
+	return found
+}
+
+// confStateOfLog returns the configuration that the stored snapshot gives,
+// and the one that results from applying every configuration change in the
+// log after it.
+func confStateOfLog(st *PersistentStorage) (base, final raftpb.ConfState, err error) {
+	snap, err := st.Snapshot()
+	if err != nil {
+		return base, final, err
+	}
+	base = snap.Metadata.ConfState
+
+	first, err := st.FirstIndex()
+	if err != nil {
+		return base, final, err
+	}
+	last, err := st.LastIndex()
+	if err != nil {
+		return base, final, err
+	}
+
+	trk := tracker.MakeProgressTracker(1, 0)
+	cfg, prs, err := confchange.Restore(confchange.Changer{Tracker: trk, LastIndex: last}, base)
+	if err != nil {
+		return base, final, fmt.Errorf("the stored configuration is not valid: %v", err)
+	}
+	trk.Config, trk.Progress = cfg, prs
+
+	if first <= snap.Metadata.Index {
+		first = snap.Metadata.Index + 1
+	}
+	if first <= last {
+		entries, err := st.Entries(first, last+1, math.MaxUint64)
+		if err != nil {
+			return base, final, err
+		}
+		for _, e := range entries {
+			var cc raftpb.ConfChangeV2
+			switch e.Type {
+			case raftpb.EntryConfChange:
+				var v1 raftpb.ConfChange
+				if err := v1.Unmarshal(e.Data); err != nil {
+					return base, final, fmt.Errorf("configuration change at index %d is damaged: %v", e.Index, err)
+				}
+				cc = v1.AsV2()
+			case raftpb.EntryConfChangeV2:
+				if err := cc.Unmarshal(e.Data); err != nil {
+					return base, final, fmt.Errorf("configuration change at index %d is damaged: %v", e.Index, err)
+				}
+			default:
+				continue
+			}
+
+			// The same steps raft takes when it applies the change.
+			changer := confchange.Changer{Tracker: trk, LastIndex: last}
+			if cc.LeaveJoint() {
+				cfg, prs, err = changer.LeaveJoint()
+			} else if autoLeave, ok := cc.EnterJoint(); ok {
+				cfg, prs, err = changer.EnterJoint(autoLeave, cc.Changes...)
+			} else {
+				cfg, prs, err = changer.Simple(cc.Changes...)
+			}
+			if err != nil {
+				return base, final, fmt.Errorf("configuration change at index %d cannot be applied: %v", e.Index, err)
+			}
+			trk.Config, trk.Progress = cfg, prs
+		}
+	}
+	return base, trk.ConfState(), nil
+}
+
+// forceSingleMember rewrites the log so that this node becomes the only
+// member, and returns the members it removes.  It returns none, and changes
+// nothing, when the node already is the only member.
+func forceSingleMember(st *PersistentStorage, self uint64) ([]uint64, raftpb.HardState, error) {
+	hs, _, err := st.InitialState()
+	if err != nil {
+		return nil, hs, err
+	}
+	last, err := st.LastIndex()
+	if err != nil {
+		return nil, hs, err
+	}
+	if hs.Term == 0 || last == 0 {
+		return nil, hs, errors.New("this node holds no raft state to recover a cluster from")
+	}
+
+	base, final, err := confStateOfLog(st)
+	if err != nil {
+		return nil, hs, err
+	}
+	if len(final.VotersOutgoing) > 0 {
+		return nil, hs, errors.New("the log ends in the middle of a joint configuration " +
+			"change, which this recovery cannot undo")
+	}
+	if !slices.Contains(final.Voters, self) {
+		return nil, hs, fmt.Errorf("this node, member %d, is not a voting member of the "+
+			"cluster in its own log (voters %v), so a cluster cannot be recovered from it",
+			self, final.Voters)
+	}
+
+	// Members of the snapshot's configuration are removed as well, in case
+	// raft restarts from that configuration; removing a node that is not
+	// a member changes nothing.
+	others := confMembers(final)
+	for id := range confMembers(base) {
+		others[id] = true
+	}
+	delete(others, self)
+	if len(others) == 0 {
+		return nil, hs, nil
+	}
+	removed := make([]uint64, 0, len(others))
+	for id := range others {
+		removed = append(removed, id)
+	}
+	slices.Sort(removed)
+
+	entries := make([]raftpb.Entry, 0, len(removed))
+	for i, id := range removed {
+		cc := raftpb.ConfChange{Type: raftpb.ConfChangeRemoveNode, NodeID: id}
+		data, err := cc.Marshal()
+		if err != nil {
+			return nil, hs, err
+		}
+		entries = append(entries, raftpb.Entry{
+			Type:  raftpb.EntryConfChange,
+			Term:  hs.Term,
+			Index: last + uint64(i) + 1,
+			Data:  data,
+		})
+	}
+
+	// One write makes the entries and the commit index durable together.
+	hs.Commit = last + uint64(len(entries))
+	if err := st.SaveReady(raftpb.Snapshot{}, entries, hs); err != nil {
+		return nil, hs, err
+	}
+	return removed, hs, nil
+}
+
+// recoverCluster carries out pgraft.force_new_cluster, once.  others holds
+// the addresses of the other members, which must not answer.
+func recoverCluster(st *PersistentStorage, self uint64, requested bool, others map[string]string) error {
+	path := filepath.Join(st.dataDir, recoveryFile)
+	data, err := os.ReadFile(path)
+	done := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	if !requested {
+		if done {
+			// The setting has been turned off, so it can be used again.
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			if err := syncDir(st.dataDir); err != nil {
+				return err
+			}
+			logInfo("pgraft.force_new_cluster is off again; removed %s", path)
+		}
+		return nil
+	}
+
+	if done {
+		var rec recoveryRecord
+		_ = json.Unmarshal(data, &rec)
+		logWarning("pgraft.force_new_cluster is still on, but this node already "+
+			"recovered the cluster at %s (members removed: %v), so the setting is "+
+			"ignored; remove it from the configuration", rec.Time, rec.Removed)
+		return nil
+	}
+
+	logWarning("pgraft.force_new_cluster is on: this node is about to make itself " +
+		"the only member of the cluster and to drop every other member")
+
+	if found := reachableMembers(others); len(found) > 0 {
+		return fmt.Errorf("pgraft.force_new_cluster refused: %s still answers; the "+
+			"recovery is only for a cluster whose other members are lost for good, so "+
+			"stop every other member and make sure that it is never started again with "+
+			"its old raft state, or turn the setting off", strings.Join(found, ", "))
+	}
+
+	removed, hs, err := forceSingleMember(st, self)
+	if err != nil {
+		return fmt.Errorf("pgraft.force_new_cluster failed: %v", err)
+	}
+
+	rec, err := json.Marshal(recoveryRecord{
+		Time:    time.Now().UTC().Format(time.RFC3339),
+		Term:    hs.Term,
+		Index:   hs.Commit,
+		Removed: removed,
+	})
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, rec, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if err := syncDir(st.dataDir); err != nil {
+		return err
+	}
+
+	if len(removed) == 0 {
+		logWarning("pgraft.force_new_cluster: this node already is the only member, " +
+			"so nothing was changed; remove the setting from the configuration")
+		return nil
+	}
+	logWarning("pgraft.force_new_cluster: this node, member %d, is now the only member "+
+		"of the cluster; members %v were removed and the log is committed up to index "+
+		"%d.  The removed members must never be started again with their old raft "+
+		"state.  Add them back as new members with pgraft.add_node(), and remove "+
+		"pgraft.force_new_cluster from the configuration", self, removed, hs.Commit)
+	return nil
 }
 
 // startNetworkServer accepts peer connections until raft is stopped.

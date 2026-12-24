@@ -23,6 +23,7 @@ typedef struct pgraft_go_config {
 	int		cluster_member_count;
 	
 	int		initial_cluster_state;
+	int		force_new_cluster;
 	char   *name;
 	
 	/* Parsed URLs - split into host/port */

@@ -78,6 +78,7 @@ extern char	   *pgraft_guc_name;
 extern char	   *pgraft_guc_data_dir;
 extern char	   *pgraft_guc_initial_cluster;
 extern char	   *pgraft_guc_initial_cluster_state;
+extern bool		pgraft_guc_force_new_cluster;
 extern char	   *pgraft_guc_initial_cluster_token;
 extern char	   *pgraft_guc_initial_advertise_peer_urls;
 extern char	   *pgraft_guc_advertise_client_urls;

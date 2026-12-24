@@ -109,6 +109,7 @@ pgraft_init_from_gucs(void)
 	/* Get basic configuration from etcd-compatible GUCs */
 	config.name = pgraft_guc_name;
 	config.initial_cluster_state = (strcmp(pgraft_guc_initial_cluster_state, "new") == 0) ? 1 : 0;
+	config.force_new_cluster = pgraft_guc_force_new_cluster ? 1 : 0;
 	
 	/* Set node_id to 1 as default - the Go layer will assign proper Raft IDs based on pgraft_guc_initial_cluster order */
 	config.node_id = 1;

@@ -23,6 +23,10 @@
 #                        node or to the most up to date follower, loses no
 #                        acknowledged write, and refuses a target that is
 #                        not a voting member or not reachable
+#  10. disaster recovery two of the three nodes are lost for good, the third
+#                        recovers the cluster alone with
+#                        pgraft.force_new_cluster, and two fresh nodes are
+#                        added back
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -565,6 +569,100 @@ if leader=$(wait_leader 60 1 2 3) && [ "$leader" = "$up" ]; then
 else
     fail "leader after the transfer is '$leader', expected $up"
 fi
+
+# ---------------------------------------------------------------------------
+log "10. disaster recovery"
+# The survivor is a follower, so the leader is among the nodes that are lost.
+survivor=$(others "$leader" | awk '{print $1}')
+lost1=$(others "$survivor" | awk '{print $1}')
+lost2=$(others "$survivor" | awk '{print $2}')
+survivor_log="$WORKDIR/node$survivor.log"
+r=$(q "$leader" "SELECT pgraft.kv_put('before_disaster', 'kept')")
+[ "$r" = "t" ] && pass "kv_put before the disaster returned true" \
+               || fail "kv_put before the disaster returned '$r'"
+wait_for 15 "before_disaster on node$survivor" kv_is "$survivor" before_disaster kept \
+    && pass "node$survivor holds the value" || fail "node$survivor does not hold the value"
+
+# With one of the other members still running, the recovery must be refused.
+stop_node "$lost1"
+echo "pgraft.force_new_cluster = on" >> "$(datadir "$survivor")/postgresql.conf"
+stop_node "$survivor"
+start_node "$survivor"
+wait_for 30 "the recovery to be refused" grep -q "pgraft.force_new_cluster refused" "$survivor_log" \
+    && pass "recovery refused while node$lost2 still answers" \
+    || fail "recovery was not refused while node$lost2 still answers"
+if grep -q "is now the only member" "$survivor_log"; then
+    fail "node$survivor recovered the cluster with node$lost2 still running"
+fi
+
+# Now the second node is lost too, and both lose their raft state.
+stop_node "$lost2"
+rm -rf "$(datadir "$lost1")/pgraft" "$(datadir "$lost2")/pgraft"
+stop_node "$survivor"
+start_node "$survivor"
+wait_for 60 "node$survivor to lead alone" is_leader "$survivor" \
+    && pass "node$survivor leads the recovered cluster" \
+    || fail "node$survivor did not become leader after the recovery"
+grep -q "is now the only member" "$survivor_log" \
+    && pass "the recovery is reported in the server log" \
+    || fail "the recovery is not reported in the server log"
+grep -q '"pgraft.force_new_cluster" is on' "$survivor_log" \
+    && pass "the server log warns that the setting is on" \
+    || fail "no warning that the setting is on"
+wait_for 15 "one member" members_are "$survivor" 1 \
+    && pass "node$survivor lists one member" || fail "node$survivor does not list one member"
+kv_is "$survivor" before_disaster kept \
+    && pass "the last committed write survived" || fail "the last committed write is gone"
+r=$(q "$survivor" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k
+                   WHERE k LIKE 'snap_%' AND pgraft.kv_get(k) = 'r8'")
+[ "$r" = 200 ] && pass "all 200 earlier values survived" \
+    || fail "$r of 200 earlier values survived"
+r=$(q "$survivor" "SELECT pgraft.kv_put('after_disaster', 'ok')")
+[ "$r" = "t" ] && pass "kv_put on the recovered cluster returned true" \
+               || fail "kv_put on the recovered cluster returned '$r'"
+
+# Two fresh nodes take the lost members' places, one at a time: once the
+# first is added, nothing commits until it is running.
+for n in $lost1 $lost2; do
+    mkdir -p "$(datadir "$n")/pgraft"
+    configure "$n" existing "$TOKEN" 1 2 3
+    r=$(q "$survivor" "SELECT pgraft.add_node($n, '127.0.0.1', $(peerport "$n"))")
+    [ "$r" = "t" ] && pass "add_node($n) returned true" \
+                   || fail "add_node($n) returned '$r'"
+    start_node "$n"
+    wait_for 120 "node$n to catch up" kv_is "$n" after_disaster ok \
+        && pass "fresh node$n joined and caught up" || fail "fresh node$n did not catch up"
+done
+wait_for 30 "three members" members_are "$survivor" 3 \
+    && pass "node$survivor lists three members" \
+    || fail "node$survivor does not list three members"
+leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader" \
+    || fail "nodes disagree on the leader after the recovery"
+for n in $lost1 $lost2; do
+    kv_is "$n" before_disaster kept \
+        && pass "node$n holds the write from before the disaster" \
+        || fail "node$n does not hold the write from before the disaster"
+done
+
+# The setting is still on.  A restart must not remove the new members.
+stop_node "$survivor"
+start_node "$survivor"
+wait_for 30 "the setting to be ignored" grep -q "already recovered the cluster" "$survivor_log" \
+    && pass "a restart with the setting left on ignores it" \
+    || fail "a restart with the setting left on did not report ignoring it"
+leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader after the restart" \
+    || fail "nodes disagree on the leader after the restart"
+members_are "$leader" 3 && pass "membership unchanged" || fail "membership changed"
+
+# Turning it off forgets the recovery, so the setting can be used again.
+echo "pgraft.force_new_cluster = off" >> "$(datadir "$survivor")/postgresql.conf"
+stop_node "$survivor"
+start_node "$survivor"
+wait_for 30 "the recovery record to go" test ! -e "$(datadir "$survivor")/pgraft/pgraft_recovery.json" \
+    && pass "the recovery record is removed once the setting is off" \
+    || fail "the recovery record is still there with the setting off"
+leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader at the end" \
+    || fail "nodes disagree on the leader at the end"
 
 # ---------------------------------------------------------------------------
 log "shutting down"

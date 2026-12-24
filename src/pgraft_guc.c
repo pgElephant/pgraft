@@ -22,6 +22,7 @@ char	   *pgraft_guc_data_dir = NULL;
 char	   *pgraft_guc_initial_cluster = NULL;
 char	   *pgraft_guc_initial_cluster_state = NULL;
 char	   *pgraft_guc_initial_cluster_token = NULL;
+bool		pgraft_guc_force_new_cluster = false;
 char	   *pgraft_guc_initial_advertise_peer_urls = NULL;
 char	   *pgraft_guc_advertise_client_urls = NULL;
 char	   *pgraft_guc_listen_client_urls = NULL;
@@ -127,6 +128,17 @@ pgraft_register_guc_variables(void)
 							   NULL,
 							   NULL,
 							   NULL);
+
+	DefineCustomBoolVariable("pgraft.force_new_cluster",
+							 "Recover the cluster from this node alone after a majority of members is lost for good",
+							 "At the next start this node removes every other member and becomes a single-member cluster. Unsafe while any other member is alive; turn it off again afterwards.",
+							 &pgraft_guc_force_new_cluster,
+							 false,
+							 PGC_POSTMASTER,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	DefineCustomStringVariable("pgraft.initial_cluster_token",
 							   "Initial cluster token (same as etcd initial-cluster-token)",
