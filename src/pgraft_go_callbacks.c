@@ -178,3 +178,28 @@ pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data
 	}
 	return data;
 }
+
+/*
+ * Note that entry raft_index had nothing to apply to the store, in order
+ * with the entries that do.  Returns PGRAFT_ENQUEUE_OK or
+ * PGRAFT_ENQUEUE_RETRY.
+ *
+ * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.
+ */
+PGDLLEXPORT int
+pgraft_enqueue_position_from_go(unsigned long long raft_index)
+{
+	return pgraft_enqueue_position((uint64) raft_index);
+}
+
+/*
+ * Raft index up to which this node's store reflects the log, counting the
+ * entries that do not touch the store.
+ *
+ * EXPORTED FOR GO.  Lock-free; safe on any thread.
+ */
+PGDLLEXPORT unsigned long long
+pgraft_log_position_from_go(void)
+{
+	return (unsigned long long) pgraft_kv_get_log_position();
+}

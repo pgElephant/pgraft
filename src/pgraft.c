@@ -47,6 +47,7 @@
 #include "../include/pgraft_json.h"
 #include "../include/pgraft_apply.h"
 #include "../include/pgraft_stats.h"
+#include "../include/pgraft_read.h"
 
 /* Function declarations */
 /* Forward declarations */
@@ -119,6 +120,9 @@ pgraft_shmem_request_hook(void)
 
 	/* Request shared memory for the statistics */
 	RequestAddinShmemSpace(pgraft_stats_shmem_size());
+
+	/* Request shared memory for consistent reads */
+	RequestAddinShmemSpace(pgraft_read_shmem_size());
 	
 	/* LWLocks for the key/value store and the shared-memory log */
 	RequestNamedLWLockTranche("pgraft_kv", 3);
@@ -165,6 +169,7 @@ pgraft_shmem_startup_hook(void)
 	pgraft_kv_init_shared_memory();
 	pgraft_worker_init_shared_memory();
 	pgraft_stats_init_shared_memory();
+	pgraft_read_init_shared_memory();
 
 	LWLockRelease(AddinShmemInitLock);
 
@@ -592,6 +597,10 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 					pgraft_snapshot_offer(slot->raft_index, image, len);
 				return PGRAFT_APPLY_OK;
 			}
+
+		case PGRAFT_APPLY_KIND_POSITION:
+			pgraft_kv_advance_log_position((int64_t) slot->raft_index);
+			return PGRAFT_APPLY_OK;
 
 		default:
 

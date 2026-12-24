@@ -28,6 +28,16 @@ maintained on the `V2_STABLE` branch.
   `pgraft.kv_txn()` accept ranges as well, with `range_end`, `prefix` or
   `from_key`, and its reads take `limit`, `keys_only` and `count_only`
   (#90).
+- Consistent reads of the key/value store. With `consistent => true`,
+  `pgraft.kv_get()`, `pgraft.kv_exists()`, `pgraft.kv_list_keys()`,
+  `pgraft.kv_get_entry()`, `pgraft.kv_revision()` and the range, prefix
+  and count functions return the latest committed state on any member,
+  learners included. The node obtains a
+  read index from the leader, which a majority of the voting members has
+  to confirm, and waits until it has applied the log up to it. If that
+  takes longer than `pgraft.write_timeout`, the read fails with an error
+  instead of returning a value that may be out of date. Reads without the
+  argument are unchanged (#79).
 - The key/value store has revisions, conditional writes and
   transactions, with the meaning etcd gives them. The store has a
   revision that starts at 1 and grows by one with every write that

@@ -109,11 +109,17 @@ typedef struct
  * every entry up to and including raft_index has been applied, which is
  * exactly when the worker reaches this slot.
  *
- * Going through the ring keeps all three in raft log order.
+ * POSITION says that raft_index was an entry with nothing to apply to the
+ * store: a membership change, or the empty entry a new leader starts its
+ * term with.  It moves the store's log position, which consistent reads wait
+ * for, past the entry once everything before it has been applied.
+ *
+ * Going through the ring keeps all of them in raft log order.
  */
 #define PGRAFT_APPLY_KIND_ENTRY				0
 #define PGRAFT_APPLY_KIND_SNAPSHOT_RESTORE	1
 #define PGRAFT_APPLY_KIND_SNAPSHOT_TAKE		2
+#define PGRAFT_APPLY_KIND_POSITION			3
 
 /* Apply entry structure for Raft log application */
 typedef struct
@@ -337,6 +343,7 @@ int			pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t dat
 int			pgraft_enqueue_large_apply_entry(uint64 raft_index, char *payload, size_t len);
 int			pgraft_enqueue_snapshot_restore(uint64 raft_index, char *snapshot, size_t len);
 int			pgraft_enqueue_snapshot_take(uint64 raft_index);
+int			pgraft_enqueue_position(uint64 raft_index);
 bool		pgraft_dequeue_apply_entry(pgraft_apply_entry_t *entry);
 
 /*

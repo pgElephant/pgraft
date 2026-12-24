@@ -220,6 +220,12 @@ to find the cause.
   `pgraft.kv_list_keys()`, `pgraft.kv_range()`, `pgraft.kv_get_prefix()`
   and the counts) return the state applied on the node you ask.
   On a follower that can lag behind the leader, so reads may be stale.
+  With `consistent => true`, `pgraft.kv_get()`, `pgraft.kv_exists()`,
+  `pgraft.kv_list_keys()`, `pgraft.kv_get_entry()` and
+  `pgraft.kv_revision()` return the latest committed state on any member,
+  learners included, and fail with an error when a majority of the
+  voting members cannot be reached within `pgraft.write_timeout`. See
+  [Consistent reads](../user-guide/sql-functions.md#consistent-reads).
 - Keys are up to **255 bytes** long, and may not be empty or contain a
   tab, a newline or a carriage return. Keys and values are text.
 - A value is as large as fits in one raft entry of

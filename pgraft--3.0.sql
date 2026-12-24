@@ -385,6 +385,51 @@ RETURNS bigint
 LANGUAGE C
 AS 'pgraft', 'pgraft_kv_revision_sql';
 
+-- Consistent reads.
+--
+-- With consistent => true a read returns the latest committed state of the
+-- cluster, on whichever node it runs: it gets the leader's commit index,
+-- confirmed by a majority of the voting members, and waits until this node
+-- has applied the log up to it.  It raises an error if that cannot be done
+-- within pgraft.write_timeout.  With false these are the functions of the
+-- same name without the argument, which return what this node has applied.
+CREATE OR REPLACE FUNCTION pgraft.kv_get(key text, consistent boolean)
+RETURNS text
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_get_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_exists(key text, consistent boolean)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_exists_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_list_keys(consistent boolean)
+RETURNS text
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_list_keys_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_get_entry(
+    key text,
+    consistent boolean,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_get_entry_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_revision(consistent boolean)
+RETURNS bigint
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_revision_sql';
+
 -- PUT IF operation - store a value only if the key's mod_revision is
 -- expected_revision; 0 means the key must not exist.  One raft entry.
 -- succeeded says whether the value was stored, revision is the store
@@ -447,6 +492,7 @@ CREATE OR REPLACE FUNCTION pgraft.kv_range(
     keys_only boolean DEFAULT false,
     start_after text DEFAULT '',
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT key text,
     OUT value text,
     OUT create_revision bigint,
@@ -467,6 +513,7 @@ CREATE OR REPLACE FUNCTION pgraft.kv_get_prefix(
     keys_only boolean DEFAULT false,
     start_after text DEFAULT '',
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT key text,
     OUT value text,
     OUT create_revision bigint,
@@ -486,6 +533,7 @@ CREATE OR REPLACE FUNCTION pgraft.kv_count_range(
     start_key text,
     end_key text,
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT count bigint,
     OUT revision bigint)
 RETURNS record
@@ -496,6 +544,7 @@ AS 'pgraft', 'pgraft_kv_count_range_sql';
 CREATE OR REPLACE FUNCTION pgraft.kv_count_prefix(
     prefix text,
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT count bigint,
     OUT revision bigint)
 RETURNS record
@@ -813,10 +862,15 @@ REVOKE ALL ON FUNCTION pgraft.kv_list_keys() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get_stats() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get_entry(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_revision() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_count_range(text, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_count_prefix(text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_get(text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_exists(text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_list_keys(boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_get_entry(text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_revision(boolean) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pgraft.get_cluster_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_nodes() TO PUBLIC;
@@ -840,10 +894,15 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_stats() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_revision() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get(text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys(boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_revision(boolean) TO PUBLIC;
 
 -- The schema itself must be usable for any of the grants below to matter.
 -- CREATE EXTENSION creates it from the control file with no privileges for

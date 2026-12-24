@@ -130,6 +130,14 @@ extern PGDLLEXPORT unsigned long long pgraft_applied_index_from_go(void);
  */
 extern PGDLLEXPORT int pgraft_enqueue_snapshot_restore_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
 extern PGDLLEXPORT int pgraft_enqueue_snapshot_take_from_go(unsigned long long raft_index);
+
+/*
+ * Callbacks from the Go layer for consistent reads: note an entry that has
+ * nothing to apply to the store in order with the others, and ask how far
+ * the store has got through the raft log.
+ */
+extern PGDLLEXPORT int pgraft_enqueue_position_from_go(unsigned long long raft_index);
+extern PGDLLEXPORT unsigned long long pgraft_log_position_from_go(void);
 extern PGDLLEXPORT char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len);
 
 /*

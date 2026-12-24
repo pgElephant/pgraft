@@ -54,6 +54,15 @@ extern int pgraft_enqueue_snapshot_restore_from_go(unsigned long long raft_index
 extern int pgraft_enqueue_snapshot_take_from_go(unsigned long long raft_index);
 extern char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len);
 
+// Consistent reads (see readIndexer): note an entry that has nothing to apply
+// to the store in order with the committed entries, ask how far the store has
+// got through the raft log, and exchange read index requests and answers with
+// the backends (see pgraft_read.h).
+extern int pgraft_enqueue_position_from_go(unsigned long long raft_index);
+extern unsigned long long pgraft_log_position_from_go(void);
+extern unsigned long long pgraft_read_requested_from_go(void);
+extern void pgraft_read_served_from_go(unsigned long long served, unsigned long long read_index);
+
 typedef struct pgraft_go_cluster_member {
 	char   *name;
 	char   *peer_host;
@@ -99,6 +108,7 @@ typedef struct pgraft_go_config {
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -1241,6 +1251,7 @@ func pgraft_go_start() C.int {
 	runGoroutine(func() { tickLoop(node, ctx, stop) })
 	runGoroutine(func() { messageReceiver() })
 	runGoroutine(func() { connectionMonitor() })
+	runGoroutine(func() { readIndexes.run(node, ctx, stop, readsRequested, readsServed) })
 
 	atomic.StoreInt32(&running, 1)
 	logInfo("raft started: Ready processing and ticking every %v", currentRaftTiming().tick)
@@ -1884,6 +1895,9 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		// timeout steps down, so an isolated leader stops reporting itself
 		// as leader instead of doing so indefinitely.
 		CheckQuorum: true,
+		// A read index is confirmed by a majority each time.  The
+		// alternative relies on the leader's lease, and so on clocks.
+		ReadOnlyOption: raft.ReadOnlySafe,
 	}
 	setRaftTimingInForce(timing)
 	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
@@ -3280,9 +3294,21 @@ func processReady(rd raft.Ready) {
 		atomic.StoreUint64(&committedIndex, rd.HardState.Commit)
 	}
 
+	// Read indexes that raft has confirmed.  The entries of this Ready are
+	// in storage by now, which the check of the index needs.
+	for _, rs := range rd.ReadStates {
+		if readIndexUsable(raftStorage, rs.Index, status.Term) {
+			readIndexes.answered(rs)
+		}
+	}
+
 	// 4. Send outgoing messages.
 	debugLog("About to send %d messages...", len(rd.Messages))
 	for _, msg := range rd.Messages {
+		if withholdReadMessage(msg, raftConfig.ID, raftStorage) {
+			debugLog("not sending %s to node %d", msg.Type, msg.To)
+			continue
+		}
 		deliverMessage(msg)
 	}
 	if len(rd.Messages) > 0 {
@@ -3403,6 +3429,334 @@ func messageReceiver() {
 			debugLog("Processed incoming message from %d to %d (type=%s, term=%d)", msg.From, msg.To, msg.Type.String(), msg.Term)
 		}
 	}
+}
+
+// ============================================================================
+// CONSISTENT READS - raft's read index
+// ============================================================================
+//
+// A linearizable read needs two things: a read index, which is the leader's
+// commit index at a moment when a majority of the voters confirmed that it
+// was the leader, and a store that has applied the log up to that index.
+//
+// readIndexer obtains read indexes in rounds.  Everybody who asked before a
+// round began is answered by it, so the number of readers does not change the
+// number of messages.  SQL functions ask through shared memory (see
+// pgraft_read.h); Go code calls linearizableRead.
+//
+// raft gives no sign when a request comes to nothing: it drops one made while
+// no leader is known, and a request or its answer may be lost on the way, or
+// with the leader when that changes.  So a round repeats its request until it
+// is answered.  Whoever waits gives up when its own time is over, with an
+// error; there is no path that answers without a confirmed index.
+const (
+	// readRetryInterval is how long a request may go unanswered before it is
+	// made again.
+	readRetryInterval = 250 * time.Millisecond
+	// readLeaderPoll is how often to look for a leader while none is known.
+	readLeaderPoll = 50 * time.Millisecond
+
+	// How often to look for requests from SQL functions, which cannot wake a
+	// goroutine: often for a while after the last one, then less so.
+	readPollBusy  = time.Millisecond
+	readPollIdle  = 10 * time.Millisecond
+	readBusyAfter = time.Second
+
+	// storePollInterval is how often linearizableRead looks whether the
+	// store has reached the read index.
+	storePollInterval = 2 * time.Millisecond
+)
+
+var (
+	errReadNotConfirmed = errors.New("no leader confirmed the read in time")
+	errReadNotApplied   = errors.New("this node did not catch up with the read in time")
+)
+
+// readRound is one round, joined by the Go callers it will answer.
+type readRound struct {
+	done  chan struct{} // closed when index or err is set
+	index uint64
+	err   error
+}
+
+type readIndexer struct {
+	mu      sync.Mutex
+	next    *readRound // the round that has not begun yet, if anybody joined
+	stopped bool
+	id      []byte      // the request being made, or nil
+	answer  chan uint64 // receives its read index
+	wake    chan struct{}
+
+	// Used only by the goroutine in run.  A leader tells requests apart by
+	// their bytes alone, whichever node they come from, and an answer from
+	// before a restart may still be on its way.  So every request carries the
+	// node's ID, a number drawn at random when the process starts, and a
+	// sequence number.
+	prefix []byte
+	seq    uint64
+}
+
+func newReadIndexer() *readIndexer {
+	return &readIndexer{wake: make(chan struct{}, 1)}
+}
+
+var readIndexes = newReadIndexer()
+
+// readsRequested and readsServed connect the rounds to the backends.
+func readsRequested() uint64 {
+	return uint64(C.pgraft_read_requested_from_go())
+}
+
+func readsServed(ticket, index uint64) {
+	C.pgraft_read_served_from_go(C.ulonglong(ticket), C.ulonglong(index))
+}
+
+// storePosition is the index up to which the store reflects the raft log.
+func storePosition() uint64 {
+	return uint64(C.pgraft_log_position_from_go())
+}
+
+// linearizableRead waits until this node's store holds every write that was
+// committed anywhere in the cluster before the call.  A read of the store
+// that starts after it returns nil is linearizable.  It returns the read
+// index.  The wait ends with ctx, which should have a deadline.
+//
+// It works on any member that receives the log, and may be called from any
+// number of goroutines at once.
+func linearizableRead(ctx context.Context) (uint64, error) {
+	if _, ok := liveNode(); !ok {
+		return 0, errStopped
+	}
+	index, err := readIndexes.readIndex(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return index, waitForPosition(ctx, index, storePosition)
+}
+
+// waitForPosition waits until position has reached index.
+func waitForPosition(ctx context.Context, index uint64, position func() uint64) error {
+	if position() >= index {
+		return nil
+	}
+	ticker := time.NewTicker(storePollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %v", errReadNotApplied, ctx.Err())
+		case <-ticker.C:
+			if position() >= index {
+				return nil
+			}
+		}
+	}
+}
+
+// readIndex returns a read index obtained by a round that began after the
+// call.
+func (ri *readIndexer) readIndex(ctx context.Context) (uint64, error) {
+	ri.mu.Lock()
+	if ri.stopped {
+		ri.mu.Unlock()
+		return 0, errStopped
+	}
+	if ri.next == nil {
+		ri.next = &readRound{done: make(chan struct{})}
+	}
+	round := ri.next
+	ri.mu.Unlock()
+
+	select {
+	case ri.wake <- struct{}{}:
+	default:
+	}
+
+	select {
+	case <-round.done:
+		return round.index, round.err
+	case <-ctx.Done():
+		return 0, fmt.Errorf("%w: %v", errReadNotConfirmed, ctx.Err())
+	}
+}
+
+// run carries out the rounds until raft stops.  requested returns the number
+// of the last request made through shared memory, and served is told the last
+// number a round has answered, with its read index.
+func (ri *readIndexer) run(node raft.Node, ctx context.Context, stop <-chan struct{},
+	requested func() uint64, served func(ticket, index uint64)) {
+	defer ri.shutdown()
+
+	var lastServed uint64
+	var lastRound time.Time
+	timer := time.NewTimer(readPollIdle)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-ri.wake:
+		case <-timer.C:
+		}
+
+		// Those who have asked by now are answered by this round, and only
+		// they: its index may be older than what a later caller must see.
+		ticket := requested()
+		ri.mu.Lock()
+		round := ri.next
+		ri.next = nil
+		ri.mu.Unlock()
+
+		if ticket != lastServed || round != nil {
+			index, err := ri.obtain(node, ctx, stop)
+			if round != nil {
+				round.index, round.err = index, err
+				close(round.done)
+			}
+			if err != nil {
+				return
+			}
+			if ticket != lastServed {
+				served(ticket, index)
+				lastServed = ticket
+			}
+			lastRound = time.Now()
+		}
+
+		if time.Since(lastRound) < readBusyAfter {
+			timer.Reset(readPollBusy)
+		} else {
+			timer.Reset(readPollIdle)
+		}
+	}
+}
+
+// shutdown fails whoever is waiting for a round that will not take place.
+func (ri *readIndexer) shutdown() {
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	ri.stopped = true
+	if ri.next != nil {
+		ri.next.err = errStopped
+		close(ri.next.done)
+		ri.next = nil
+	}
+}
+
+// obtain gets one read index from raft, repeating the request until it is
+// answered.  Every repetition is the same request, so an answer to any of
+// them will do: each was made after the round began.  It fails only when
+// raft is stopped.
+func (ri *readIndexer) obtain(node raft.Node, ctx context.Context, stop <-chan struct{}) (uint64, error) {
+	id, answer, err := ri.begin(node.Status().ID)
+	if err != nil {
+		return 0, err
+	}
+	defer ri.end()
+
+	for {
+		wait := readLeaderPoll
+		if node.Status().Lead != raft.None {
+			wait = readRetryInterval
+			stepCtx, cancel := context.WithTimeout(ctx, readRetryInterval)
+			if err := node.ReadIndex(stepCtx, id); err != nil {
+				debugLog("read index request not accepted: %v", err)
+			}
+			cancel()
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case index := <-answer:
+			timer.Stop()
+			return index, nil
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, errStopped
+		case <-stop:
+			timer.Stop()
+			return 0, errStopped
+		}
+	}
+}
+
+// begin makes up the next request and starts listening for its answer.
+func (ri *readIndexer) begin(self uint64) ([]byte, <-chan uint64, error) {
+	if ri.prefix == nil {
+		prefix := make([]byte, 16)
+		binary.BigEndian.PutUint64(prefix, self)
+		if _, err := rand.Read(prefix[8:]); err != nil {
+			return nil, nil, fmt.Errorf("no random number for read requests: %w", err)
+		}
+		ri.prefix = prefix
+	}
+	ri.seq++
+	id := binary.BigEndian.AppendUint64(slices.Clone(ri.prefix), ri.seq)
+	answer := make(chan uint64, 1)
+
+	ri.mu.Lock()
+	ri.id, ri.answer = id, answer
+	ri.mu.Unlock()
+	return id, answer, nil
+}
+
+func (ri *readIndexer) end() {
+	ri.mu.Lock()
+	ri.id, ri.answer = nil, nil
+	ri.mu.Unlock()
+}
+
+// answered takes a read index from raft.  One that belongs to an earlier
+// request is ignored.  It never blocks: the Ready loop calls it.
+func (ri *readIndexer) answered(rs raft.ReadState) {
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	if ri.id == nil || !bytes.Equal(rs.RequestCtx, ri.id) {
+		return
+	}
+	select {
+	case ri.answer <- rs.Index:
+	default:
+	}
+}
+
+// readIndexUsable says whether a read index is safe to use, given the term
+// this node is in.
+//
+// A leader knows how far the log is committed only once it has committed an
+// entry of its own term.  raft waits for that, except when the leader is the
+// only voter: then it answers with whatever commit index it has.  That can be
+// too low just after the other voters were removed.  A read index from a
+// leader that has committed in its term is always that of an entry of that
+// term, so check that.  A follower may not have the entry yet, and then
+// relies on the leader's own check in withholdReadMessage.
+func readIndexUsable(st raft.Storage, index, term uint64) bool {
+	entryTerm, err := st.Term(index)
+	return err != nil || entryTerm == term
+}
+
+// withholdReadMessage says whether an outgoing message of the read index
+// protocol must not be sent.  Whoever waits for it repeats its request.
+//
+// An answer is withheld when its index is not safe to use.  So is another
+// node's request, which raft passes on when this node has stopped being the
+// leader: peers accept only messages that come from the node they are
+// connected to, and close the connection on any other.
+func withholdReadMessage(msg raftpb.Message, self uint64, st raft.Storage) bool {
+	switch msg.Type {
+	case raftpb.MsgReadIndex:
+		return msg.From != self
+	case raftpb.MsgReadIndexResp:
+		entryTerm, err := st.Term(msg.Index)
+		return err != nil || entryTerm != msg.Term
+	}
+	return false
 }
 
 // Return codes of the proposing entry points (pgraft_go_append_log,
@@ -3818,6 +4172,24 @@ func queueSnapshotRestore(snap raftpb.Snapshot, wait bool) bool {
 	}
 }
 
+// enqueuePosition tells the worker, through the apply queue, that the entry
+// at index has nothing to apply to the store, so that the store's position in
+// the log moves past it once everything before it has been applied.  Like
+// enqueueForApply it waits for room, and returns false only if the node is
+// shut down first.
+func enqueuePosition(index uint64) bool {
+	for int(C.pgraft_enqueue_position_from_go(C.ulonglong(index))) != applyEnqueued {
+		select {
+		case <-raftCtx.Done():
+			return false
+		case <-stopChan:
+			return false
+		case <-time.After(applyRetryDelay):
+		}
+	}
+	return true
+}
+
 // recoverAppliedIndex returns the highest Raft index the local state machine
 // has already applied, as recorded by the C layer.
 func recoverAppliedIndex() uint64 {
@@ -3836,6 +4208,9 @@ func applyEntry(entry raftpb.Entry) bool {
 	case raftpb.EntryNormal:
 		// Apply to PostgreSQL on ALL nodes (leader + followers)
 		if len(entry.Data) == 0 {
+			if !enqueuePosition(entry.Index) {
+				return false
+			}
 			atomic.StoreUint64(&appliedIndex, entry.Index)
 			return true
 		}
@@ -3857,21 +4232,24 @@ func applyEntry(entry raftpb.Entry) bool {
 		var cc raftpb.ConfChange
 		if err := cc.Unmarshal(entry.Data); err != nil {
 			logError("failed to unmarshal ConfChange: %v", err)
-			return true
+			return enqueuePosition(entry.Index)
 		}
 		applyConfChange(cc)
 		atomic.StoreUint64(&appliedIndex, entry.Index)
+		// Before the queue: the worker, which empties it, may be the waiter.
 		notifyWaiter(confWaiters, confWaitKey(cc.Type, cc.NodeID))
+		return enqueuePosition(entry.Index)
 
 	case raftpb.EntryConfChangeV2:
 		// Apply configuration change v2
 		var cc raftpb.ConfChangeV2
 		if err := cc.Unmarshal(entry.Data); err != nil {
 			logError("failed to unmarshal ConfChangeV2: %v", err)
-			return true
+			return enqueuePosition(entry.Index)
 		}
 		applyConfChangeV2(cc)
 		atomic.StoreUint64(&appliedIndex, entry.Index)
+		return enqueuePosition(entry.Index)
 	}
 	return true
 }

@@ -13,6 +13,7 @@
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_guc.h"
 #include "../include/pgraft_json.h"
+#include "../include/pgraft_read.h"
 
 /* Prototypes for PostgreSQL functions */
 
@@ -96,6 +97,19 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 }
 
 /*
+ * Carry out the "consistent" argument that the read functions take as an
+ * optional last one.  If it is given as true, wait until this node's store
+ * holds everything committed so far, or raise an ERROR; the caller then reads
+ * the store as it always does.
+ */
+static void
+consistent_read_if_asked(FunctionCallInfo fcinfo, int argno)
+{
+	if (PG_NARGS() > argno && !PG_ARGISNULL(argno) && PG_GETARG_BOOL(argno))
+		pgraft_wait_for_consistent_read();
+}
+
+/*
  * PUT operation - store a key/value pair
  * Usage: SELECT pgraft.kv_put('mykey', 'myvalue');
  */
@@ -160,6 +174,7 @@ pgraft_kv_put_sql(PG_FUNCTION_ARGS)
 /*
  * GET operation - retrieve value for a key
  * Usage: SELECT pgraft.kv_get('mykey');
+ *        SELECT pgraft.kv_get('mykey', consistent => true);
  */
 Datum
 pgraft_kv_get_sql(PG_FUNCTION_ARGS)
@@ -187,6 +202,8 @@ pgraft_kv_get_sql(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	}
 	
+	consistent_read_if_asked(fcinfo, 1);
+
 	/* Get the value */
 	value = pgraft_kv_get(key, &version);
 	
@@ -253,6 +270,7 @@ pgraft_kv_delete_sql(PG_FUNCTION_ARGS)
 /*
  * EXISTS operation - check if key exists
  * Usage: SELECT pgraft.kv_exists('mykey');
+ *        SELECT pgraft.kv_exists('mykey', consistent => true);
  */
 Datum
 pgraft_kv_exists_sql(PG_FUNCTION_ARGS)
@@ -279,6 +297,8 @@ pgraft_kv_exists_sql(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(false);
 	}
 	
+	consistent_read_if_asked(fcinfo, 1);
+
 	/* Check existence */
 	exists = pgraft_kv_exists(key);
 	
@@ -290,12 +310,15 @@ pgraft_kv_exists_sql(PG_FUNCTION_ARGS)
 /*
  * LIST_KEYS operation - list all keys as JSON array
  * Usage: SELECT pgraft.kv_list_keys();
+ *        SELECT pgraft.kv_list_keys(consistent => true);
  */
 Datum
 pgraft_kv_list_keys_sql(PG_FUNCTION_ARGS)
 {
 	elog(DEBUG1, "pgraft_kv: LIST_KEYS operation");
-	
+
+	consistent_read_if_asked(fcinfo, 0);
+
 	PG_RETURN_TEXT_P(cstring_to_text(pgraft_kv_list_keys()));
 }
 
@@ -585,6 +608,7 @@ pgraft_kv_txn_sql(PG_FUNCTION_ARGS)
 /*
  * GET ENTRY - read a key with its revisions
  * Usage: SELECT * FROM pgraft.kv_get_entry('mykey');
+ *        SELECT * FROM pgraft.kv_get_entry('mykey', consistent => true);
  *
  * Always returns one row.  revision is the store revision the read saw; the
  * other columns are NULL if the key does not exist.
@@ -605,6 +629,8 @@ pgraft_kv_get_entry_sql(PG_FUNCTION_ARGS)
 	memset(values, 0, sizeof(values));
 	memset(nulls, true, sizeof(nulls));
 
+	consistent_read_if_asked(fcinfo, 1);
+
 	if (pgraft_kv_get_entry(key, &item, &revision))
 	{
 		values[0] = CStringGetTextDatum(item.value);
@@ -622,10 +648,13 @@ pgraft_kv_get_entry_sql(PG_FUNCTION_ARGS)
 /*
  * REVISION - the store revision
  * Usage: SELECT pgraft.kv_revision();
+ *        SELECT pgraft.kv_revision(consistent => true);
  */
 Datum
 pgraft_kv_revision_sql(PG_FUNCTION_ARGS)
 {
+	consistent_read_if_asked(fcinfo, 0);
+
 	PG_RETURN_INT64(pgraft_kv_get_revision());
 }
 
@@ -699,7 +728,7 @@ read_range(const pgraft_kv_range_t *range,
 /*
  * Return the keys of a range as rows.  The arguments from argno on are those
  * kv_range() and kv_get_prefix() have in common: max_keys, keys_only,
- * start_after and at_revision.
+ * start_after, at_revision and consistent.
  */
 static Datum
 return_range(FunctionCallInfo fcinfo, pgraft_kv_range_t *range, int argno)
@@ -719,6 +748,7 @@ return_range(FunctionCallInfo fcinfo, pgraft_kv_range_t *range, int argno)
 
 	InitMaterializedSRF(fcinfo, 0);
 
+	consistent_read_if_asked(fcinfo, argno + 4);
 	read_range(range, &options, &result);
 
 	for (i = 0; i < result.nitems; i++)
@@ -761,10 +791,12 @@ return_range(FunctionCallInfo fcinfo, pgraft_kv_range_t *range, int argno)
 	return (Datum) 0;
 }
 
-/* Return (count, revision) for a range. */
+/*
+ * Return (count, revision) for a range.  The arguments from argno on are
+ * at_revision and consistent.
+ */
 static Datum
-return_count(FunctionCallInfo fcinfo, const pgraft_kv_range_t *range,
-			 int64 at_revision)
+return_count(FunctionCallInfo fcinfo, const pgraft_kv_range_t *range, int argno)
 {
 	pgraft_kv_range_options_t options;
 	pgraft_kv_range_result_t result;
@@ -777,7 +809,8 @@ return_count(FunctionCallInfo fcinfo, const pgraft_kv_range_t *range,
 
 	memset(&options, 0, sizeof(options));
 	options.count_only = true;
-	options.revision = at_revision;
+	options.revision = PG_GETARG_INT64(argno);
+	consistent_read_if_asked(fcinfo, argno + 1);
 	read_range(range, &options, &result);
 
 	values[0] = Int64GetDatum(result.count);
@@ -821,7 +854,7 @@ pgraft_kv_count_range_sql(PG_FUNCTION_ARGS)
 	pgraft_kv_range_t range;
 
 	set_key_range(&range, PG_GETARG_TEXT_PP(0), PG_GETARG_TEXT_PP(1));
-	return return_count(fcinfo, &range, PG_GETARG_INT64(2));
+	return return_count(fcinfo, &range, 2);
 }
 
 Datum
@@ -830,7 +863,7 @@ pgraft_kv_count_prefix_sql(PG_FUNCTION_ARGS)
 	pgraft_kv_range_t range;
 
 	set_prefix_range(&range, PG_GETARG_TEXT_PP(0));
-	return return_count(fcinfo, &range, PG_GETARG_INT64(1));
+	return return_count(fcinfo, &range, 1);
 }
 
 /*

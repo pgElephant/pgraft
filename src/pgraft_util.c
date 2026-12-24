@@ -663,6 +663,16 @@ pgraft_enqueue_snapshot_take(uint64 raft_index)
 }
 
 /*
+ * Queue the note that entry raft_index had nothing to apply to the store.
+ */
+int
+pgraft_enqueue_position(uint64 raft_index)
+{
+	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_POSITION,
+									 raft_index, NULL, 0, NULL);
+}
+
+/*
  * Offer a serialized snapshot to the Go layer.  Worker only.  An earlier
  * image the Go layer has not taken yet is superseded and freed.
  */

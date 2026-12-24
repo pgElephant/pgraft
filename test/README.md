@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go timing_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go timing_test.go read_index_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -39,6 +39,9 @@ log tail that `pgraft.max_log_entries` keeps behind a snapshot, the
 checks on the timing settings and the replacement of a running raft
 node by one with a new election timeout (which keeps its term, log and
 membership and waits the new timeout before it starts an election),
+consistent reads (how readers share a round, requests that get no
+answer, and read indexes on every member, a learner and an isolated
+leader included, of a raft cluster inside the test process),
 and TLS for the peer transport: mutual certificate authentication, refusal of a peer
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.
@@ -64,6 +67,7 @@ checks:
   store's size returning to what it was once the keys are deleted
 - ranges and prefixes: order, bounds, paging, counts, the revision a read
   reports, `pgraft.kv_delete_prefix()`, and ranges in a transaction
+- consistent reads, which on a single node agree with the plain ones
 - that the counters in `pgraft.stats` move with a write and return to
   zero on `pgraft.stats_reset()`
 
@@ -136,6 +140,11 @@ the learner checks, and checks:
   with the leader handing over first, the next failover takes as long as
   the new election timeout says, and a background worker that is
   terminated is restarted after `pgraft.worker_restart_delay`
+- consistent reads: on a follower that lags behind, a plain read returns
+  the old value and a consistent one the latest; they see the last write
+  on every node, also right after a membership change or a leadership
+  transfer with no write since; and on a leader cut off from the others
+  they fail, while plain reads still work
 
 It needs no running server, and the `openssl` command for the TLS
 certificates. The comment at the top of the script lists

@@ -233,6 +233,7 @@ SELECT * FROM pgraft.log_get_stats();              -- log statistics
 ```sql
 SELECT pgraft.kv_put('app/config', '{"timeout":30,"retries":3}');  -- leader only
 SELECT pgraft.kv_get('app/config');                                -- any node
+SELECT pgraft.kv_get('app/config', consistent => true);            -- any node, latest committed value
 SELECT pgraft.kv_list_keys();
 SELECT pgraft.kv_delete('app/config');                             -- leader only
 
@@ -378,7 +379,8 @@ See the [best-practices guide](https://pgelephant.github.io/pgraft/operations/be
 - **Key/value writes.** `pgraft.kv_put` and `pgraft.kv_delete` return
   `true` after the write is committed and applied on the leader. A
   `NULL` result means the operation was not confirmed within
-  `pgraft.write_timeout`; it can still be applied later. Follower reads may lag the leader.
+  `pgraft.write_timeout`; it can still be applied later. Follower reads may lag
+  the leader, unless they are made with `consistent => true`.
 - **Membership.** Node IDs come from each member's position in
   `pgraft.initial_cluster`; only append to it. Add or remove one member at a
   time.

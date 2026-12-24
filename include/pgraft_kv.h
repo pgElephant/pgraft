@@ -138,6 +138,13 @@ typedef struct pgraft_kv_store
 	pg_atomic_uint64 last_applied_atomic;
 
 	/*
+	 * Raft index of the last entry passed that had nothing to apply to the
+	 * store; see pgraft_kv_get_log_position().  Written by the background
+	 * worker only.
+	 */
+	pg_atomic_uint64 log_position;
+
+	/*
 	 * changes counts modifications of the store, saved_changes is its value
 	 * in the copy on disk; the store needs saving when they differ.
 	 */
@@ -456,6 +463,22 @@ int			pgraft_kv_delete_local(const char *key, int64_t raft_index);
  * what the Go layer configures raft's Applied from after a restart.
  */
 int64_t		pgraft_kv_get_last_applied_index(void);
+
+/*
+ * How far through the raft log the store is, counting every kind of entry.
+ *
+ * The applied index above moves only with entries for the store, so it stays
+ * behind when the log ends in a membership change or in the empty entry of a
+ * new leader.  The log position covers those too: when it is N, the store
+ * reflects every entry up to N.  The worker advances it past an entry that
+ * is not for the store when it reaches that entry in the apply queue, after
+ * everything before it.  It is not saved; after a restart it starts from the
+ * applied index, and raft delivers what follows again.
+ *
+ * Reading it is lock-free and safe on any thread.
+ */
+int64_t		pgraft_kv_get_log_position(void);
+void		pgraft_kv_advance_log_position(int64_t log_index);
 
 /*
  * Advance the applied index past an entry that was rejected rather than

@@ -72,6 +72,17 @@ SELECT (SELECT count(*) FROM pgraft.kv_range(NULL, 'b')) AS kv_range,
         0 |             0 | t              | t               | t
 (1 row)
 
+SELECT pgraft.kv_get(NULL, true) IS NULL AS kv_get_key,
+       pgraft.kv_get('k', NULL) IS NULL AS kv_get,
+       pgraft.kv_exists('k', NULL) IS NULL AS kv_exists,
+       pgraft.kv_list_keys(NULL) IS NULL AS kv_list_keys,
+       pgraft.kv_get_entry('k', NULL) IS NULL AS kv_get_entry,
+       pgraft.kv_revision(NULL) IS NULL AS kv_revision;
+ kv_get_key | kv_get | kv_exists | kv_list_keys | kv_get_entry | kv_revision 
+------------+--------+-----------+--------------+--------------+-------------
+ t          | t      | t         | t            | t            | t
+(1 row)
+
 -- A node ID out of range is refused before anything else is looked at.
 SELECT pgraft.transfer_leadership(0);
 ERROR:  pgraft: invalid node_id 0, must be at least 1

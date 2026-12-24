@@ -252,6 +252,10 @@ committed and applied before they return `NULL`. Any role can set it for
 its session or transaction, and `0` waits without limit. See
 [Waiting for a commit](sql-functions.md#waiting-for-a-commit).
 
+It also bounds the wait of a read with `consistent => true`, which raises
+an error when it expires. See
+[Consistent reads](sql-functions.md#consistent-reads).
+
 ## Logging
 
 | Parameter | Type | Default | Context |

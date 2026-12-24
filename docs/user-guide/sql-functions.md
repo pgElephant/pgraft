@@ -54,10 +54,15 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_get_stats()` | `PUBLIC` |
 | `pgraft.kv_get_entry(text)` | `PUBLIC` |
 | `pgraft.kv_revision()` | `PUBLIC` |
-| `pgraft.kv_range(text, text, bigint, boolean, text, bigint)` | `PUBLIC` |
-| `pgraft.kv_get_prefix(text, bigint, boolean, text, bigint)` | `PUBLIC` |
-| `pgraft.kv_count_range(text, text, bigint)` | `PUBLIC` |
-| `pgraft.kv_count_prefix(text, bigint)` | `PUBLIC` |
+| `pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean)` | `PUBLIC` |
+| `pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean)` | `PUBLIC` |
+| `pgraft.kv_count_range(text, text, bigint, boolean)` | `PUBLIC` |
+| `pgraft.kv_count_prefix(text, bigint, boolean)` | `PUBLIC` |
+| `pgraft.kv_get(text, boolean)` | `PUBLIC` |
+| `pgraft.kv_exists(text, boolean)` | `PUBLIC` |
+| `pgraft.kv_list_keys(boolean)` | `PUBLIC` |
+| `pgraft.kv_get_entry(text, boolean)` | `PUBLIC` |
+| `pgraft.kv_revision(boolean)` | `PUBLIC` |
 | `pgraft.init()` | superuser, or granted roles |
 | `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
 | `pgraft.remove_node(integer)` | superuser, or granted roles |
@@ -583,14 +588,19 @@ error and changes nothing. See
 
 ---
 
-### `pgraft.kv_get(key text)`
+### `pgraft.kv_get(key text [, consistent boolean])`
 Retrieve a value by key.
 
 ```sql
 SELECT pgraft.kv_get('config/setting');
+SELECT pgraft.kv_get('config/setting', consistent => true);
 ```
 
 **Returns:** `text` - Value or NULL if not found
+
+Without `consistent => true` the value is the one this node has applied,
+which on a follower can be out of date. See
+[Consistent reads](#consistent-reads).
 
 ---
 
@@ -646,7 +656,7 @@ applied. To learn the revision a write produced, make it with
 
 ---
 
-### `pgraft.kv_get_entry(key text)`
+### `pgraft.kv_get_entry(key text [, consistent boolean])`
 Read a key with its revisions.
 
 ```sql
@@ -668,12 +678,15 @@ SELECT * FROM pgraft.kv_get_entry('config/setting');
 
 The row is one state of the store: the key's columns and `revision` belong
 together. Like the other reads it shows what this node has applied, which
-on a follower can be a little behind the leader.
+on a follower can be a little behind the leader, unless it is called with
+`consistent => true`; see [Consistent reads](#consistent-reads).
 
 ---
 
-### `pgraft.kv_revision()`
-The store revision of this node.
+### `pgraft.kv_revision([consistent boolean])`
+The store revision of this node, or with `consistent => true` a revision
+that covers every write committed before the call; see
+[Consistent reads](#consistent-reads).
 
 ```sql
 SELECT pgraft.kv_revision();
@@ -712,6 +725,7 @@ Both functions take the same optional arguments:
 | `keys_only`   | `false` | Leave `value` `NULL`, for when only the keys are wanted |
 | `start_after` | `''`    | Skip every key up to and including this one |
 | `at_revision` | `0`     | Store revision to read at; `0` for the current one |
+| `consistent`  | `false` | See [Consistent reads](#consistent-reads) |
 
 **Returns:** one row for each key, in byte order.
 
@@ -753,10 +767,10 @@ A negative `max_keys` or `at_revision` is an error.
 
 ---
 
-### `pgraft.kv_count_range(start_key text, end_key text, at_revision bigint)`
-### `pgraft.kv_count_prefix(prefix text, at_revision bigint)`
+### `pgraft.kv_count_range(start_key text, end_key text, at_revision bigint, consistent boolean)`
+### `pgraft.kv_count_prefix(prefix text, at_revision bigint, consistent boolean)`
 Count the keys of a range or a prefix without reading them. `at_revision`
-is optional; the arguments are those of `pgraft.kv_range()` and
+and `consistent` are optional; the arguments are those of `pgraft.kv_range()` and
 `pgraft.kv_get_prefix()`.
 
 ```sql
@@ -972,8 +986,9 @@ either branch. See [Limits](../operations/limits.md#keyvalue-store).
 
 ---
 
-### `pgraft.kv_exists(key text)`
-Check if a key exists.
+### `pgraft.kv_exists(key text [, consistent boolean])`
+Check if a key exists, on this node or with `consistent => true` in the
+latest committed state; see [Consistent reads](#consistent-reads).
 
 ```sql
 SELECT pgraft.kv_exists('config/setting');
@@ -983,8 +998,10 @@ SELECT pgraft.kv_exists('config/setting');
 
 ---
 
-### `pgraft.kv_list_keys()`
-List all keys in the store.
+### `pgraft.kv_list_keys([consistent boolean])`
+List all keys in the store, as this node has it or with
+`consistent => true` in the latest committed state; see
+[Consistent reads](#consistent-reads).
 
 ```sql
 SELECT pgraft.kv_list_keys();
@@ -1041,6 +1058,59 @@ SELECT pgraft.kv_reset();
 
 !!! danger "Destructive Operation"
     This deletes all key-value data. Use with caution.
+
+---
+
+## Consistent Reads
+
+A read of the key/value store returns what the node it runs on has
+applied. It needs no other node and always answers, but a follower can be
+behind the leader, and a node cut off from the cluster does not notice
+that others have moved on.
+
+`pgraft.kv_get()`, `pgraft.kv_exists()`, `pgraft.kv_list_keys()`,
+`pgraft.kv_get_entry()` and `pgraft.kv_revision()` take an optional last
+argument, `consistent`. With `true`, the result includes every write that
+was committed anywhere in the cluster before the call:
+
+```sql
+SELECT pgraft.kv_get('config/setting', consistent => true);
+```
+
+The node asks the leader for a read index: the position up to which the
+log is committed, which the leader gives only after a majority of the
+voting members has confirmed that it still leads. The node then waits
+until it has applied the log up to that position, and reads its own store.
+Nothing is written to the raft log, and writes are not held up. It relies
+on messages, not on clocks.
+
+- **Where.** On any member: the leader, a follower or a learner. A learner
+  gets the same guarantee, though its own confirmation does not count
+  towards the majority. It also works in a read-only transaction.
+- **Errors.** If no leader confirms the read, or the node does not catch
+  up, within `pgraft.write_timeout` (10 seconds by default, `0` for no
+  limit), the function raises an error. It never falls back to a value
+  that may be out of date. While a new leader is being elected the read
+  keeps trying, so it succeeds if the election ends in time. A cancel
+  request or `statement_timeout` ends the wait too.
+- **Cost.** At least one message to the leader and from the leader to a
+  majority, and on a follower the wait for the log to be applied, which
+  can take around a tenth of a second while writes arrive. All reads that
+  are waiting on a node share the messages. A query that calls the
+  function for many rows waits for each of them; read once with
+  `consistent => true` and then use plain reads, which are at least as
+  recent on the same node.
+- **Ranges.** `kv_range()`, `kv_get_prefix()`, `kv_count_range()` and
+  `kv_count_prefix()` take the same argument and wait once for the whole
+  read.
+- **`NULL`.** With `consistent => NULL` the functions return `NULL`, or no
+  rows, as they do for a `NULL` key. `false` is the same as leaving it out.
+
+```text
+ERROR:  pgraft: consistent read failed: no leader confirmed it within 10000 ms
+DETAIL:  This node knows of no leader.
+HINT:  A read that is not consistent returns what this node has applied, which may be out of date.
+```
 
 ---
 
@@ -1356,6 +1426,9 @@ SELECT pgraft.kv_put('app/config', '{"timeout":30,"retries":3}');
 
 -- On any node: Retrieve configuration
 SELECT pgraft.kv_get('app/config');
+
+-- On any node: the latest committed value, or an error
+SELECT pgraft.kv_get('app/config', consistent => true);
 ```
 
 ### Monitor Replication
@@ -1385,7 +1458,7 @@ SELECT * FROM pgraft.log_get_stats();
 ## Best Practices
 
 1. **Leader-Only Operations**: Always check `pgraft.is_leader()` before calling functions that modify cluster state
-2. **Read Operations**: Can be performed on any node (leader or follower)
+2. **Read Operations**: Can be performed on any node (leader or follower); pass `consistent => true` where an old value would be wrong
 3. **Error Handling**: Wrap cluster operations in exception handlers
 4. **Monitoring**: Regularly check `pgraft.get_cluster_status()` and `pgraft.log_get_replication_status()`
 

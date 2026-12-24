@@ -510,7 +510,8 @@ pgraft_register_guc_variables(void)
 							"Maximum time a function waits for its change to be committed and applied",
 							"Applies to pgraft.kv_put(), pgraft.kv_delete(), pgraft.add_node() "
 							"and pgraft.remove_node().  When it expires the function returns NULL "
-							"and the change may still take effect.  Zero waits without limit.",
+							"and the change may still take effect.  Also bounds the wait of a "
+							"consistent read, which then fails.  Zero waits without limit.",
 							&pgraft_write_timeout,
 							10000,
 							0,

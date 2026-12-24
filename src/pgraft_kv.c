@@ -189,6 +189,7 @@ pgraft_kv_init_shared_memory(void)
 		g_kv_store->index = InvalidDsaPointer;
 		pg_atomic_init_u64(&g_kv_store->gets, 0);
 		pg_atomic_init_u64(&g_kv_store->last_applied_atomic, 0);
+		pg_atomic_init_u64(&g_kv_store->log_position, 0);
 		pg_atomic_init_u64(&g_kv_store->changes, 0);
 		pg_atomic_init_u64(&g_kv_store->saved_changes, 0);
 
@@ -578,6 +579,42 @@ pgraft_kv_get_last_applied_index(void)
 
 	/* Lock-free: may be called from a thread that cannot take an LWLock. */
 	return (int64_t) pg_atomic_read_u64(&store->last_applied_atomic);
+}
+
+/*
+ * How far through the raft log the store is, counting every kind of entry.
+ */
+int64_t
+pgraft_kv_get_log_position(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	uint64		applied;
+	uint64		position;
+
+	if (!store)
+		return 0;
+
+	applied = pg_atomic_read_u64(&store->last_applied_atomic);
+	position = pg_atomic_read_u64(&store->log_position);
+	return (int64_t) Max(applied, position);
+}
+
+/*
+ * Move the log position past an entry that is not for the store.  Worker
+ * only.  An entry raft delivers again does not move it back.
+ */
+void
+pgraft_kv_advance_log_position(int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	if (store &&
+		(uint64) log_index > pg_atomic_read_u64(&store->log_position))
+	{
+		/* Whoever sees the new position must see what was applied before. */
+		pg_write_barrier();
+		pg_atomic_write_u64(&store->log_position, (uint64) log_index);
+	}
 }
 
 /* Save the store to its usual location in pgraft.data_dir. */
@@ -1764,6 +1801,7 @@ pgraft_kv_reset(void)
 	store->deletes = 0;
 	pg_atomic_write_u64(&store->gets, 0);
 	pg_atomic_write_u64(&store->last_applied_atomic, 0);
+	pg_atomic_write_u64(&store->log_position, 0);
 	pg_atomic_fetch_add_u64(&store->changes, 1);
 	pgraft_kv_free_contents(old_index, old_entries);
 

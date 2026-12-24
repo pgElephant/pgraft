@@ -78,6 +78,12 @@
 #                        failover takes as long as the new election timeout
 #                        says; and a background worker that fails is
 #                        restarted after pgraft.worker_restart_delay
+#  19. consistent reads  a follower that lags returns the latest value to a
+#                        consistent read and an old one to a plain read; a
+#                        consistent read sees the last write on every node,
+#                        also right after a membership change or a transfer
+#                        of leadership; and on a leader cut off from the
+#                        others it fails instead of returning a value
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.  The TLS step needs the openssl command.
@@ -299,6 +305,12 @@ agreed_leader() {
     return 1
 }
 
+# kv_get_consistent NODE KEY [TIMEOUT]: a consistent read on NODE, waiting at
+# most TIMEOUT.
+kv_get_consistent() {
+    PGOPTIONS="-c pgraft.write_timeout=${3:-20s}" \
+        q "$1" "SELECT pgraft.kv_get('$2', consistent => true)"
+}
 # shellcheck disable=SC2329  # called through wait_for
 kv_is()    { [ "$(q "$1" "SELECT pgraft.kv_get('$2')")" = "$3" ]; }
 kv_count() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k WHERE k LIKE '$2%'"; }
@@ -960,6 +972,9 @@ fi
 r=$(q "$leader" "SELECT pgraft.kv_put('before_promote', 'yes')")
 [ "$r" = "t" ] && pass "kv_put with the voters back returned true" \
                || fail "kv_put with the voters back returned '$r'"
+r=$(kv_get_consistent 4 before_promote 2>&1)
+[ "$r" = "yes" ] && pass "a consistent read on the learner returns the last write" \
+                 || fail "a consistent read on the learner returned '$r'"
 wait_for 60 "before_promote on node4" kv_is 4 before_promote yes \
     && pass "the learner is up to date" || fail "the learner is not up to date"
 wait_for 60 "node4 to be promoted" promoted "$leader" 4 \
@@ -2063,6 +2078,148 @@ else
 fi
 leader=$(wait_node_leader 90 1 2 3) && pass "all three agree on node$leader at the end" \
     || fail "nodes disagree on the leader at the end"
+
+# ---------------------------------------------------------------------------
+log "19. consistent reads"
+
+# consistent_everywhere KEY VALUE WHEN: a consistent read of KEY returns
+# VALUE on all three nodes, without waiting for them to catch up first.
+consistent_everywhere() {
+    local n got
+    for n in 1 2 3; do
+        got=$(kv_get_consistent "$n" "$1" 2>&1)
+        [ "$got" = "$2" ] && pass "node$n: a consistent read returns the last write $3" \
+                          || fail "node$n: a consistent read $3 returned '$got', expected '$2'"
+    done
+}
+
+# shellcheck disable=SC2329  # called through wait_for
+read_is_waiting() {
+    [ "$(q "$1" "SELECT count(*) FROM pg_stat_activity
+                 WHERE application_name = 'pgraft_consistent_read'
+                   AND state = 'active' AND wait_event IS NOT NULL")" = 1 ]
+}
+
+if leader=$(wait_node_leader 90 1 2 3); then
+    pass "node$leader leads"
+else
+    fail "no leader agreed by all three nodes before the consistent reads"
+    exit 1
+fi
+lagging=$(others "$leader" | awk '{print $1}')
+
+# Every write is read back at once on every node.
+stale=0
+for i in $(seq 1 20); do
+    r=$(q "$leader" "SELECT pgraft.kv_put('cr_loop', 'v$i')")
+    [ "$r" = "t" ] || log "      write $i returned '$r'"
+    for n in 1 2 3; do
+        r=$(kv_get_consistent "$n" cr_loop 2>&1)
+        [ "$r" = "v$i" ] || { stale=$((stale + 1)); log "      node$n returned '$r' for v$i"; }
+    done
+done
+[ "$stale" = 0 ] && pass "60 consistent reads, each right after a write, returned that write" \
+                 || fail "$stale of 60 consistent reads did not return the last write"
+
+# A follower whose worker is stopped receives and applies nothing.
+r=$(q "$leader" "SELECT pgraft.kv_put('cr_lag', 'old')")
+wait_for 30 "cr_lag on node$lagging" kv_is "$lagging" cr_lag old \
+    || fail "node$lagging does not read cr_lag (kv_put returned '$r')"
+wpid=$(worker_pid "$lagging")
+if [ -n "$wpid" ] && kill -STOP "$wpid"; then
+    r=$(q "$leader" "SELECT pgraft.kv_put('cr_lag', 'new')")
+    [ "$r" = "t" ] && pass "a write commits without node$lagging" \
+                   || fail "kv_put without node$lagging returned '$r'"
+    r=$(q "$lagging" "SELECT pgraft.kv_get('cr_lag')")
+    [ "$r" = "old" ] && pass "a plain read on the lagging node$lagging returns the old value" \
+                     || fail "a plain read on the lagging node$lagging returned '$r'"
+    r=$(kv_get_consistent "$lagging" cr_lag 500ms 2>&1)
+    if grep -q "consistent read failed: no leader confirmed it within 500 ms" <<< "$r"; then
+        pass "a consistent read there fails while the node hears nothing"
+    else
+        fail "a consistent read on the lagging node$lagging returned '$r'"
+    fi
+
+    PGAPPNAME=pgraft_consistent_read kv_get_consistent "$lagging" cr_lag 60s \
+        > "$WORKDIR/consistent_read.out" 2>&1 &
+    reader=$!
+    wait_for 15 "the consistent read to wait" read_is_waiting "$lagging" \
+        && pass "a consistent read with more time waits" \
+        || fail "the consistent read did not wait"
+    kill -CONT "$wpid"
+    wait "$reader"
+    r=$(cat "$WORKDIR/consistent_read.out")
+    [ "$r" = "new" ] && pass "it returns the latest value once node$lagging catches up" \
+                     || fail "the waiting consistent read returned '$r', expected 'new'"
+else
+    fail "could not stop the pgraft worker of node$lagging (pid '$wpid')"
+fi
+
+# Many readers at once.
+readers=()
+rm -f "$WORKDIR"/consistent_many.*
+for i in $(seq 1 20); do
+    kv_get_consistent "$lagging" cr_lag > "$WORKDIR/consistent_many.$i" 2>&1 &
+    readers+=("$!")
+done
+wait "${readers[@]}"
+r=$(cat "$WORKDIR"/consistent_many.* | grep -cx new)
+[ "$r" = 20 ] && pass "20 consistent reads at once all return the latest value" \
+              || fail "$r of 20 consistent reads at once returned the latest value"
+
+# The last log entry is now a membership change and then, after a transfer,
+# the empty entry of a new term.  Neither touches the store, and no write
+# follows that would move its applied index.
+leader=$(wait_node_leader 60 1 2 3) || fail "no leader agreed by all three nodes"
+id4=$(member_id 4)
+r=$(q "$leader" "SELECT pgraft.add_learner($id4, '127.0.0.1', $(peerport 4))")
+[ "$r" = "t" ] || fail "add_learner($id4) returned '$r'"
+consistent_everywhere cr_lag new "after a membership change"
+r=$(q "$leader" "SELECT pgraft.remove_node($id4)")
+[ "$r" = "t" ] || fail "remove_node($id4) returned '$r'"
+r=$(q "$leader" "SELECT pgraft.transfer_leadership()")
+[ -n "$r" ] || fail "transfer_leadership() returned nothing"
+consistent_everywhere cr_lag new "after a transfer of leadership"
+
+# A leader cut off from both followers cannot know whether another one has
+# taken over, so it must not answer.
+if leader=$(wait_node_leader 60 1 2 3); then
+    stopped_workers=()
+    for n in $(others "$leader"); do
+        wpid=$(worker_pid "$n")
+        [ -n "$wpid" ] && kill -STOP "$wpid" && stopped_workers+=("$wpid")
+    done
+    [ "${#stopped_workers[@]}" = 2 ] || fail "could not stop the workers of both followers"
+    r=$(kv_get_consistent "$leader" cr_lag 2s 2>&1)
+    if grep -q "consistent read failed: no leader confirmed it within 2000 ms" <<< "$r"; then
+        pass "a consistent read on the isolated leader fails"
+    else
+        fail "a consistent read on the isolated leader returned '$r'"
+    fi
+    r=$(q "$leader" "SELECT pgraft.kv_get('cr_lag')")
+    [ "$r" = "new" ] && pass "a plain read on it still works" \
+                     || fail "a plain read on the isolated leader returned '$r'"
+    t0=$(date +%s)
+    r=$(PGOPTIONS="-c pgraft.write_timeout=0 -c statement_timeout=300ms" \
+        q "$leader" "SELECT pgraft.kv_exists('cr_lag', consistent => true)" 2>&1)
+    took=$(( $(date +%s) - t0 ))
+    if grep -q "canceling statement due to statement timeout" <<< "$r" && [ "$took" -le 5 ]; then
+        pass "a statement timeout ends the wait"
+    else
+        fail "a consistent read under statement_timeout (${took}s): $r"
+    fi
+    for wpid in ${stopped_workers[@]+"${stopped_workers[@]}"}; do
+        kill -CONT "$wpid"
+    done
+    if leader=$(wait_node_leader 90 1 2 3); then
+        pass "all three agree on node$leader afterwards"
+    else
+        fail "nodes disagree on the leader after the workers resumed"
+    fi
+    consistent_everywhere cr_lag new "once the nodes are connected again"
+else
+    fail "no leader agreed by all three nodes after the transfer"
+fi
 
 # ---------------------------------------------------------------------------
 log "shutting down"

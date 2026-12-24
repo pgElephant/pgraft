@@ -211,6 +211,33 @@ SELECT pgraft.kv_txn('{"failure": [{"op": "put", "key": "", "value": "v"}]}');
 SELECT pgraft.kv_exists('regress_rev/x') AS x_exists,
        pgraft.kv_revision() - :rev0 AS revision;
 
+--
+-- Consistent reads.  The only node of a cluster is always up to date, so
+-- here they return what the plain reads do.
+--
+SELECT pgraft.kv_put('regress_rev/a', 'latest') AS put;
+
+SELECT pgraft.kv_get('regress_rev/a', consistent => true) AS value,
+       pgraft.kv_get('regress_rev/none', consistent => true) IS NULL AS missing,
+       pgraft.kv_exists('regress_rev/a', consistent => true) AS a_exists,
+       pgraft.kv_exists('regress_rev/none', consistent => true) AS none_exists;
+
+SELECT pgraft.kv_list_keys(consistent => true) = pgraft.kv_list_keys() AS same_keys,
+       pgraft.kv_revision(consistent => true) = pgraft.kv_revision() AS same_revision,
+       e.value, e.version, e.revision - :rev0 AS revision
+  FROM pgraft.kv_get_entry('regress_rev/a', consistent => true) AS e;
+
+-- With false they are the plain reads.
+SELECT pgraft.kv_get('regress_rev/a', consistent => false) AS value,
+       pgraft.kv_exists('regress_rev/a', consistent => false) AS a_exists,
+       pgraft.kv_list_keys(consistent => false) = pgraft.kv_list_keys() AS same_keys;
+
+-- The range functions take it too.
+SELECT (SELECT value FROM pgraft.kv_range('regress_rev/a', 'regress_rev/b', consistent => true)) AS in_range,
+       (SELECT value FROM pgraft.kv_get_prefix('regress_rev/a', consistent => true)) AS with_prefix,
+       (SELECT count FROM pgraft.kv_count_range('regress_rev/a', 'regress_rev/b', consistent => true)) AS range_count,
+       (SELECT count FROM pgraft.kv_count_prefix('regress_rev/a', consistent => true)) AS prefix_count;
+
 SELECT bool_and(pgraft.kv_delete(k)) AS deleted
   FROM json_array_elements_text(pgraft.kv_list_keys()::json) AS k
  WHERE k LIKE 'regress\_rev/%';

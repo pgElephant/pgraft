@@ -8,6 +8,13 @@ SELECT p.oid::regprocedure::text AS public_function
    AND has_function_privilege('public', p.oid, 'EXECUTE')
  ORDER BY 1 COLLATE "C";
 
+-- The consistent reads are as public as the plain ones.
+SELECT count(*) AS consistent_reads,
+       bool_and(has_function_privilege('public', p.oid, 'EXECUTE')) AS public
+  FROM pg_proc p
+ WHERE p.pronamespace = 'pgraft'::regnamespace
+   AND 'consistent' = ANY (p.proargnames);
+
 SELECT c.relname AS not_public_view
   FROM pg_class c
  WHERE c.relnamespace = 'pgraft'::regnamespace AND c.relkind = 'v'

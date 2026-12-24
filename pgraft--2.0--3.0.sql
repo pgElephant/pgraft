@@ -352,6 +352,62 @@ REVOKE ALL ON FUNCTION pgraft.kv_revision() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_revision() TO PUBLIC;
 
+-- Consistent reads.
+--
+-- With consistent => true a read returns the latest committed state of the
+-- cluster, on whichever node it runs: it gets the leader's commit index,
+-- confirmed by a majority of the voting members, and waits until this node
+-- has applied the log up to it.  It raises an error if that cannot be done
+-- within pgraft.write_timeout.  With false these are the functions of the
+-- same name without the argument, which return what this node has applied.
+CREATE OR REPLACE FUNCTION pgraft.kv_get(key text, consistent boolean)
+RETURNS text
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_get_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_exists(key text, consistent boolean)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_exists_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_list_keys(consistent boolean)
+RETURNS text
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_list_keys_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_get_entry(
+    key text,
+    consistent boolean,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_get_entry_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_revision(consistent boolean)
+RETURNS bigint
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_revision_sql';
+
+REVOKE ALL ON FUNCTION pgraft.kv_get(text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_exists(text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_list_keys(boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_get_entry(text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_revision(boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get(text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys(boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_revision(boolean) TO PUBLIC;
+
 -- Range operations.
 --
 -- A range is every key from start_key up to, but not including, end_key, in
@@ -374,6 +430,7 @@ CREATE OR REPLACE FUNCTION pgraft.kv_range(
     keys_only boolean DEFAULT false,
     start_after text DEFAULT '',
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT key text,
     OUT value text,
     OUT create_revision bigint,
@@ -394,6 +451,7 @@ CREATE OR REPLACE FUNCTION pgraft.kv_get_prefix(
     keys_only boolean DEFAULT false,
     start_after text DEFAULT '',
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT key text,
     OUT value text,
     OUT create_revision bigint,
@@ -413,6 +471,7 @@ CREATE OR REPLACE FUNCTION pgraft.kv_count_range(
     start_key text,
     end_key text,
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT count bigint,
     OUT revision bigint)
 RETURNS record
@@ -423,6 +482,7 @@ AS 'pgraft', 'pgraft_kv_count_range_sql';
 CREATE OR REPLACE FUNCTION pgraft.kv_count_prefix(
     prefix text,
     at_revision bigint DEFAULT 0,
+    consistent boolean DEFAULT false,
     OUT count bigint,
     OUT revision bigint)
 RETURNS record
@@ -444,11 +504,11 @@ STRICT
 AS 'pgraft', 'pgraft_kv_delete_prefix_sql';
 
 REVOKE ALL ON FUNCTION pgraft.kv_delete_prefix(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_count_range(text, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.kv_count_prefix(text, bigint) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint) TO PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) TO PUBLIC;
