@@ -1,4 +1,4 @@
-# Lint, the Go tests, the regression, upgrade and cluster tests on every
+# Lint, the Go tests, the regression, upgrade, cluster and TAP tests on every
 # supported PostgreSQL, a macOS build, and one DEB and one RPM package built
 # and tested the way Release builds them all.
 
@@ -108,6 +108,7 @@ jobs:
           sudo apt-get install -q -y --no-install-recommends postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -q -y --no-install-recommends \
+            libipc-run-perl \
             libjson-c-dev \
             postgresql-${{ matrix.postgresql }} \
             postgresql-server-dev-${{ matrix.postgresql }}
@@ -135,6 +136,11 @@ jobs:
           WORKDIR: ${{ runner.temp }}/cluster
         run: test/cluster/run.sh
 
+      # Network partitions, crashes under load, loss of the majority, and
+      # settings that raft must refuse.
+      - name: TAP tests
+        run: make tapcheck PROVE_FLAGS="--timer -j 2"
+
       - name: Regression differences on failure
         if: failure()
         run: cat test/regression.diffs || true
@@ -142,6 +148,14 @@ jobs:
       - name: Cluster logs on failure
         if: failure()
         run: tail -n 200 "$RUNNER_TEMP"/cluster/node*.log || true
+
+      - name: TAP test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tap-logs-${{ matrix.postgresql }}
+          path: test/tmp_check/log
+          if-no-files-found: ignore
 
   macos:
     name: macOS (PostgreSQL 18)

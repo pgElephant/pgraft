@@ -38,6 +38,11 @@ maintained on the `V2_STABLE` branch.
   takes longer than `pgraft.write_timeout`, the read fails with an error
   instead of returning a value that may be out of date. Reads without the
   argument are unchanged (#79).
+- TAP tests, run with `make tapcheck`, for clusters under failure:
+  network partitions in one or both directions, crashes and membership
+  changes while clients write, concurrent conditional writes while
+  leadership moves, the loss of a majority, damaged raft log files, and
+  settings that raft must refuse.
 - The key/value store has revisions, conditional writes and
   transactions, with the meaning etcd gives them. The store has a
   revision that starts at 1 and grows by one with every write that

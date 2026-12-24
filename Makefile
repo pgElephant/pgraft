@@ -96,6 +96,24 @@ $(GO_RAFT_LIB): $(GO_SOURCES) src/go.mod src/go.sum include/pgraft_stats_go.h in
 # Dependencies
 $(OBJS): $(GO_RAFT_LIB)
 
+# TAP tests: clusters of servers that the tests in test/t start themselves,
+# from the installed pgraft.  PGXS has a prove_installcheck, but only when
+# PostgreSQL was built with --enable-tap-tests, so prove is run directly.
+#   PROVE_TESTS  the test files to run (default: all)
+#   PROVE_FLAGS  flags for prove, for example "--timer -j 4"
+#   EXTRA_CONF   file appended to every postgresql.conf, to load pgraft from a
+#                non-standard location
+# PERL5LIB is passed on as it is.
+TAP_DIR = $(CURDIR)/test/tmp_check
+
+tapcheck:
+	rm -rf '$(TAP_DIR)'
+	$(MKDIR_P) '$(TAP_DIR)/log'
+	PATH="$(bindir):$$PATH" PG_REGRESS='$(top_builddir)/src/test/regress/pg_regress' \
+		TESTDIR='$(CURDIR)/test' TESTDATADIR='$(TAP_DIR)' TESTLOGDIR='$(TAP_DIR)/log' \
+		$(or $(PROVE),prove) -I '$(top_srcdir)/src/test/perl' -I '$(CURDIR)/test/perl' \
+		$(PROVE_FLAGS) $(or $(PROVE_TESTS),test/t/*.pl)
+
 # Clean target - ensure it exists
 clean: clean-extra
 
@@ -103,6 +121,7 @@ clean-extra:
 	rm -f src/*.o
 	rm -f src/pgraft_go.dylib src/pgraft_go.so
 	rm -f src/pgraft_go.h
+	rm -rf test/tmp_check
 
 # Installation directory
 DESTDIR ?= 
@@ -127,4 +146,4 @@ uninstall: uninstall-go-lib
 uninstall-go-lib:
 	$(RM) '$(DESTDIR)$(pkglibdir)/$(notdir $(GO_RAFT_LIB))'
 
-.PHONY: clean clean-extra install install-go-lib uninstall-go-lib
+.PHONY: tapcheck clean clean-extra install install-go-lib uninstall-go-lib

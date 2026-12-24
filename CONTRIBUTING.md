@@ -89,7 +89,9 @@ All contributions must include appropriate tests:
 
 SQL regression tests are listed in the Makefile's `REGRESS` variable and
 run with `make installcheck` against a running server with pgraft
-preloaded. Changes to cluster behaviour also need testing on a real
+preloaded. Tests that need several nodes or a failure are TAP tests in
+`test/t`, run with `make tapcheck`; `test/README.md` says which kind of
+test belongs where. Changes to cluster behaviour also need testing on a real
 multi-node cluster; see docs/development/testing.md.
 
 ## Documentation
