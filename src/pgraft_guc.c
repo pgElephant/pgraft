@@ -702,6 +702,7 @@ pgraft_validate_configuration(void)
 			char	   *equals_pos;
 			char	   *name_part;
 			char	   *url_part;
+			char	   *written;
 			
 			/* Trim whitespace */
 			while (*member_str && isspace((unsigned char) *member_str))
@@ -713,36 +714,37 @@ pgraft_validate_configuration(void)
 				continue;
 			}
 			
+			/* The member is taken apart below; messages show it as written. */
+			written = pstrdup(member_str);
+
 			/* Find the '=' separator */
 			equals_pos = strchr(member_str, '=');
 			if (!equals_pos)
-			{
-				pfree(cluster_str);
-				elog(ERROR, "pgraft: invalid member format in initial_cluster: %s (expected name=url)", member_str);
-			}
+				elog(ERROR, "pgraft: invalid member \"%s\" in pgraft.initial_cluster (expected name=url)",
+					 written);
 			
 			/* Split name and URL */
 			*equals_pos = '\0';
 			name_part = member_str;
 			url_part = equals_pos + 1;
+			while (*url_part && isspace((unsigned char) *url_part))
+				url_part++;
 			
 			/* Take an explicit member ID off the name; reports a bad one */
 			(void) pgraft_split_member_id(name_part);
 
 			/* Validate name */
 			if (strlen(name_part) == 0)
-			{
-				pfree(cluster_str);
-				elog(ERROR, "pgraft: empty member name in initial_cluster");
-			}
+				elog(ERROR, "pgraft: invalid member \"%s\" in pgraft.initial_cluster (empty member name)",
+					 written);
 			
 			/* Validate URL format */
-			if (!strstr(url_part, "http://") && !strstr(url_part, "https://"))
-			{
-				pfree(cluster_str);
-				elog(ERROR, "pgraft: invalid peer URL format: %s (must start with http:// or https://)", url_part);
-			}
+			if (strncmp(url_part, "http://", 7) != 0 &&
+				strncmp(url_part, "https://", 8) != 0)
+				elog(ERROR, "pgraft: invalid member \"%s\" in pgraft.initial_cluster (the URL must start with http:// or https://)",
+					 written);
 			
+			pfree(written);
 			member_count++;
 			elog(DEBUG2, "pgraft: validated cluster member: %s -> %s", name_part, url_part);
 			member_str = strtok_r(NULL, ",", &saveptr);
@@ -1085,11 +1087,8 @@ pgraft_parse_initial_cluster(const char *cluster_str, pgraft_cluster_member_t **
 		/* Find the '=' separator */
 		equals_pos = strchr(member_token, '=');
 		if (!equals_pos)
-		{
-			elog(ERROR, "pgraft: invalid member format in initial_cluster: %s (expected name=url)", member_token);
-			pfree(str_copy);
-			return;
-		}
+			elog(ERROR, "pgraft: invalid member \"%s\" in pgraft.initial_cluster (expected name=url)",
+				 member_token);
 		
 		/* Split name and URL */
 		*equals_pos = '\0';

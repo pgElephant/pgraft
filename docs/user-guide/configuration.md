@@ -592,7 +592,14 @@ fails to start, with a message in the server log, if:
   be read, is not valid or, for the password file, is accessible to
   others;
 - `pgraft.force_new_cluster` is on and another member still answers at
-  its peer address, or this node has no raft state to recover from.
+  its peer address, or this node has no raft state to recover from;
+- the address in `pgraft.listen_peer_urls` cannot be listened on, for
+  example because another program uses the port.
+
+PostgreSQL restarts the worker after `pgraft.worker_restart_delay`, and it
+checks everything again, so a port that becomes free is picked up without
+help. Until then `pgraft.get_worker_state()` does not return `RUNNING`, and
+the message is repeated in the server log.
 
 ## Example
 

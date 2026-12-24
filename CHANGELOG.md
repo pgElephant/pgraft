@@ -226,6 +226,14 @@ maintained on the `V2_STABLE` branch.
   change made while an earlier one is still waiting to be committed now
   fails at once and says so, where it used to wait until its timeout
   (#100).
+- The errors for a member of `pgraft.initial_cluster` without `=` or with a
+  URL that lacks a scheme or a port show the member as it is written and
+  name the setting. Some were built from memory that had been freed (#104).
+- If the address in `pgraft.listen_peer_urls` cannot be listened on, for
+  example because another program uses the port, raft does not start and
+  the error names the address; the background worker tries again when it is
+  restarted. The node used to run without hearing from its peers, with only
+  a warning in the log (#104).
 - A damaged record length in the raft log is reported, and raft does not
   start. A length that ran past the end of the file was taken for a record
   that a crash had left incomplete, so everything from there on was cut
