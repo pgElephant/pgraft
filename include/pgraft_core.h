@@ -260,6 +260,23 @@ void		pgraft_mark_command_applied(const char *client_id);
 void		pgraft_mark_command_rejected(const char *client_id, const char *reason);
 
 /*
+ * Wait for a queued command to be applied or to fail, bounded by
+ * pgraft.write_timeout and ended by a cancel request.  Functions that wait
+ * for a commit must use this rather than a loop of their own.
+ * Implemented in pgraft_core.c.
+ */
+typedef enum
+{
+	PGRAFT_WAIT_APPLIED,		/* committed and applied on this node */
+	PGRAFT_WAIT_FAILED,			/* failed; cmd->error_message says why */
+	PGRAFT_WAIT_TIMED_OUT		/* no outcome within pgraft.write_timeout */
+} pgraft_wait_result;
+
+pgraft_wait_result pgraft_wait_for_command(const char *client_id,
+										   uint32 wait_event_info,
+										   pgraft_command_t *cmd);
+
+/*
  * Largest payload the apply ring can carry: the slot's data buffer less room
  * for the NUL terminator.  The Go layer refuses to propose anything larger.
  */

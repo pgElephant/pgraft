@@ -129,6 +129,7 @@ extern char	   *pgraft_guc_go_library_path;
 extern int		pgraft_max_log_entries;
 extern int		pgraft_batch_size;
 extern int		pgraft_max_batch_delay;
+extern int		pgraft_write_timeout;
 
 /* GUC functions */
 void		pgraft_guc_init(void);

@@ -10,15 +10,18 @@
 
 #include "postgres.h"
 #include "miscadmin.h"
+#include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "utils/elog.h"
+#include "utils/timestamp.h"
 
 #include <string.h>
 
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_go.h"
+#include "../include/pgraft_guc.h"
 
 /*
  * Cluster state in shared memory.  Established once by
@@ -551,6 +554,97 @@ pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)
 	SpinLockRelease(&state->mutex);
 
 	return found >= 0;
+}
+
+/* How often a waiting backend looks at its command's status. */
+#define PGRAFT_COMMAND_WAIT_POLL_MS	10
+
+/*
+ * Added to any error raised while waiting, a cancel in particular: the
+ * command stays queued, so say where its outcome can be found.
+ */
+static void
+pgraft_command_wait_error_context(void *arg)
+{
+	errcontext("waiting for pgraft command with client_id \"%s\"; "
+			   "it may still take effect, see pgraft.command_status",
+			   (const char *) arg);
+}
+
+/*
+ * Wait for the command queued under client_id to be applied or to fail,
+ * for at most pgraft.write_timeout milliseconds (zero: no limit).  Every
+ * function that waits for a commit comes through here, so they all honour
+ * the setting and a cancel request the same way.
+ *
+ * A cancel, a statement timeout or a termination request ends the wait with
+ * the usual error.  The command is not withdrawn in that case, nor after a
+ * timeout.  *cmd receives the command as last seen, if it was found.
+ */
+pgraft_wait_result
+pgraft_wait_for_command(const char *client_id, uint32 wait_event_info,
+						pgraft_command_t *cmd)
+{
+	ErrorContextCallback errcallback;
+	int			timeout_ms = pgraft_write_timeout;
+	TimestampTz deadline = 0;
+	pgraft_wait_result result;
+
+	if (timeout_ms > 0)
+		deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+											   timeout_ms);
+
+	errcallback.callback = pgraft_command_wait_error_context;
+	errcallback.arg = unconstify(char *, client_id);
+	errcallback.previous = error_context_stack;
+	error_context_stack = &errcallback;
+
+	for (;;)
+	{
+		long		sleep_ms = PGRAFT_COMMAND_WAIT_POLL_MS;
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (pgraft_find_command_by_client_id(client_id, cmd))
+		{
+			if (cmd->status == COMMAND_STATUS_APPLIED)
+			{
+				result = PGRAFT_WAIT_APPLIED;
+				break;
+			}
+			if (cmd->status == COMMAND_STATUS_FAILED)
+			{
+				result = PGRAFT_WAIT_FAILED;
+				break;
+			}
+		}
+
+		if (timeout_ms > 0)
+		{
+			TimestampTz now = GetCurrentTimestamp();
+			long		left_ms;
+
+			if (now >= deadline)
+			{
+				result = PGRAFT_WAIT_TIMED_OUT;
+				break;
+			}
+			/* Round up, so the last sleep does not turn into a busy loop. */
+			left_ms = (long) ((deadline - now + 999) / 1000);
+			sleep_ms = Min(sleep_ms, left_ms);
+		}
+
+		/* A cancel or termination request sets the latch. */
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 sleep_ms,
+						 wait_event_info);
+		ResetLatch(MyLatch);
+	}
+
+	error_context_stack = errcallback.previous;
+
+	return result;
 }
 
 /*

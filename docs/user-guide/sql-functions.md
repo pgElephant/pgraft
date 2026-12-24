@@ -144,8 +144,9 @@ SELECT pgraft.add_node(4, '192.168.1.104', 7001);
 
 **Returns:** `boolean` - `true` once the change has been applied, `false`
 if it failed (a warning gives the reason), or `NULL` if no outcome was
-reported within 30 seconds; the change may still take effect, and
-`pgraft.command_status` shows it. Adding a node that is already a member
+reported within `pgraft.write_timeout`; the change may still take effect,
+and `pgraft.command_status` shows it. See
+[Waiting for a commit](#waiting-for-a-commit). Adding a node that is already a member
 returns `true`, so the call can be retried.
 
 The new member must be started with `pgraft.initial_cluster_state =
@@ -168,7 +169,7 @@ SELECT pgraft.remove_node(3);
 member returns `true`.
 
 !!! warning "Leader Only"
-    Must be called on the leader node. Like `add_node`, it waits until the change has been applied.
+    Must be called on the leader node. Like `add_node`, it waits until the change has been applied, for at most `pgraft.write_timeout`.
 
 ---
 
@@ -437,9 +438,9 @@ SELECT pgraft.kv_put('config/setting', 'value123');
 
 **Returns:** `true` when the operation has been committed and applied on the
 leader, `false` on a known rejection, or SQL `NULL` when pgraft has not
-confirmed the operation within ten seconds. A timed-out operation can still
-be applied; use the client ID shown in the warning to check
-`pgraft.command_status`.
+confirmed the operation within `pgraft.write_timeout`. A timed-out operation
+can still be applied; use the client ID shown in the warning to check
+`pgraft.command_status`. See [Waiting for a commit](#waiting-for-a-commit).
 
 !!! note "Leader Only"
     Must be called on the leader node.
@@ -538,6 +539,41 @@ SELECT pgraft.kv_reset();
 
 !!! danger "Destructive Operation"
     This deletes all key-value data. Use with caution.
+
+---
+
+## Waiting for a Commit
+
+`pgraft.kv_put()`, `pgraft.kv_delete()`, `pgraft.add_node()` and
+`pgraft.remove_node()` hand their change to the background worker and wait
+until it has been committed and applied on the leader. The wait is the
+same for all of them:
+
+- **Timeout.** `pgraft.write_timeout` is the longest the function waits,
+  in milliseconds. The default is `10000`, any role can change it, and `0`
+  waits without limit. When it expires the function returns `NULL` with a
+  warning that names the command's client ID.
+- **Cancel.** `pg_cancel_backend()`, `statement_timeout`, Ctrl-C in `psql`
+  and `pg_terminate_backend()` end the wait at once with the usual error.
+  The `CONTEXT` line of the error names the client ID.
+
+Neither a timeout nor a cancel withdraws the change: it stays queued and
+may still be committed. Look it up before retrying:
+
+```sql
+SET pgraft.write_timeout = '2s';
+SELECT pgraft.kv_put('config/setting', 'value123');
+-- WARNING:  pgraft_kv: operation on key "config/setting" was not confirmed within 2000 ms
+-- HINT:  Check pgraft.command_status for client_id "pg_12345_7".
+
+SELECT status, error_message
+  FROM pgraft.command_status
+ WHERE client_id = 'pg_12345_7';
+```
+
+A status of `applied` means the change took effect and `failed` that it
+did not. `pgraft.command_status` keeps only the most recent commands of
+the node the function was called on, and is emptied by a restart.
 
 ---
 

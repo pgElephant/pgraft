@@ -338,15 +338,6 @@ pgraft_init_guc(PG_FUNCTION_ARGS)
 	return pgraft_init(fcinfo);
 }
 
-/*
- * How long add_node() and remove_node() wait for the background worker to
- * report the outcome.  The worker itself gives up on a configuration change
- * after about fifteen seconds, so this leaves room for the change to be
- * picked up from the queue as well.
- */
-#define PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS	30000
-#define PGRAFT_MEMBERSHIP_WAIT_POLL_MS		50
-
 typedef enum
 {
 	MEMBERSHIP_APPLIED,
@@ -366,7 +357,6 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 	static uint64 call_counter = 0;
 	char		client_id[64];
 	pgraft_command_t cmd;
-	TimestampTz deadline;
 
 	if (!pgraft_core_is_leader())
 	{
@@ -389,42 +379,28 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 				 errmsg("pgraft: could not queue the membership change"),
 				 errhint("The command queue is full; try again later.")));
 
-	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
-										   PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS);
-	for (;;)
+	switch (pgraft_wait_for_command(client_id,
+									pgraft_wait_event_membership_change(),
+									&cmd))
 	{
-		CHECK_FOR_INTERRUPTS();
-
-		if (pgraft_find_command_by_client_id(client_id, &cmd))
-		{
-			if (cmd.status == COMMAND_STATUS_APPLIED)
-				return MEMBERSHIP_APPLIED;
-			if (cmd.status == COMMAND_STATUS_FAILED)
-			{
-				ereport(WARNING,
-						(errmsg("pgraft: %s", cmd.error_message),
-						 errhint("See the server log for the reason.")));
-				return MEMBERSHIP_FAILED;
-			}
-		}
-
-		if (GetCurrentTimestamp() >= deadline)
-		{
+		case PGRAFT_WAIT_APPLIED:
+			return MEMBERSHIP_APPLIED;
+		case PGRAFT_WAIT_FAILED:
 			ereport(WARNING,
-					(errmsg("pgraft: membership change for node %d was not confirmed within %d ms",
-							node_id, PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS),
-					 errdetail("It may still take effect later."),
-					 errhint("Check pgraft.command_status for client_id \"%s\".",
-							 client_id)));
-			return MEMBERSHIP_UNKNOWN;
-		}
-
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 PGRAFT_MEMBERSHIP_WAIT_POLL_MS,
-						 pgraft_wait_event_membership_change());
-		ResetLatch(MyLatch);
+					(errmsg("pgraft: %s", cmd.error_message),
+					 errhint("See the server log for the reason.")));
+			return MEMBERSHIP_FAILED;
+		case PGRAFT_WAIT_TIMED_OUT:
+			break;
 	}
+
+	ereport(WARNING,
+			(errmsg("pgraft: membership change for node %d was not confirmed within %d ms",
+					node_id, pgraft_write_timeout),
+			 errdetail("It may still take effect later."),
+			 errhint("Check pgraft.command_status for client_id \"%s\".",
+					 client_id)));
+	return MEMBERSHIP_UNKNOWN;
 }
 
 /*
@@ -1300,7 +1276,10 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 		else
 			nulls[5] = true;
 
-		if (is_kv && cmd->kv_client_id[0] != '\0')
+		/* Membership changes carry one too; a caller looks them up by it. */
+		if ((is_kv || cmd->type == COMMAND_ADD_NODE ||
+			 cmd->type == COMMAND_REMOVE_NODE) &&
+			cmd->kv_client_id[0] != '\0')
 			values[6] = CStringGetTextDatum(cmd->kv_client_id);
 		else
 			nulls[6] = true;

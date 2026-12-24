@@ -205,7 +205,8 @@ AS 'pgraft', 'pgraft_get_queue_status';
 -- Commands waiting in the worker's queue (queued = true) and the commands it
 -- processed most recently, with their outcome.  status is one of pending,
 -- processing, proposed (handed to raft), applied (committed and applied on
--- this node) or failed.  key and client_id are set for kv_put and kv_delete.
+-- this node) or failed.  key is set for kv_put and kv_delete, client_id for
+-- those and for add_node and remove_node.
 CREATE OR REPLACE FUNCTION pgraft.get_command_status()
 RETURNS TABLE(
     command_id bigint,
@@ -249,7 +250,7 @@ AS 'pgraft', 'pgraft_get_apply_queue_stats';
 -- PUT operation - store a key/value pair, replicated through raft.  Waits
 -- for the write to be committed and applied on this node: returns true once
 -- it has been, false if it failed, and NULL (with a WARNING) if it was not
--- confirmed within 10 seconds; see pgraft.command_status.
+-- confirmed within pgraft.write_timeout; see pgraft.command_status.
 CREATE OR REPLACE FUNCTION pgraft.kv_put(key text, value text)
 RETURNS boolean
 LANGUAGE C

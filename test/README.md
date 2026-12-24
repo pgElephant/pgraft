@@ -44,6 +44,7 @@ checks:
   NULL input
 - privileges: what `PUBLIC` may call and read, and what it may not
 - that every view can be selected
+- that `pgraft.write_timeout` can be set by any role
 
 ```bash
 test/single-node.sh
@@ -75,6 +76,8 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - catch-up from a snapshot
 - `remove_node` and `add_node` with a node rejoining as `existing`
 - rejection of a peer with the wrong `pgraft.initial_cluster_token`
+- `pgraft.write_timeout`, and a statement timeout and
+  `pg_cancel_backend()` ending a wait for a commit
 
 It needs no running server. The comment at the top of the script lists
 its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.

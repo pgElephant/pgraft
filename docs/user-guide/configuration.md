@@ -153,6 +153,13 @@ that does. Leave them out of the configuration.
 | `pgraft.max_log_entries` | integer | `10000` (range 100 to 1000000) | sighup |
 | `pgraft.batch_size` | integer | `100` (range 1 to 10000) | sighup |
 | `pgraft.max_batch_delay` | integer (ms) | `10` (range 1 to 1000) | sighup |
+| `pgraft.write_timeout` | integer (ms) | `10000` (0 or more) | user |
+
+`pgraft.write_timeout` is how long `pgraft.kv_put()`, `pgraft.kv_delete()`,
+`pgraft.add_node()` and `pgraft.remove_node()` wait for their change to be
+committed and applied before they return `NULL`. Any role can set it for
+its session or transaction, and `0` waits without limit. See
+[Waiting for a commit](sql-functions.md#waiting-for-a-commit).
 
 pgraft writes its messages to the PostgreSQL server log. Use the
 server's own logging settings (`log_min_messages` and so on) to control

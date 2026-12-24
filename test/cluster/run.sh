@@ -16,6 +16,9 @@
 #   6. membership        remove_node and add_node, with the node rejoining
 #                        with pgraft.initial_cluster_state = 'existing'
 #   7. peer auth         a node with the wrong cluster token is rejected
+#   8. commit waits      pgraft.write_timeout bounds the wait of kv_put and
+#                        add_node, and a statement timeout or
+#                        pg_cancel_backend() ends it with an error
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -336,6 +339,111 @@ l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
     && pass "node$leader is still the leader" || fail "leadership changed to '$l'"
 [ "$(q "$leader" "SELECT pgraft.get_term()")" = "$term_before" ] \
     && pass "term unchanged" || fail "term changed"
+
+# ---------------------------------------------------------------------------
+log "8. commit waits"
+# With the leader's worker stopped, commands are queued but never proposed,
+# so every wait below can only end through the timeout or a cancel.  The
+# other nodes may elect a new leader meanwhile; that is settled at the end.
+waiter=$leader
+member=$(others "$waiter" | awk '{print $1}')
+wpid=$(q "$waiter" "SELECT pid FROM pg_stat_activity WHERE backend_type = 'pgraft'")
+# client_id_in TEXT: the client id a warning or error context names.
+client_id_in() { grep -o 'client_id "[^"]*"' <<< "$1" | head -n 1 | cut -d'"' -f2; }
+# shellcheck disable=SC2329  # called through wait_for
+in_command_status() {
+    [ "$(q "$waiter" "SELECT count(*) FROM pgraft.command_status WHERE client_id = '$1'")" = 1 ]
+}
+# shellcheck disable=SC2329  # called through wait_for
+is_waiting() {
+    [ "$(q "$waiter" "SELECT count(*) FROM pg_stat_activity
+                      WHERE application_name = 'pgraft_wait_cancel'
+                        AND wait_event IS NOT NULL
+                        AND query LIKE '%wait_cancelled%'")" = 1 ]
+}
+if [ -n "$wpid" ] && kill -STOP "$wpid"; then
+    t0=$(date +%s)
+    out=$(PGOPTIONS="-c pgraft.write_timeout=300ms" \
+          q "$waiter" "SELECT coalesce(pgraft.kv_put('wait_short', 'x')::text, 'null')" 2>&1)
+    took=$(( $(date +%s) - t0 ))
+    cid_put=$(client_id_in "$out")
+    if grep -q "was not confirmed within 300 ms" <<< "$out" \
+            && grep -q "^null$" <<< "$out" && [ "$took" -le 5 ] && [ -n "$cid_put" ]; then
+        pass "kv_put gave up after pgraft.write_timeout and returned NULL"
+    else
+        fail "kv_put with a short pgraft.write_timeout (${took}s): $out"
+    fi
+
+    # Adding a node that is already a member changes nothing if it is
+    # carried out later.
+    out=$(PGOPTIONS="-c pgraft.write_timeout=300ms" \
+          q "$waiter" "SELECT coalesce(pgraft.add_node($member, '127.0.0.1', $(peerport "$member"))::text, 'null')" 2>&1)
+    cid_add=$(client_id_in "$out")
+    if grep -q "was not confirmed within 300 ms" <<< "$out" && grep -q "^null$" <<< "$out" \
+            && [ -n "$cid_add" ]; then
+        pass "add_node gave up after pgraft.write_timeout and returned NULL"
+    else
+        fail "add_node with a short pgraft.write_timeout: $out"
+    fi
+
+    t0=$(date +%s)
+    out=$(PGOPTIONS="-c pgraft.write_timeout=0 -c statement_timeout=300ms" \
+          q "$waiter" "SELECT pgraft.kv_put('wait_statement_timeout', 'x')" 2>&1)
+    took=$(( $(date +%s) - t0 ))
+    cid_st=$(client_id_in "$out")
+    if grep -q "canceling statement due to statement timeout" <<< "$out" \
+            && grep -q "pgraft.command_status" <<< "$out" \
+            && [ "$took" -le 5 ] && [ -n "$cid_st" ]; then
+        pass "a statement timeout ended the wait and the error names the command"
+    else
+        fail "kv_put under statement_timeout (${took}s): $out"
+    fi
+
+    PGAPPNAME=pgraft_wait_cancel PGOPTIONS="-c pgraft.write_timeout=0" \
+        q "$waiter" "SELECT pgraft.kv_put('wait_cancelled', 'x')" \
+        > "$WORKDIR/wait_cancel.out" 2>&1 &
+    cancel_job=$!
+    if wait_for 15 "the backend to wait for its command" is_waiting; then
+        t0=$(date +%s)
+        q "$waiter" "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+                     WHERE application_name = 'pgraft_wait_cancel'" >/dev/null
+        wait "$cancel_job"
+        took=$(( $(date +%s) - t0 ))
+        out=$(cat "$WORKDIR/wait_cancel.out")
+        cid_cancel=$(client_id_in "$out")
+        if grep -q "canceling statement due to user request" <<< "$out" \
+                && grep -q "pgraft.command_status" <<< "$out" \
+                && [ "$took" -le 5 ] && [ -n "$cid_cancel" ]; then
+            pass "pg_cancel_backend() ended the wait and the error names the command"
+        else
+            fail "cancelled kv_put (${took}s): $out"
+        fi
+    else
+        fail "the backend never waited for its command"
+        q "$waiter" "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                     WHERE application_name = 'pgraft_wait_cancel'" >/dev/null
+        wait "$cancel_job"
+        cid_cancel=""
+    fi
+
+    kill -CONT "$wpid"
+
+    # None of the commands was withdrawn, so each can still be looked up.
+    for cid in "$cid_put" "$cid_add" "$cid_st" "$cid_cancel"; do
+        if [ -n "$cid" ] && wait_for 15 "command $cid" in_command_status "$cid"; then
+            pass "pgraft.command_status shows $cid"
+        else
+            fail "pgraft.command_status does not show '$cid'"
+        fi
+    done
+    leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader afterwards" \
+        || fail "nodes disagree on the leader after the worker resumed"
+    r=$(q "$leader" "SELECT pgraft.kv_put('after_waits', 'yes')")
+    [ "$r" = "t" ] && pass "kv_put with the default timeout returned true" \
+                   || fail "kv_put after the wait tests returned '$r'"
+else
+    fail "could not stop the pgraft worker of node$waiter (pid '$wpid')"
+fi
 
 # ---------------------------------------------------------------------------
 log "shutting down"

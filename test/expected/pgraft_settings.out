@@ -1,0 +1,44 @@
+--
+-- pgraft.write_timeout bounds how long a function waits for its change to
+-- be committed.  Any role may set it for its own session.
+--
+SHOW pgraft.write_timeout;
+ pgraft.write_timeout 
+----------------------
+ 10s
+(1 row)
+
+SELECT context, unit, min_val, boot_val
+  FROM pg_settings
+ WHERE name = 'pgraft.write_timeout';
+ context | unit | min_val | boot_val 
+---------+------+---------+----------
+ user    | ms   | 0       | 10000
+(1 row)
+
+CREATE ROLE regress_pgraft_waiter;
+SET ROLE regress_pgraft_waiter;
+SET pgraft.write_timeout = '250ms';
+SHOW pgraft.write_timeout;
+ pgraft.write_timeout 
+----------------------
+ 250ms
+(1 row)
+
+-- Zero waits without limit.
+SET pgraft.write_timeout = 0;
+SHOW pgraft.write_timeout;
+ pgraft.write_timeout 
+----------------------
+ 0
+(1 row)
+
+RESET pgraft.write_timeout;
+SHOW pgraft.write_timeout;
+ pgraft.write_timeout 
+----------------------
+ 10s
+(1 row)
+
+RESET ROLE;
+DROP ROLE regress_pgraft_waiter;

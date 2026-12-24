@@ -11,6 +11,17 @@ version.
 Development of pgraft 3.0.  `main` carries extension version 3.0; 2.0 is
 maintained on the `V2_STABLE` branch.
 
+### Added
+
+- `pgraft.write_timeout` (milliseconds, default 10000, settable by any
+  role) bounds how long `pgraft.kv_put()`, `pgraft.kv_delete()`,
+  `pgraft.add_node()` and `pgraft.remove_node()` wait for their change to
+  be committed; `0` waits without limit. `pgraft.add_node()` and
+  `pgraft.remove_node()` waited a fixed 30 seconds before. An error that
+  ends the wait, such as a cancel request or a statement timeout, names
+  the client ID to look up in `pgraft.command_status`, which now shows
+  the client ID of membership changes as well (#89).
+
 ### Fixed
 
 - A node refuses to start when the raft state in `pgraft.data_dir`

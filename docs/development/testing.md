@@ -70,7 +70,7 @@ If `kv_put` returns `true`, the operation has been committed and applied
 on the leader. The follower may still return an old value until it
 applies the same entry. If the leader returns `NULL`, check
 `pgraft.command_status` using the client ID in the warning; the write
-was not confirmed before the timeout.
+was not confirmed within `pgraft.write_timeout`.
 
 ## Failover Testing
 

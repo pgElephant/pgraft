@@ -70,6 +70,7 @@ char	   *pgraft_guc_go_library_path = "";
 int			pgraft_max_log_entries = 10000;
 int			pgraft_batch_size = 100;
 int			pgraft_max_batch_delay = 10;
+int			pgraft_write_timeout = 10000;
 
 /*
  * Register GUC variables
@@ -604,6 +605,22 @@ pgraft_register_guc_variables(void)
 							1000,
 							PGC_SIGHUP,
 							0,
+							NULL,
+							NULL,
+							NULL);
+
+	/* Read by the calling backend, so each session may choose its own. */
+	DefineCustomIntVariable("pgraft.write_timeout",
+							"Maximum time a function waits for its change to be committed and applied",
+							"Applies to pgraft.kv_put(), pgraft.kv_delete(), pgraft.add_node() "
+							"and pgraft.remove_node().  When it expires the function returns NULL "
+							"and the change may still take effect.  Zero waits without limit.",
+							&pgraft_write_timeout,
+							10000,
+							0,
+							INT_MAX,
+							PGC_USERSET,
+							GUC_UNIT_MS,
 							NULL,
 							NULL,
 							NULL);

@@ -10,6 +10,7 @@
 #include "funcapi.h"
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_core.h"
+#include "../include/pgraft_guc.h"
 #include "../include/pgraft_json.h"
 
 /* Prototypes for PostgreSQL functions */
@@ -24,10 +25,6 @@ PG_FUNCTION_INFO_V1(pgraft_kv_stats_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_get_stats_table);
 PG_FUNCTION_INFO_V1(pgraft_kv_compact_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_reset_sql);
-
-/* How long pgraft.kv_put()/kv_delete() wait for their entry to be applied. */
-#define PGRAFT_KV_WAIT_TIMEOUT_MS	10000
-#define PGRAFT_KV_WAIT_POLL_MS		10
 
 /* Outcome of a replicated key/value operation */
 typedef enum
@@ -53,7 +50,6 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 	static uint64 call_counter = 0;
 	char		client_id[64];
 	pgraft_command_t cmd;
-	TimestampTz deadline;
 
 	snprintf(client_id, sizeof(client_id), "pg_%d_" UINT64_FORMAT,
 			 MyProcPid, ++call_counter);
@@ -62,42 +58,27 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 	if (pgraft_kv_queue_operation(op_type, key, value, client_id) != 0)
 		return KV_OUTCOME_FAILED;
 
-	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
-										   PGRAFT_KV_WAIT_TIMEOUT_MS);
-	for (;;)
+	switch (pgraft_wait_for_command(client_id, pgraft_wait_event_kv_apply(),
+									&cmd))
 	{
-		CHECK_FOR_INTERRUPTS();
-
-		if (pgraft_find_command_by_client_id(client_id, &cmd))
-		{
-			if (cmd.status == COMMAND_STATUS_APPLIED)
-				return KV_OUTCOME_APPLIED;
-			if (cmd.status == COMMAND_STATUS_FAILED)
-			{
-				ereport(WARNING,
-						(errmsg("pgraft_kv: operation on key \"%s\" failed: %s",
-								key, cmd.error_message)));
-				return KV_OUTCOME_FAILED;
-			}
-		}
-
-		if (GetCurrentTimestamp() >= deadline)
-		{
+		case PGRAFT_WAIT_APPLIED:
+			return KV_OUTCOME_APPLIED;
+		case PGRAFT_WAIT_FAILED:
 			ereport(WARNING,
-					(errmsg("pgraft_kv: operation on key \"%s\" was not confirmed within %d ms",
-							key, PGRAFT_KV_WAIT_TIMEOUT_MS),
-					 errdetail("It may still be committed later."),
-					 errhint("Check pgraft.command_status for client_id \"%s\".",
-							 client_id)));
-			return KV_OUTCOME_UNKNOWN;
-		}
-
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 PGRAFT_KV_WAIT_POLL_MS,
-						 pgraft_wait_event_kv_apply());
-		ResetLatch(MyLatch);
+					(errmsg("pgraft_kv: operation on key \"%s\" failed: %s",
+							key, cmd.error_message)));
+			return KV_OUTCOME_FAILED;
+		case PGRAFT_WAIT_TIMED_OUT:
+			break;
 	}
+
+	ereport(WARNING,
+			(errmsg("pgraft_kv: operation on key \"%s\" was not confirmed within %d ms",
+					key, pgraft_write_timeout),
+			 errdetail("It may still be committed later."),
+			 errhint("Check pgraft.command_status for client_id \"%s\".",
+					 client_id)));
+	return KV_OUTCOME_UNKNOWN;
 }
 
 /*
