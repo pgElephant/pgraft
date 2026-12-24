@@ -329,6 +329,7 @@ same_cluster_id() {
 
 # agreed_leader NODES...: print the leader id if every node reports the
 # same one, and it is one of NODES; fail otherwise.
+# shellcheck disable=SC2329  # called through wait_for
 agreed_leader() {
     local n l first=""
     for n in "$@"; do
@@ -370,6 +371,12 @@ kv_entry() {
 }
 # shellcheck disable=SC2329  # called through wait_for
 kv_entry_is() { [ "$(kv_entry "$1" "$2")" = "$3" ]; }
+# worker_pid NODE: the process ID of the node's pgraft background worker, which
+# has no database connection and so is not in pg_stat_activity.
+worker_pid() {
+    pgrep -P "$(head -n 1 "$(datadir "$1")/postmaster.pid")" -f "pgraft worker" | head -n 1
+}
+
 # shellcheck disable=SC2329  # called through wait_for
 kv_revision_is() { [ "$(q "$1" "SELECT pgraft.kv_revision()")" = "$2" ]; }
 # kv_digest NODE: the store revision and a digest of every key with its
@@ -481,11 +488,12 @@ xfer_acked_on() {
 }
 
 wait_leader() {
-    local l
-    wait_for "$1" "a leader agreed by nodes ${*:2}" agreed_leader "${@:2}" || return 1
-    l=$(agreed_leader "${@:2}")
-    echo "$l"
+    # The answer that ended the wait: a second look could find an election.
+    wait_for "$1" "a leader agreed by nodes ${*:2}" agreed_leader_found "${@:2}" || return 1
+    echo "$agreed"
 }
+# shellcheck disable=SC2329  # called through wait_for
+agreed_leader_found() { agreed=$(agreed_leader "$@"); }
 
 log "work directory: $WORKDIR"
 
@@ -655,6 +663,8 @@ for n in "$leader" "$follower"; do
     wait_for 15 "the prefix on node$n" kv_rows_are "$n" rng/ "$rng_rows" \
         && pass "node$n returns exactly the prefix, in order" \
         || fail "node$n returns '$(kv_rows "$n" rng/)' for the prefix, not '$rng_rows'"
+    wait_for 15 "revision $rng_rev on node$n" kv_revision_is "$n" "$rng_rev" \
+        || fail "node$n did not reach revision $rng_rev"
     r=$(q "$n" "SELECT string_agg(concat_ws('|', key, more, count, revision), ' ')
                 FROM pgraft.kv_range('rng/a/2', 'rng/c', 1)")
     [ "$r" = "rng/a/2|t|2|$rng_rev" ] && pass "node$n limits a range and reports what is left" \
@@ -868,6 +878,11 @@ r=$(kv_entry "$lagger" cas)
 [ "$r" = "$cas_entry" ] && pass "node$lagger has the raced key's revisions from the snapshot" \
     || fail "node$lagger has '$r' for the raced key, not '$cas_entry'"
 
+# The counters start again when the server does, so look before the restarts.
+stat_is_true "$lagger" "snapshots_received >= 1" \
+    && pass "node$lagger counted the snapshot it received" \
+    || fail "node$lagger snapshots_received is $(stat "$lagger" snapshots_received)"
+
 # The store survives a restart.  A fast shutdown saves it, so the node reads
 # it back whole; after an immediate one the file is as old as the last
 # periodic save, and the raft log supplies the rest.
@@ -919,9 +934,6 @@ done
 wait_for 15 "the snapshot to be counted" stat_is_true "$leader" "snapshots_sent >= 1" \
     && pass "leader counted the snapshot it sent" \
     || fail "leader snapshots_sent is $(stat "$leader" snapshots_sent)"
-stat_is_true "$lagger" "snapshots_received >= 1" \
-    && pass "node$lagger counted the snapshot it received" \
-    || fail "node$lagger snapshots_received is $(stat "$lagger" snapshots_received)"
 stat_is_true "$leader" "peer_send_failures >= 1" \
     && pass "leader counted failed sends to the stopped node" \
     || fail "leader peer_send_failures is $(stat "$leader" peer_send_failures)"
@@ -972,6 +984,7 @@ r=$(q "$leader" "SELECT pgraft.add_learner(4, '127.0.0.1', $(peerport 4))")
                || fail "add_learner(4) returned '$r'"
 wait_for 15 "node4 listed as a learner" role_is "$leader" 4 learner \
     && pass "leader lists node4 as a learner" || fail "leader does not list node4 as a learner"
+wait_for 15 "four members" members_are "$leader" 4
 r=$(q "$leader" "SELECT \"IsLearner\" FROM pgraft.member_details WHERE \"ID\" = '4'")
 [ "$r" = "true" ] && pass "member_details marks node4 as a learner" \
                   || fail "member_details reports IsLearner '$r' for node4"
@@ -1000,9 +1013,13 @@ wait_for 120 "node4 to catch up" kv_is 4 snap_9_20 r8 \
     && pass "the learner received the log" || fail "the learner did not catch up"
 wait_for 15 "node4 to know its role" role_is 4 4 learner \
     && pass "node4 reports itself as a learner" || fail "node4 does not report itself as a learner"
-r=$(q "$leader" "SELECT match_index > 0 FROM pgraft.get_nodes() WHERE node_id = 4")
-[ "$r" = "t" ] && pass "leader reports the learner's progress" \
-               || fail "leader reports match_index > 0 as '$r' for node4"
+# shellcheck disable=SC2329  # called through wait_for
+progress_shown() {
+    [ "$(q "$1" "SELECT match_index > 0 FROM pgraft.get_nodes() WHERE node_id = $2")" = "t" ]
+}
+wait_for 15 "the progress of node4" progress_shown "$leader" 4 \
+    && pass "leader reports the learner's progress" \
+    || fail "leader reports no progress for node4"
 
 # With both other voters down, the leader and the learner are two of four
 # members but one of three voters: nothing may commit, and the leader may
@@ -1208,7 +1225,7 @@ log "11. commit waits"
 # other nodes may elect a new leader meanwhile; that is settled at the end.
 waiter=$leader
 member=$(others "$waiter" | awk '{print $1}')
-wpid=$(q "$waiter" "SELECT pid FROM pg_stat_activity WHERE backend_type = 'pgraft'")
+wpid=$(worker_pid "$waiter")
 # client_id_in TEXT: the client id a warning or error context names.
 client_id_in() { grep -o 'client_id "[^"]*"' <<< "$1" | head -n 1 | cut -d'"' -f2; }
 # shellcheck disable=SC2329  # called through wait_for
@@ -1966,11 +1983,6 @@ EOF
     "$bindir/pg_ctl" -D "$(datadir "$1")" reload >/dev/null
 }
 
-# worker_pid NODE: the process ID of the node's pgraft background worker.
-worker_pid() {
-    pgrep -P "$(head -n 1 "$(datadir "$1")/postmaster.pid")" -f "pgraft worker" | head -n 1
-}
-
 # shellcheck disable=SC2329  # called through wait_for
 worker_replaced() {
     local pid
@@ -2003,8 +2015,19 @@ agreed_node() {
 }
 
 wait_node_leader() {
-    wait_for "$1" "a leader agreed by nodes ${*:2}" agreed_node "${@:2}" || return 1
-    agreed_node "${@:2}"
+    # The answer that ended the wait: a second look could find an election.
+    wait_for "$1" "a leader agreed by nodes ${*:2}" agreed_node_found "${@:2}" || return 1
+    echo "$agreed"
+}
+# shellcheck disable=SC2329  # called through wait_for
+agreed_node_found() { agreed=$(agreed_node "$@"); }
+# wait_node_leader_after SECONDS NODE NODES...: the same, for a leader other
+# than NODE, which has just handed leadership over.
+# shellcheck disable=SC2329  # called through wait_for
+other_node_found() { agreed_node_found "${@:2}" && [ "$agreed" != "$1" ]; }
+wait_node_leader_after() {
+    wait_for "$1" "a leader other than node$2" other_node_found "$2" "${@:3}" || return 1
+    echo "$agreed"
 }
 
 if leader=$(wait_node_leader 60 1 2 3); then
@@ -2073,7 +2096,8 @@ if grep -q "takes effect only after a restart" "$WORKDIR"/node[123].log; then
 else
     pass "no node says that a timing setting needs a restart"
 fi
-if leader=$(wait_node_leader 90 1 2 3); then
+# The nodes may still name the old leader for a moment.
+if leader=$(wait_node_leader_after 90 "$old" 1 2 3); then
     pass "node$leader leads with the new timing"
 else
     fail "no leader agreed by all three nodes with the new timing"
