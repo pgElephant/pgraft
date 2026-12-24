@@ -10,6 +10,27 @@ version.
 
 ### Fixed
 
+- Status functions report what they are documented to report (#101):
+    - A member is listed once by `pgraft.get_nodes()` after
+      `pgraft.add_node()` is repeated.
+    - `messages_processed`, `heartbeats_sent` and `elections_triggered` of
+      `pgraft.get_cluster_status()` are counted; they were always 0.
+    - `pgraft.get_applied_index()` is right after a restart; it was 0
+      until the next write.
+    - `pgraft.get_queue_status()` lists the commands that are waiting. It
+      listed processed ones, and could show the data of an earlier log
+      command with a later command of another kind.
+- `pgraft.log_append()`, `pgraft.log_commit()` and `pgraft.log_apply()` no
+  longer cut terms and indexes to 32 bits (#101).
+- IPv6 addresses work in `pgraft.add_node()`, `pgraft.initial_cluster` and
+  `pgraft.listen_peer_urls`; in the settings they are written in brackets
+  (#101).
+- The documentation says that every role can read all keys and values
+  unless `USAGE` on the `pgraft` schema is revoked from `PUBLIC`. It said
+  that other roles had no access to the schema. It also no longer
+  recommends `pgraft.log_get_stats()` and
+  `pgraft.log_get_replication_status()`, which describe a separate log, for
+  watching raft replication (#101).
 - `pgraft.remove_node()` refuses to remove the only voting member of the
   cluster with an error. The
   removal used to be committed, and applying it stopped the background

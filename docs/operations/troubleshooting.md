@@ -26,7 +26,7 @@ reports whether the worker has initialized it.
 
 If pgraft is preloaded, look in the server log for `pgraft:` messages
 from the worker. When the worker fails, PostgreSQL restarts it after
-about 60 seconds, plus the worker's own startup delay of a few seconds.
+about 60 seconds.
 
 ### Solution
 
@@ -394,11 +394,11 @@ make PG_CONFIG=/path/to/pg_config
 ### Diagnosis
 
 ```sql
--- Check log lag
-SELECT * FROM pgraft.log_get_stats();
+-- Check lag: compare the leader with each follower
+SELECT pgraft.get_applied_index();
 
--- Monitor replication
-SELECT * FROM pgraft.log_get_replication_status();
+-- Entries waiting to be applied on this node
+SELECT queue_depth, retry_index FROM pgraft.apply_queue_status;
 ```
 
 ### Solution
@@ -460,14 +460,13 @@ See [Split-Brain Protection](../concepts/split-brain.md) for detailed explanatio
 ### Enable Debug Logging
 
 ```sql
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET log_min_messages = 'debug2';
+SELECT pg_reload_conf();
 ```
 
-This will log detailed information about:
-- Raft messages
-- State transitions
-- Log replication
-- Network events
+This logs the debug messages of the background worker, and of every other
+process of the server. `pgraft.set_debug()` has no effect: it changes only
+the session that calls it, while raft runs in the background worker.
 
 ### View Debug Logs
 
@@ -478,7 +477,8 @@ tail -f /path/to/postgresql/log/postgresql-*.log | grep "pgraft:"
 ### Disable Debug Logging
 
 ```sql
-SELECT pgraft.set_debug(false);
+ALTER SYSTEM RESET log_min_messages;
+SELECT pg_reload_conf();
 ```
 
 ---
@@ -497,16 +497,18 @@ tail -100 /path/to/postgresql/log/postgresql-*.log | grep pgraft
 SELECT pgraft.get_version();
 SELECT * FROM pgraft.get_cluster_status();
 SELECT * FROM pgraft.get_nodes();
-SELECT * FROM pgraft.log_get_stats();
+SELECT * FROM pgraft.apply_queue_status;
 SELECT pgraft.get_worker_state();
 ```
 
 3. **Enable debug mode and reproduce the issue:**
 ```sql
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET log_min_messages = 'debug2';
+SELECT pg_reload_conf();
 -- Reproduce the problem
 -- Copy relevant logs
-SELECT pgraft.set_debug(false);
+ALTER SYSTEM RESET log_min_messages;
+SELECT pg_reload_conf();
 ```
 
 4. **Report the issue** on the GitHub repository with:

@@ -307,8 +307,8 @@ pg_ctl start -D $PGDATA
 # 2. From the leader, add node 4, then start it
 psql -c "SELECT pgraft.add_node(4, '192.168.1.14', 7001);"
 
-# 3. Wait for node 4 to catch up (compare log_get_stats() on the leader
-#    and on node 4)
+# 3. Wait for node 4 to catch up (compare pgraft.get_applied_index() on
+#    the leader and on node 4)
 
 # 4. Add node 5, then start it
 psql -c "SELECT pgraft.add_node(5, '192.168.1.15', 7001);"
@@ -360,29 +360,25 @@ pgraft.snapshot_count = 10000
 
 Currently automatic only. Future versions may support manual snapshots.
 
-### Viewing Log Statistics
+### Viewing the Applied Index
 
 ```sql
-SELECT * FROM pgraft.log_get_stats();
+SELECT pgraft.get_applied_index();
 ```
 
-Output:
-```
- log_size | last_index | commit_index | last_applied 
-----------+------------+--------------+--------------
-     5432 |       5432 |         5432 |         5432
-```
+This is the raft index of the last entry the node has applied. The size of
+the raft log is not shown by any function.
 
 ## Monitoring During Operations
 
 ### During Node Addition
 
 ```sql
--- Monitor replication to new node
-SELECT * FROM pgraft.log_get_replication_status();
+-- On the leader: the new node is listed and not 'unavailable'
+SELECT "memberID", status FROM pgraft.member_list;
 
--- Check if new node caught up
-SELECT * FROM pgraft.log_get_stats();
+-- On the leader and on the new node: caught up when both agree
+SELECT pgraft.get_applied_index();
 ```
 
 ### During Maintenance

@@ -422,6 +422,9 @@ restart_keeps_members() {
         || fail "node$restarter had nothing to replay, so the restart tested nothing"
     kv_is "$restarter" "$1" yes && pass "node$restarter still holds $1" \
                                 || fail "node$restarter lost $1"
+    r=$(q "$restarter" "SELECT pgraft.get_applied_index() > 0")
+    [ "$r" = "t" ] && pass "node$restarter reports its applied index" \
+                   || fail "node$restarter reports no applied index after a restart"
 }
 
 create_node 4

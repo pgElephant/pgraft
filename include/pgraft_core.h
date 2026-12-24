@@ -50,7 +50,7 @@ typedef struct
 	char		cluster_id[256];
 	/* Log operation fields */
 	char		log_data[1024];		/* For log append/commit data */
-	int			log_index;			/* For log operations */
+	int64		log_index;			/* For log operations */
 	/* KV operation fields */
 	char		kv_key[256];		/* For KV operations */
 	char		kv_value[1024];		/* For KV operations */
@@ -213,6 +213,7 @@ typedef struct pgraft_cluster
 /* Core consensus functions */
 int			pgraft_core_init(int32_t node_id, const char *address, int32_t port);
 int			pgraft_core_add_node(int32_t node_id, const char *address, int32_t port);
+void		pgraft_core_count_activity(int64 messages, int64 heartbeats, int64 elections);
 int			pgraft_core_remove_node(int32_t node_id);
 int			pgraft_core_get_cluster_state(pgraft_cluster_t *cluster);
 int			pgraft_core_update_cluster_state(int64_t leader_id, int64_t current_term, const char *state);
@@ -238,7 +239,7 @@ pgraft_worker_state_t *pgraft_worker_get_state(void);
 /* Command queue functions */
 bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port,
 								 const char *cluster_id, const char *client_id);
-bool		pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index);
+bool		pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int64 log_index);
 bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, const char *value, const char *client_id);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
 bool		pgraft_queue_is_empty(void);

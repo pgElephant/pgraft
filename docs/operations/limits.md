@@ -106,11 +106,9 @@ from the log instead of receiving a full snapshot.
 
 ## Worker Restarts
 
-The background worker starts about 3 seconds after the server (about 8
-seconds on a standby, which first waits for hot standby to settle). If
-the worker exits with an error, PostgreSQL restarts it after 60 seconds,
-so a failed worker leaves the node out of the cluster for at least a
-minute plus that startup delay. Check the server log for `pgraft:`
+If the background worker exits with an error, PostgreSQL restarts it after
+60 seconds, so a failed worker leaves the node out of the cluster for about
+a minute. Check the server log for `pgraft:`
 messages to find the cause.
 
 ## Network and Security

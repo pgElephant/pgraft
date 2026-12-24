@@ -51,7 +51,7 @@ SELECT
 ```sql
 SELECT * FROM pgraft.get_cluster_status();
 SELECT * FROM pgraft.get_nodes();
-SELECT * FROM pgraft.log_get_stats();
+SELECT * FROM pgraft.apply_queue_status;
 ```
 
 ### Common Issues
@@ -138,7 +138,8 @@ pgraft provides SQL functions for monitoring:
 
 - `pgraft.get_cluster_status()` - Overall cluster state
 - `pgraft.get_nodes()` - All cluster members
-- `pgraft.log_get_stats()` - Log statistics
+- `pgraft.get_applied_index()` - Raft index this node has applied
+- `pgraft.apply_queue_status` - Entries waiting to be applied
 - `pgraft.get_worker_state()` - Background worker status
 - `pgraft.is_leader()` - Leadership status
 

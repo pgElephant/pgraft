@@ -65,6 +65,12 @@ static pgraft_go_replicate_log_entry_func pgraft_go_replicate_log_entry_ptr = NU
 typedef int (*pgraft_go_tick_func) (void);
 static pgraft_go_tick_func pgraft_go_tick_ptr = NULL;
 
+/* Resolved on first use, like the tick function */
+typedef void (*pgraft_go_get_counters_func) (long long *messages,
+											 long long *heartbeats,
+											 long long *elections);
+static pgraft_go_get_counters_func pgraft_go_get_counters_ptr = NULL;
+
 /*
  * Reset every cached function pointer to NULL.
  *
@@ -99,6 +105,7 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_update_cluster_state_ptr = NULL;
 	pgraft_go_replicate_log_entry_ptr = NULL;
 	pgraft_go_tick_ptr = NULL;
+	pgraft_go_get_counters_ptr = NULL;
 }
 
 /*
@@ -799,6 +806,34 @@ pgraft_go_tick(void)
 	}
 
 	return pgraft_go_tick_ptr();
+}
+
+/*
+ * Read the counters of the Go layer.  Returns -1 if they are not available.
+ */
+int
+pgraft_go_get_counters(pgraft_go_counters *counters)
+{
+	long long	messages;
+	long long	heartbeats;
+	long long	elections;
+
+	if (!pgraft_go_is_loaded())
+		return -1;
+
+	if (pgraft_go_get_counters_ptr == NULL)
+	{
+		pgraft_go_get_counters_ptr = (pgraft_go_get_counters_func)
+			dlsym(go_lib_handle, "pgraft_go_get_counters");
+		if (pgraft_go_get_counters_ptr == NULL)
+			return -1;
+	}
+
+	pgraft_go_get_counters_ptr(&messages, &heartbeats, &elections);
+	counters->messages = messages;
+	counters->heartbeats = heartbeats;
+	counters->elections = elections;
+	return 0;
 }
 
 int

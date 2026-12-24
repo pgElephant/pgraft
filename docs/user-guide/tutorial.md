@@ -515,18 +515,13 @@ for port in 5433 5434 5435; do
             FROM pgraft.get_cluster_status();
         " 2>/dev/null
         
-        # Get log statistics
+        # Get what the node has applied
         psql -h 127.0.0.1 -p $port -U postgres -c "
             SELECT 
-                log_size,
-                last_index,
-                commit_index,
-                last_applied,
-                replicated,
-                committed,
-                applied,
-                errors
-            FROM pgraft.log_get_stats();
+                queue_depth,
+                last_applied_index,
+                retry_index
+            FROM pgraft.apply_queue_status;
         " 2>/dev/null
         
         echo ""
@@ -631,15 +626,17 @@ sleep 10
 Enable debug mode for troubleshooting:
 
 ```sql
--- Enable debug logging
-SELECT pgraft.set_debug(true);
+-- Log debug messages of the server, pgraft's included
+ALTER SYSTEM SET log_min_messages = 'debug2';
+SELECT pg_reload_conf();
 
 -- Perform operations and check logs
 SELECT pgraft.get_worker_state();
 SELECT * FROM pgraft.get_queue_status();
 
--- Disable debug logging
-SELECT pgraft.set_debug(false);
+-- Go back to the usual log level
+ALTER SYSTEM RESET log_min_messages;
+SELECT pg_reload_conf();
 ```
 
 ### Log Analysis

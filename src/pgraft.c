@@ -51,9 +51,9 @@
 /* Forward declarations */
 static int pgraft_add_node_system(int node_id, const char *address, int port);
 static int pgraft_remove_node_system(int node_id);
-static int pgraft_log_append_system(const char *log_data, int log_index);
-static int pgraft_log_commit_system(int log_index);
-static int pgraft_log_apply_system(int log_index);
+static int pgraft_log_append_system(const char *log_data, int64 log_index);
+static int pgraft_log_commit_system(int64 log_index);
+static int pgraft_log_apply_system(int64 log_index);
 static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
 static void pgraft_worker_apply_committed(void);
 static void pgraft_worker_report_drops(pgraft_worker_state_t *state);
@@ -395,7 +395,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
 				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to append log entry at index %d", cmd->log_index);
+						"Failed to append log entry at index " INT64_FORMAT, cmd->log_index);
 			}
 			else
 			{
@@ -409,7 +409,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
 				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to commit log entry at index %d", cmd->log_index);
+						"Failed to commit log entry at index " INT64_FORMAT, cmd->log_index);
 			}
 			else
 			{
@@ -423,7 +423,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
 				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to apply log entry at index %d", cmd->log_index);
+						"Failed to apply log entry at index " INT64_FORMAT, cmd->log_index);
 			}
 			else
 			{
@@ -833,6 +833,9 @@ pgraft_main(Datum main_arg)
 	/* Withdraw what this worker published if it exits for any reason. */
 	on_shmem_exit(pgraft_worker_on_exit, (Datum) 0);
 	pgraft_apply_queue_attach(state);
+
+	/* Everything the saved store holds has been applied. */
+	pgraft_record_applied_index((uint64) pgraft_kv_get_last_applied_index());
 
 	/* Say which settings are set but do nothing, before raft starts. */
 	pgraft_warn_unused_settings();
@@ -1332,9 +1335,19 @@ pgraft_update_shared_memory_from_go(void)
 	int64_t current_term;
 	int64_t go_node_id;
 	char *nodes_json_for_file;
+	static pgraft_go_counters counted;	/* already in shared memory */
+	pgraft_go_counters counters;
 
 	if (!pgraft_go_is_loaded())
 		return;
+
+	if (pgraft_go_get_counters(&counters) == 0)
+	{
+		pgraft_core_count_activity(counters.messages - counted.messages,
+								   counters.heartbeats - counted.heartbeats,
+								   counters.elections - counted.elections);
+		counted = counters;
+	}
 	
 	get_leader_func = pgraft_go_get_get_leader_func();
 	get_term_func = pgraft_go_get_get_term_func();
@@ -1535,13 +1548,13 @@ pgraft_remove_node_system(int node_id)
  * Append log entry to pgraft system
  */
 static int
-pgraft_log_append_system(const char *log_data, int log_index)
+pgraft_log_append_system(const char *log_data, int64 log_index)
 {
-	if (pgraft_log_append_entry((int64_t)log_index, log_data, strlen(log_data)) != 0) {
-		elog(WARNING, "pgraft: failed to append log entry at index %d", log_index);
+	if (pgraft_log_append_entry(log_index, log_data, strlen(log_data)) != 0) {
+		elog(WARNING, "pgraft: failed to append log entry at index " INT64_FORMAT, log_index);
 		return -1;
 	}
-	elog(INFO, "pgraft: log entry at index %d appended", log_index);
+	elog(INFO, "pgraft: log entry at index " INT64_FORMAT " appended", log_index);
 	return 0;
 }
 
@@ -1549,13 +1562,13 @@ pgraft_log_append_system(const char *log_data, int log_index)
  * Commit log entry in pgraft system
  */
 static int
-pgraft_log_commit_system(int log_index)
+pgraft_log_commit_system(int64 log_index)
 {
-	if (pgraft_log_commit_entry((int64_t)log_index) != 0) {
-		elog(WARNING, "pgraft: failed to commit log entry at index %d", log_index);
+	if (pgraft_log_commit_entry(log_index) != 0) {
+		elog(WARNING, "pgraft: failed to commit log entry at index " INT64_FORMAT, log_index);
 		return -1;
 	}
-	elog(INFO, "pgraft: log entry at index %d committed", log_index);
+	elog(INFO, "pgraft: log entry at index " INT64_FORMAT " committed", log_index);
 	return 0;
 }
 
@@ -1563,13 +1576,13 @@ pgraft_log_commit_system(int log_index)
  * Apply log entry in pgraft system
  */
 static int
-pgraft_log_apply_system(int log_index)
+pgraft_log_apply_system(int64 log_index)
 {
-	if (pgraft_log_apply_entry((int64_t)log_index) != 0) {
-		elog(WARNING, "pgraft: failed to apply log entry at index %d", log_index);
+	if (pgraft_log_apply_entry(log_index) != 0) {
+		elog(WARNING, "pgraft: failed to apply log entry at index " INT64_FORMAT, log_index);
 		return -1;
 	}
-	elog(INFO, "pgraft: log entry at index %d applied", log_index);
+	elog(INFO, "pgraft: log entry at index " INT64_FORMAT " applied", log_index);
 	return 0;
 }
 

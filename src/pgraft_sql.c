@@ -465,6 +465,9 @@ pgraft_add_node(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+	/* IPv6 addresses are listed in brackets, however they were given. */
+	if (strchr(address, ':') != NULL && address[0] != '[')
+		address = psprintf("[%s]", address);
 	if (address[0] == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -805,7 +808,7 @@ pgraft_log_append(PG_FUNCTION_ARGS)
                         strlen(data), sizeof(((pgraft_log_entry_t *) 0)->data) - 1)));
 
     /* Queue LOG_APPEND command for worker to process */
-    if (!pgraft_queue_log_command(COMMAND_LOG_APPEND, data, (int)term)) {
+    if (!pgraft_queue_log_command(COMMAND_LOG_APPEND, data, term)) {
         elog(ERROR, "pgraft: failed to queue LOG_APPEND command");
         PG_RETURN_BOOL(false);
     }
@@ -823,7 +826,7 @@ pgraft_log_commit(PG_FUNCTION_ARGS)
     
     
     /* Queue LOG_COMMIT command for worker to process */
-    if (!pgraft_queue_log_command(COMMAND_LOG_COMMIT, NULL, (int)index)) {
+    if (!pgraft_queue_log_command(COMMAND_LOG_COMMIT, NULL, index)) {
         elog(ERROR, "pgraft: failed to queue LOG_COMMIT command");
         PG_RETURN_BOOL(false);
     }
@@ -841,7 +844,7 @@ pgraft_log_apply(PG_FUNCTION_ARGS)
     
     
     /* Queue LOG_APPLY command for worker to process */
-    if (!pgraft_queue_log_command(COMMAND_LOG_APPLY, NULL, (int)index)) {
+    if (!pgraft_queue_log_command(COMMAND_LOG_APPLY, NULL, index)) {
         elog(ERROR, "pgraft: failed to queue LOG_APPLY command");
         PG_RETURN_BOOL(false);
     }
@@ -988,7 +991,7 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 	MemoryContextSwitchTo(oldcontext);
 
 	/*
-	 * Copy what we report out of the status buffer under its lock, then
+	 * Copy the waiting commands out of the queue under its lock, then
 	 * build the result without it.  Reading the ring unlocked raced with the
 	 * worker and with backends queueing commands.
 	 */
@@ -1007,10 +1010,10 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 		int			i;
 
 		SpinLockAcquire(&state->mutex);
-		nrows = state->status_count;
+		nrows = state->command_count;
 		for (i = 0; i < nrows; i++)
 		{
-			pgraft_command_t *cmd = &state->status_commands[(state->status_head + i) % MAX_COMMANDS];
+			pgraft_command_t *cmd = &state->commands[(state->command_head + i) % MAX_COMMANDS];
 
 			rows[i].type = (int32) cmd->type;
 			rows[i].node_id = cmd->node_id;

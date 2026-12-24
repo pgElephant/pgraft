@@ -894,15 +894,26 @@ pgraft_parse_url(const char *url_str, char **host, int *port)
 	}
 
 	/* Find the colon that separates host and port */
-	colon_pos = strchr(start, ':');
-	if (!colon_pos)
+	if (*start == '[')
+	{
+		start++;
+		host_len = strcspn(start, "]");
+		colon_pos = start + host_len;
+		if (*colon_pos == ']')
+			colon_pos++;
+	}
+	else
+	{
+		host_len = strcspn(start, ":");
+		colon_pos = start + host_len;
+	}
+	if (*colon_pos != ':')
 	{
 		elog(WARNING, "pgraft: no port found in URL: %s", url_str);
 		return false;
 	}
 
 	/* Extract host */
-	host_len = colon_pos - start;
 	*host = (char *) palloc(host_len + 1);
 	strncpy(*host, start, host_len);
 	(*host)[host_len] = '\0';

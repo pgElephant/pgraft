@@ -84,6 +84,7 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	pgraft_cluster_t *cluster;
 	pgraft_node_t *node;
 	int32_t		total_nodes;
+	int			i;
 
 	cluster = pgraft_core_get_shared_memory();
 	if (!cluster)
@@ -100,6 +101,16 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 		return -1;
 	}
 	
+	/* A repeated add succeeds without a second entry. */
+	for (i = 0; i < cluster->num_nodes; i++)
+	{
+		if (cluster->nodes[i].id == node_id)
+		{
+			SpinLockRelease(&cluster->mutex);
+			return 0;
+		}
+	}
+
 	if (cluster->num_nodes >= PGRAFT_MAX_NODES)
 	{
 		SpinLockRelease(&cluster->mutex);
@@ -121,6 +132,22 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	elog(INFO, "pgraft: added node %d at %s:%d", node_id, address, port);
 	elog(INFO, "pgraft: total nodes in cluster: %d", total_nodes);
 	return 0;
+}
+
+/*
+ * Add what the Go layer has counted since the last call to the totals of
+ * pgraft.get_cluster_status(), which run from the start of the server.
+ */
+void
+pgraft_core_count_activity(int64 messages, int64 heartbeats, int64 elections)
+{
+	pgraft_cluster_t *cluster = pgraft_core_get_shared_memory();
+
+	SpinLockAcquire(&cluster->mutex);
+	cluster->messages_processed += messages;
+	cluster->heartbeats_sent += heartbeats;
+	cluster->elections_triggered += elections;
+	SpinLockRelease(&cluster->mutex);
 }
 
 /*
@@ -488,10 +515,7 @@ pgraft_core_get_shared_memory(void)
 	return g_cluster;
 }
 
-/*
- * Only key/value commands set kv_client_id; in other commands the field may
- * still hold whatever an earlier command left in the reused queue slot.
- */
+/* Commands that write to the key/value store */
 #define PGRAFT_IS_KV_COMMAND(c) \
 	((c)->type == COMMAND_KV_PUT || (c)->type == COMMAND_KV_DELETE)
 

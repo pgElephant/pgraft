@@ -1065,6 +1065,7 @@ var (
 	logEntriesCommitted int64
 	heartbeatsSent      int64
 	electionsTriggered  int64
+	campaignTerm        uint64 // last term this node is known to have voted in
 
 	// Node and connection management
 	nodes         map[uint64]string
@@ -1494,7 +1495,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		memberName := C.GoString(membersSlice[i].name)
 		peerHost := C.GoString(membersSlice[i].peer_host)
 		peerPort := int(membersSlice[i].peer_port)
-		peerAddr := fmt.Sprintf("%s:%d", peerHost, peerPort)
+		peerAddr := joinHostPort(peerHost, peerPort)
 
 		clusterMembers = append(clusterMembers, clusterMember{name: memberName, addr: peerAddr})
 		logInfo("cluster member %d: %s -> %s (host=%s, port=%d)", i+1, memberName, peerAddr, peerHost, peerPort)
@@ -1686,6 +1687,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 
 	// Seed the tracked configuration from whatever storage recovered.
 	setConfState(confState)
+	campaignTerm = hardState.Term
 
 	// Member addresses saved by earlier configuration changes take precedence
 	// over initial_cluster: they include members added since, and leave out
@@ -1991,7 +1993,7 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 	}()
 
 	id := uint64(nodeID)
-	nodeAddr := fmt.Sprintf("%s:%d", C.GoString(address), int(port))
+	nodeAddr := joinHostPort(C.GoString(address), int(port))
 
 	node, ok := liveNode()
 	if !ok {
@@ -2321,6 +2323,34 @@ func pgraft_go_tick() C.int {
 	return 0
 }
 
+// pgraft_go_get_counters reports what this node has counted since the library
+// was loaded.
+//
+//export pgraft_go_get_counters
+func pgraft_go_get_counters(messages, heartbeats, elections *C.longlong) {
+	*messages = C.longlong(atomic.LoadInt64(&messagesProcessed))
+	*heartbeats = C.longlong(atomic.LoadInt64(&heartbeatsSent))
+	*elections = C.longlong(atomic.LoadInt64(&electionsTriggered))
+}
+
+// countElection counts an election started by this node.  A node votes for
+// itself only when it starts one, and every election is in a new term.
+func countElection(hs raftpb.HardState, self uint64) {
+	if hs.Vote == self && hs.Term > campaignTerm {
+		campaignTerm = hs.Term
+		atomic.AddInt64(&electionsTriggered, 1)
+	}
+}
+
+// joinHostPort makes the peer address of a member.  An IPv6 address is put
+// in brackets, whether or not host has them already.
+func joinHostPort(host string, port int) string {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 // tickLoop drives raft's logical clock, one Tick() every tickInterval.
 //
 // electionTick and heartbeatTick are computed from the configured timeouts on
@@ -2472,6 +2502,7 @@ func processReady(rd raft.Ready) {
 		logInfo("stopping before raft state was durable, not advancing")
 		return
 	}
+	countElection(rd.HardState, raftConfig.ID)
 	if !raft.IsEmptyHardState(rd.HardState) {
 		// Maintain committedIndex from the authoritative commit index. This
 		// is done here because this is the single Ready consumer.
@@ -4284,6 +4315,9 @@ func sendMessage(msg raftpb.Message) error {
 
 	managedConn.LastActivity = time.Now()
 	atomic.AddInt64(&messagesProcessed, 1)
+	if msg.Type == raftpb.MsgHeartbeat {
+		atomic.AddInt64(&heartbeatsSent, 1)
+	}
 	debugLog("Sent message to node %d (type=%s, from=%d, term=%d)", msg.To, msg.Type.String(), msg.From, msg.Term)
 	return nil
 }

@@ -125,8 +125,8 @@ pgraft writes its messages to the PostgreSQL server log, prefixed with
 grep 'pgraft:' /data/node*/logfile
 ```
 
-`SELECT pgraft.set_debug(true);` enables more detailed pgraft logging
-(superuser, or a role granted EXECUTE on it).
+Set `log_min_messages = 'debug2'` in `postgresql.conf` for the debug
+messages of the background worker.
 
 ## Reporting Issues
 

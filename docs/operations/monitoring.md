@@ -79,40 +79,49 @@ SHOW shared_preload_libraries;
 -- Should include 'pgraft'
 ```
 
-## Log Monitoring
+## Replication Monitoring
 
-### Get Log Statistics
+### Applied Index
+
+Every node reports the raft index of the last entry it has applied to its
+key/value store:
 
 ```sql
-SELECT * FROM pgraft.log_get_stats();
+SELECT pgraft.get_applied_index();
 ```
 
-**Output:**
-```
- log_size | last_index | commit_index | last_applied 
-----------+------------+--------------+--------------
-     1000 |       1000 |          995 |          995
+Run it on the leader and on each follower, at about the same time. The
+difference is the number of raft entries the follower is behind. No function
+shows the progress of all followers in one place in this release.
+
+!!! note "Not the `log_*` functions"
+    `pgraft.log_get_stats()` and `pgraft.log_get_replication_status()`
+    describe a separate log in the memory of one node. They say nothing
+    about raft replication.
+
+### Apply Queue
+
+```sql
+SELECT queue_depth, last_applied_index, retry_index, retry_attempts
+  FROM pgraft.apply_queue_status;
 ```
 
 **What to monitor:**
 
-- **log_size**: Total number of log entries
-- **last_index**: Index of last log entry
-- **commit_index**: Last committed entry
-- **last_applied**: Last applied entry
+- **queue_depth**: Entries waiting to be applied; normally 0 or close to it
+- **retry_index**: Entry that the worker is retrying after a failure,
+  normally `NULL`. No later entry is applied until it succeeds
 
-!!! warning "Lag Detection"
-    If `commit_index` is significantly behind `last_index`, followers may be lagging.
-
-### Check Replication Status
+### Reachable Members
 
 On the leader:
 
 ```sql
-SELECT * FROM pgraft.log_get_replication_status();
+SELECT "memberID", "peerURLs", status FROM pgraft.member_list;
 ```
 
-Shows replication progress for each follower.
+`unavailable` marks a member the leader has not heard from within the last
+election timeout.
 
 ## Performance Metrics
 
@@ -123,7 +132,7 @@ Shows replication progress for each follower.
 | Term stability | `SELECT pgraft.get_term();` | Stable | Frequent changes |
 | Leader stability | `SELECT pgraft.get_leader();` | Stable | Frequent changes |
 | Worker state | `SELECT pgraft.get_worker_state();` | RUNNING | Not RUNNING |
-| Log lag | `SELECT * FROM pgraft.log_get_stats();` | commit_index ≈ last_index | Large difference |
+| Replication lag | `SELECT pgraft.get_applied_index();` | About the same on every node | Large or growing difference to the leader |
 
 ### Monitoring Script
 
@@ -158,7 +167,7 @@ endpoint, and `pgraft.listen_metrics_urls` and `pgraft.metrics` are
 accepted but ignored. To monitor pgraft from Prometheus or a similar
 system, have a SQL exporter poll the functions and views on this page,
 for example `pgraft.is_leader()`, `pgraft.get_term()`,
-`pgraft.get_leader()` and `pgraft.log_get_stats()`.
+`pgraft.get_leader()` and `pgraft.get_applied_index()`.
 
 ## Log Files
 
@@ -172,17 +181,21 @@ tail -f /path/to/postgresql/log/postgresql-*.log | grep pgraft
 
 ### Log Levels
 
-Enable debug logging:
+For debug messages from the background worker, raise the server's log level:
 
 ```sql
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET log_min_messages = 'debug2';
+SELECT pg_reload_conf();
 ```
 
-Disable debug logging:
+This affects every process of the server. To go back:
 
 ```sql
-SELECT pgraft.set_debug(false);
+ALTER SYSTEM RESET log_min_messages;
+SELECT pg_reload_conf();
 ```
+
+`pgraft.set_debug()` and `pgraft.log_level` have no effect.
 
 ### Important Log Messages
 
@@ -234,11 +247,16 @@ SELECT pgraft.get_worker_state() != 'RUNNING';
 
 ### Warning Alerts
 
-**Log Lag:**
+**Replication Lag:**
 ```sql
-SELECT last_index - commit_index > 100 
-FROM pgraft.log_get_stats();
--- Alert if true
+-- Compare pgraft.get_applied_index() on each follower with the leader
+-- Warn if a follower stays more than 100 entries behind
+```
+
+**Entry That Cannot Be Applied:**
+```sql
+SELECT retry_index IS NOT NULL FROM pgraft.apply_queue_status;
+-- Alert if true for > 1 minute
 ```
 
 **Term Increasing:**
@@ -291,7 +309,7 @@ Daily:
 
 Weekly:
 - [ ] Review term changes (should be stable)
-- [ ] Check log statistics
+- [ ] Compare the applied index of all nodes
 - [ ] Verify all nodes are in cluster
 
 Monthly:
@@ -326,9 +344,10 @@ SELECT
 SELECT * FROM pgraft.get_nodes();
 
 \echo ''
-\echo 'Log Statistics'
-\echo '=============='
-SELECT * FROM pgraft.log_get_stats();
+\echo 'Applied Entries'
+\echo '==============='
+SELECT queue_depth, last_applied_index, retry_index
+  FROM pgraft.apply_queue_status;
 
 \echo ''
 \echo 'Node Status'

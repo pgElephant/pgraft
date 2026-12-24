@@ -146,6 +146,16 @@ extern int pgraft_go_start_network_server(int port);
 extern int pgraft_go_trigger_heartbeat(void);
 extern int64_t pgraft_go_get_node_id(void);
 extern int pgraft_go_tick(void);  /* Worker-driven tick function */
+
+/* What the Go layer has counted since the library was loaded */
+typedef struct pgraft_go_counters
+{
+	int64_t		messages;
+	int64_t		heartbeats;
+	int64_t		elections;
+} pgraft_go_counters;
+
+extern int pgraft_go_get_counters(pgraft_go_counters *counters);
 extern void cleanup_pgraft(void);
 
 /* C-side Go library management functions */

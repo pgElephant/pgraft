@@ -11,11 +11,14 @@ extension's script creates C-language functions. Everything it creates
 lives in the `pgraft` schema, which is owned by the role that ran
 `CREATE EXTENSION`.
 
-**Schema.** Other roles have no `USAGE` on the `pgraft` schema until it
-is granted, and without it they cannot use any pgraft function or view,
-including those granted to `PUBLIC` below:
+**Schema.** `USAGE` on the `pgraft` schema is granted to `PUBLIC`, so every
+role can use the views and the functions granted to `PUBLIC` below. That
+includes reading all keys and values, with `pgraft.kv_get()` and
+`pgraft.kv_list_keys()`. To keep pgraft to some roles, take the schema away
+from `PUBLIC` and grant it to those:
 
 ```sql
+REVOKE USAGE ON SCHEMA pgraft FROM PUBLIC;
 GRANT USAGE ON SCHEMA pgraft TO monitoring_role;
 ```
 
@@ -73,42 +76,6 @@ nothing more. pgraft creates no tables.
 
 ---
 
-## Core Tables
-
-### `pgraft.kv`
-Raft-replicated key-value store (etcd-compatible).
-
-| Column      | Type            | Description                |
-|-------------|-----------------|----------------------------|
-| key         | text            | Primary key                |
-| value       | text            | Value for the key          |
-| version     | bigint          | Version number             |
-| created_at  | timestamptz     | Creation timestamp         |
-| updated_at  | timestamptz     | Last update timestamp      |
-
-### `pgraft.applied_entries`
-Tracks which Raft log entries have been applied to PostgreSQL.
-
-| Column      | Type            | Description                |
-|-------------|-----------------|----------------------------|
-| raft_index  | bigint          | Raft log index (PK)        |
-| raft_term   | bigint          | Raft term                  |
-| entry_type  | integer         | Entry type                 |
-| applied_at  | timestamptz     | When applied               |
-
-### `pgraft.log_index_mapping`
-Maps Raft log index to PostgreSQL operation for debugging/recovery.
-
-| Column         | Type            | Description             |
-|----------------|-----------------|-------------------------|
-| raft_index     | bigint          | Raft log index (PK)     |
-| operation_type | text            | Operation type          |
-| target_table   | text            | Target table            |
-| operation_data | jsonb           | Operation data          |
-| applied_at     | timestamptz     | When applied            |
-
----
-
 ## Cluster Management Functions
 
 ### `pgraft.init()`
@@ -139,7 +106,7 @@ SELECT pgraft.add_node(4, '192.168.1.104', 7001);
 
 **Parameters:**
 - `node_id` - The new member's raft ID: its position in its own `pgraft.initial_cluster`
-- `address` - Host of the new member's raft peer listener
+- `address` - Host of the new member's raft peer listener. An IPv6 address may be given in brackets, and is always shown in them
 - `port` - The new member's raft peer port (not its PostgreSQL port)
 
 **Returns:** `boolean` - `true` once the change has been applied, `false`
@@ -193,9 +160,9 @@ SELECT * FROM pgraft.get_cluster_status();
 | leader_id            | bigint  | Current leader's ID            |
 | state                | text    | Node state (leader/follower)   |
 | num_nodes            | integer | Number of cluster nodes        |
-| messages_processed   | bigint  | Total messages processed       |
-| heartbeats_sent      | bigint  | Heartbeats sent                |
-| elections_triggered  | bigint  | Elections triggered            |
+| messages_processed   | bigint  | Raft messages sent and received since the server started |
+| heartbeats_sent      | bigint  | Heartbeats sent to other members since then |
+| elections_triggered  | bigint  | Elections started by this node since then |
 
 ---
 
@@ -291,7 +258,7 @@ Get background worker status information.
 SELECT pgraft.get_worker_state();
 ```
 
-**Returns:** `text` - JSON object with worker state
+**Returns:** `text` - `INITIALIZING`, `RUNNING`, `STOPPING` or `STOPPED`
 
 ---
 
@@ -309,37 +276,51 @@ SELECT pgraft.get_version();
 ## Diagnostic & Debug Functions
 
 ### `pgraft.test()`
-Run internal diagnostic tests.
+Kept for compatibility. It needs the raft layer, which only the background
+worker loads, so in a session it always returns `false`. Use
+`pgraft.get_worker_state()` to see whether pgraft runs.
 
 ```sql
 SELECT pgraft.test();
 ```
 
-**Returns:** `boolean` - Test result
+**Returns:** `boolean` - `false`
 
 ---
 
 ### `pgraft.set_debug(enabled boolean)`
-Enable or disable debug logging.
+Kept for compatibility. It has no effect, because it changes only the
+session that calls it, while raft runs in the background worker. For debug
+messages from the worker set `log_min_messages` to `debug2` in
+`postgresql.conf` and reload the server.
 
 ```sql
 SELECT pgraft.set_debug(true);
 ```
 
-**Returns:** `boolean` — the setting now in effect.
+**Returns:** `boolean`
 
 ---
 
-## Log Replication Functions
+## Log Functions
+
+These functions work on a log of their own, kept in the memory of one node.
+It is not the raft log: it is not replicated, it is lost at a restart, and
+`pgraft.kv_put()` does not use it. To see how far a node has applied the
+raft log, use `pgraft.get_applied_index()`.
+
+`log_append`, `log_commit` and `log_apply` return `true` when the command has
+been queued for the background worker. Whether it succeeded is shown by
+`pgraft.command_status`.
 
 ### `pgraft.log_append(term bigint, data text)`
-Append an entry to the Raft log.
+Append an entry to this log.
 
 ```sql
 SELECT pgraft.log_append(1, 'test data');
 ```
 
-**Returns:** `boolean` - Log index
+**Returns:** `boolean` - `true` once the command is queued
 
 ---
 
@@ -350,7 +331,7 @@ Mark a log entry as committed.
 SELECT pgraft.log_commit(100);
 ```
 
-**Returns:** `boolean`
+**Returns:** `boolean` - `true` once the command is queued
 
 ---
 
@@ -361,7 +342,7 @@ Apply a committed log entry.
 SELECT pgraft.log_apply(100);
 ```
 
-**Returns:** `boolean`
+**Returns:** `boolean` - `true` once the command is queued
 
 ---
 
@@ -372,12 +353,12 @@ Get a specific log entry.
 SELECT pgraft.log_get_entry(100);
 ```
 
-**Returns:** `text` - JSON object with entry data
+**Returns:** `text` - one line that describes the entry
 
 ---
 
 ### `pgraft.log_get_stats()`
-Get log replication statistics.
+Get statistics of this log.
 
 ```sql
 SELECT * FROM pgraft.log_get_stats();
@@ -390,8 +371,8 @@ SELECT * FROM pgraft.log_get_stats();
 | log_size      | bigint | Entries currently in the log             |
 | last_index    | bigint | Index of the newest entry                |
 | commit_index  | bigint | Highest index known to be committed      |
-| last_applied  | bigint | Highest index applied to PostgreSQL      |
-| replicated    | bigint | Entries replicated to followers          |
+| last_applied  | bigint | Highest index marked as applied          |
+| replicated    | bigint | Always 0, as this log is not replicated  |
 | committed     | bigint | Entries committed                        |
 | applied       | bigint | Entries applied                          |
 | errors        | bigint | Errors encountered while applying        |
@@ -399,7 +380,8 @@ SELECT * FROM pgraft.log_get_stats();
 ---
 
 ### `pgraft.log_get_replication_status()`
-Get replication status for all nodes.
+Returns the same row as `pgraft.log_get_stats()`. It does not show other
+nodes.
 
 ```sql
 SELECT * FROM pgraft.log_get_replication_status();
@@ -412,8 +394,8 @@ SELECT * FROM pgraft.log_get_replication_status();
 | log_size      | bigint | Entries currently in the log             |
 | last_index    | bigint | Index of the newest entry                |
 | commit_index  | bigint | Highest index known to be committed      |
-| last_applied  | bigint | Highest index applied to PostgreSQL      |
-| replicated    | bigint | Entries replicated to followers          |
+| last_applied  | bigint | Highest index marked as applied          |
+| replicated    | bigint | Always 0, as this log is not replicated  |
 | committed     | bigint | Entries committed                        |
 | applied       | bigint | Entries applied                          |
 | errors        | bigint | Errors encountered while applying        |
@@ -421,7 +403,7 @@ SELECT * FROM pgraft.log_get_replication_status();
 ---
 
 ### `pgraft.log_sync_with_leader()`
-Synchronize log with leader (follower only).
+Kept for compatibility. It synchronizes nothing.
 
 ```sql
 SELECT pgraft.log_sync_with_leader();
@@ -549,7 +531,9 @@ SELECT pgraft.kv_reset();
 ## Internal Functions
 
 ### `pgraft.replicate_entry(entry_data text)`
-Replicate a log entry (internal use).
+Kept for compatibility. It needs the raft layer, which only the background
+worker loads, so in a session it always fails. Use `pgraft.kv_put()` to
+replicate data.
 
 ```sql
 SELECT pgraft.replicate_entry('{"type":"config","data":"..."}');
@@ -582,7 +566,8 @@ SELECT pgraft.kv_delete_local('local/cache');
 ---
 
 ### `pgraft.get_applied_index()`
-Get the last applied log index.
+Raft index of the last entry this node has applied to its key/value store.
+The difference to the value on the leader is how far a node is behind.
 
 ```sql
 SELECT pgraft.get_applied_index();
@@ -593,7 +578,8 @@ SELECT pgraft.get_applied_index();
 ---
 
 ### `pgraft.record_applied_index(index bigint)`
-Record that a log index has been applied.
+Internal use; the background worker keeps this position itself. Do not call
+it: `pgraft.get_applied_index()` then reports the given number.
 
 ```sql
 SELECT pgraft.record_applied_index(100);
@@ -604,7 +590,8 @@ SELECT pgraft.record_applied_index(100);
 ---
 
 ### `pgraft.get_queue_status()`
-Get message queue status.
+Commands that are waiting for the background worker, oldest first. The queue
+is normally empty; `pgraft.command_status` also shows processed commands.
 
 ```sql
 SELECT * FROM pgraft.get_queue_status();
@@ -769,11 +756,14 @@ SELECT pgraft.kv_get('app/config');
 ### Monitor Replication
 
 ```sql
--- Check replication status
-SELECT * FROM pgraft.log_get_replication_status();
+-- On each node: raft index applied so far
+SELECT pgraft.get_applied_index();
 
--- View log statistics
-SELECT * FROM pgraft.log_get_stats();
+-- On each node: entries waiting to be applied, and any that failed
+SELECT queue_depth, last_applied_index, retry_index FROM pgraft.apply_queue_status;
+
+-- On the leader: which members it can reach
+SELECT "memberID", status FROM pgraft.member_list;
 ```
 
 ---
@@ -784,9 +774,9 @@ SELECT * FROM pgraft.log_get_stats();
 |----------------------|------------------------------------------------------------------------|
 | Cluster Management   | `pgraft.add_node`, `pgraft.remove_node` (`pgraft.init` is compatibility only) |
 | Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
-| Log Replication      | `pgraft.log_*` functions                                               |
+| Separate log         | `pgraft.log_*` functions; not the raft log                             |
 | Key-Value Store      | `pgraft.kv_*` functions                                                |
-| Diagnostics          | `pgraft.test`, `pgraft.set_debug`, `pgraft.get_queue_status`           |
+| Diagnostics          | `pgraft.get_command_status`, `pgraft.get_queue_status`, `pgraft.get_apply_queue_stats` |
 
 ---
 
@@ -795,7 +785,7 @@ SELECT * FROM pgraft.log_get_stats();
 1. **Leader-Only Operations**: Always check `pgraft.is_leader()` before calling functions that modify cluster state
 2. **Read Operations**: Can be performed on any node (leader or follower)
 3. **Error Handling**: Wrap cluster operations in exception handlers
-4. **Monitoring**: Regularly check `pgraft.get_cluster_status()` and `pgraft.log_get_replication_status()`
+4. **Monitoring**: Regularly check `pgraft.get_cluster_status()`, and compare `pgraft.get_applied_index()` between the nodes
 
 ```sql
 -- Example: Safe node addition
