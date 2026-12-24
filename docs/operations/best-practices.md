@@ -170,7 +170,8 @@ pg_ctl start -D /data/node2
 2. **Then upgrade leader:**
 ```bash
 # On leader, wait for followers to be healthy
-# Then upgrade leader last
+# Then hand leadership over and upgrade the old leader last
+psql -c "SELECT pgraft.transfer_leadership();"
 pg_ctl stop -D /data/node1
 # Install new version
 pg_ctl start -D /data/node1

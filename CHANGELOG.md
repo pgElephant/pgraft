@@ -21,6 +21,13 @@ maintained on the `V2_STABLE` branch.
   ends the wait, such as a cancel request or a statement timeout, names
   the client ID to look up in `pgraft.command_status`, which now shows
   the client ID of membership changes as well (#89).
+- `pgraft.transfer_leadership(node_id)` hands leadership to the named
+  voting member, and `pgraft.transfer_leadership()` to the reachable
+  follower whose log is the most up to date. Run on the leader before
+  maintenance, it returns the new leader's ID once that node has taken
+  over, so the cluster is not left without a leader for an election
+  timeout. A target that is not a voting member or not reachable is
+  refused with an error (#80).
 
 ### Fixed
 

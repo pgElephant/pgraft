@@ -1961,6 +1961,191 @@ func pgraft_go_remove_peer(nodeID C.int) (rc C.int) {
 	return 0
 }
 
+// Return codes of pgraft_go_transfer_leadership, next to proposeNotRunning
+// and proposeStopped.  A positive value is the ID of the new leader.
+const (
+	transferNotLeader   = -10 // this node is not the leader
+	transferNotVoter    = -11 // the target is not a voting member
+	transferUnreachable = -12 // the target has not been heard from
+	transferNoTarget    = -13 // no follower can take over
+	transferFailed      = -14 // the target did not take over
+)
+
+var (
+	errTransferNotLeader   = errors.New("this node is not the leader")
+	errTransferNotVoter    = errors.New("not a voting member")
+	errTransferUnreachable = errors.New("not reachable")
+	errTransferNoTarget    = errors.New("no reachable voting follower")
+	errTransferFailed      = errors.New("leadership was not transferred")
+)
+
+// transferPollInterval is how often a transfer in progress is checked.
+const transferPollInterval = 20 * time.Millisecond
+
+// transferErrorCode maps an error from transferLeadership to the code
+// returned to C.
+func transferErrorCode(err error) C.int {
+	switch {
+	case errors.Is(err, errTransferNotLeader):
+		return transferNotLeader
+	case errors.Is(err, errTransferNotVoter):
+		return transferNotVoter
+	case errors.Is(err, errTransferUnreachable):
+		return transferUnreachable
+	case errors.Is(err, errTransferNoTarget):
+		return transferNoTarget
+	case errors.Is(err, errStopped):
+		return proposeStopped
+	default:
+		return transferFailed
+	}
+}
+
+// isVoter says whether id votes in the configuration.  During a joint
+// configuration only the incoming voters count: a member on its way out is
+// a poor choice of leader.
+func isVoter(cfg tracker.Config, id uint64) bool {
+	_, ok := cfg.Voters[0][id]
+	return ok
+}
+
+// checkTransferTarget says whether leadership can be handed to target.
+// raft ignores a transfer to a learner or to a node it does not know, and
+// gives up on an unreachable one only after an election timeout, during
+// which it accepts no proposals; so both are refused here, with the reason.
+func checkTransferTarget(st raft.Status, target uint64, heard func(uint64) bool) error {
+	if !isVoter(st.Config, target) {
+		return errTransferNotVoter
+	}
+	if target != st.ID && !heard(target) {
+		return errTransferUnreachable
+	}
+	return nil
+}
+
+// pickTransferTarget returns the reachable voting follower whose log is the
+// most up to date, the one with the lowest ID if several are level.
+func pickTransferTarget(st raft.Status, heard func(uint64) bool) (uint64, error) {
+	var best, bestMatch uint64
+
+	for id := range st.Config.Voters[0] {
+		if id == st.ID || !heard(id) {
+			continue
+		}
+		pr, ok := st.Progress[id]
+		if !ok {
+			continue
+		}
+		if best == 0 || pr.Match > bestMatch || (pr.Match == bestMatch && id < best) {
+			best, bestMatch = id, pr.Match
+		}
+	}
+	if best == 0 {
+		return 0, errTransferNoTarget
+	}
+	return best, nil
+}
+
+// transferLeadership hands leadership to target, or to the most up to date
+// follower when target is 0, and waits until the new leader is known here.
+// It returns the new leader's ID.  raft brings the target's log up to date
+// first and abandons the transfer after an election timeout; limit bounds
+// the wait in case neither outcome shows.
+func transferLeadership(node raft.Node, target uint64, limit time.Duration) (uint64, error) {
+	st := node.Status()
+	if st.RaftState != raft.StateLeader {
+		return 0, errTransferNotLeader
+	}
+
+	now := time.Now()
+	heard := func(id uint64) bool { return peerHeardRecently(id, now) }
+	if target == 0 {
+		picked, err := pickTransferTarget(st, heard)
+		if err != nil {
+			return 0, err
+		}
+		target = picked
+	} else if err := checkTransferTarget(st, target, heard); err != nil {
+		return 0, fmt.Errorf("node %d is %w", target, err)
+	}
+
+	// Nothing to do, and raft would ignore the request.
+	if target == st.ID {
+		return target, nil
+	}
+
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	node.TransferLeadership(ctx, st.ID, target)
+	cancel()
+
+	deadline := time.NewTimer(limit)
+	defer deadline.Stop()
+	ticker := time.NewTicker(transferPollInterval)
+	defer ticker.Stop()
+
+	for {
+		cur := node.Status()
+		switch {
+		case cur.RaftState != raft.StateLeader && cur.Lead == target:
+			return target, nil
+		case cur.RaftState == raft.StateLeader && cur.LeadTransferee != target:
+			// Still the leader with no transfer pending: raft never
+			// started it, or gave up after an election timeout.
+			return 0, fmt.Errorf("%w: node %d did not take over within the election timeout",
+				errTransferFailed, target)
+		case cur.RaftState != raft.StateLeader && cur.Lead != 0:
+			return 0, fmt.Errorf("%w: node %d became the leader, not node %d",
+				errTransferFailed, cur.Lead, target)
+		}
+
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return 0, fmt.Errorf("%w: no outcome for node %d within %v",
+				errTransferFailed, target, limit)
+		case <-raftCtx.Done():
+			return 0, errStopped
+		case <-stopChan:
+			return 0, errStopped
+		}
+	}
+}
+
+// pgraft_go_transfer_leadership hands leadership to nodeID, or to the most
+// up to date follower when nodeID is 0.  It returns the new leader's ID, or
+// a negative code (see the transfer* constants).
+//
+//export pgraft_go_transfer_leadership
+func pgraft_go_transfer_leadership(nodeID C.int) (rc C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			logError("panic in pgraft_go_transfer_leadership: %v", r)
+			rc = transferFailed
+		}
+	}()
+
+	node, ok := liveNode()
+	if !ok {
+		logError("cannot transfer leadership: raft is not running")
+		return proposeNotRunning
+	}
+	if nodeID < 0 {
+		return transferNotVoter
+	}
+
+	// raft abandons a transfer after one election timeout; allow as long
+	// again for the new leader to be heard from.
+	limit := 2*peerActivityWindow + proposeTimeout
+	leader, err := transferLeadership(node, uint64(nodeID), limit)
+	if err != nil {
+		logError("cannot transfer leadership: %v", err)
+		return transferErrorCode(err)
+	}
+
+	logInfo("leadership transferred to node %d", leader)
+	return C.int(leader)
+}
+
 //export pgraft_go_get_state
 func pgraft_go_get_state() *C.char {
 	raftMutex.RLock()

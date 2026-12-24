@@ -97,6 +97,13 @@ from the log instead of receiving a full snapshot.
   warning when a reload changes one of them.
 - `pgraft.is_leader()` returns false on every node until a leader has
   been elected.
+- `pgraft.transfer_leadership()` runs only on the leader and moves
+  leadership to a reachable voting member. While a transfer is in
+  progress the leader accepts no writes. raft abandons a transfer that
+  has not completed within one election timeout, and the function then
+  fails with the leader unchanged. The background worker handles one
+  command at a time, so membership changes and key/value writes queued
+  on that node wait until the transfer has finished.
 
 ## Worker Restarts
 

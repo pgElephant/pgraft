@@ -19,6 +19,10 @@
 #   8. commit waits      pgraft.write_timeout bounds the wait of kv_put and
 #                        add_node, and a statement timeout or
 #                        pg_cancel_backend() ends it with an error
+#   9. transfer          transfer_leadership moves the leader to a named
+#                        node or to the most up to date follower, loses no
+#                        acknowledged write, and refuses a target that is
+#                        not a voting member or not reachable
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -172,6 +176,39 @@ others() {
     for n in 1 2 3; do
         [ "$n" = "$1" ] || printf '%s ' "$n"
     done
+}
+
+# xfer_refused NODE TARGET PATTERN: transfer_leadership(TARGET) on NODE
+# fails with an error matching PATTERN.
+xfer_refused() {
+    local err
+    err=$(q "$1" "SELECT pgraft.transfer_leadership($2)" 2>&1) && return 1
+    grep -q "$3" <<< "$err"
+}
+
+# xfer_writer NODE: write keys through NODE one at a time until told to
+# stop, recording which writes were acknowledged and which were not.
+# shellcheck disable=SC2329  # run in the background
+xfer_writer() {
+    local i r
+    for i in $(seq 1 300); do
+        [ -e "$WORKDIR/xfer.stop" ] && break
+        r=$(q "$1" "SELECT pgraft.kv_put('xfer_w_$i', 'v')" 2>/dev/null)
+        if [ "$r" = "t" ]; then
+            echo "$i" >> "$WORKDIR/xfer.acked"
+        else
+            echo "$i" >> "$WORKDIR/xfer.failed"
+        fi
+    done
+}
+
+# xfer_acked_on NODE: every write xfer_writer saw acknowledged is on NODE.
+# shellcheck disable=SC2329  # called through wait_for
+xfer_acked_on() {
+    local ids
+    ids=$(paste -sd, "$WORKDIR/xfer.acked")
+    [ "$(q "$1" "SELECT count(*) FROM unnest(ARRAY[$ids]) i
+                 WHERE pgraft.kv_get('xfer_w_' || i) = 'v'")" = "$(wc -l < "$WORKDIR/xfer.acked" | tr -d ' ')" ]
 }
 
 wait_leader() {
@@ -443,6 +480,90 @@ if [ -n "$wpid" ] && kill -STOP "$wpid"; then
                    || fail "kv_put after the wait tests returned '$r'"
 else
     fail "could not stop the pgraft worker of node$waiter (pid '$wpid')"
+fi
+
+# ---------------------------------------------------------------------------
+log "9. leadership transfer"
+old=$leader
+target=$(others "$old" | awk '{print $1}')
+
+xfer_refused "$target" "$old" "only be transferred from the leader" \
+    && pass "follower refuses transfer_leadership" \
+    || fail "follower did not refuse transfer_leadership"
+xfer_refused "$old" 9 "node 9 is not a voting member" \
+    && pass "a node that is not a member is refused as a target" \
+    || fail "transfer to node 9 was not refused as expected"
+is_leader "$old" && pass "node$old is still the leader after the refusals" \
+                 || fail "node$old lost leadership to a refused transfer"
+
+# Writes keep arriving at the leader while it hands over.  Those it
+# acknowledged must survive; only writes that meet the transfer may fail.
+rm -f "$WORKDIR"/xfer.stop "$WORKDIR"/xfer.acked "$WORKDIR"/xfer.failed
+touch "$WORKDIR/xfer.acked" "$WORKDIR/xfer.failed"
+xfer_writer "$old" &
+writer=$!
+wait_for 30 "the writer to get going" test -s "$WORKDIR/xfer.acked"
+sleep 1
+failed_before=$(wc -l < "$WORKDIR/xfer.failed" | tr -d ' ')
+r=$(q "$old" "SELECT pgraft.transfer_leadership($target)")
+touch "$WORKDIR/xfer.stop"
+wait "$writer"
+[ "$r" = "$target" ] && pass "transfer_leadership($target) returned $target" \
+                     || fail "transfer_leadership($target) returned '$r'"
+if leader=$(wait_leader 30 1 2 3) && [ "$leader" = "$target" ]; then
+    pass "all three nodes follow node$target"
+else
+    fail "leader after the transfer is '$leader', expected $target"
+fi
+[ "$failed_before" = 0 ] && pass "no write failed before the transfer" \
+    || fail "$failed_before writes failed before the transfer"
+acked=$(wc -l < "$WORKDIR/xfer.acked" | tr -d ' ')
+log "      $acked writes acknowledged, $(wc -l < "$WORKDIR/xfer.failed" | tr -d ' ') met the transfer"
+[ "$acked" -gt 0 ] && pass "writes were acknowledged up to the transfer" \
+                   || fail "no write was acknowledged before the transfer"
+for n in 1 2 3; do
+    wait_for 30 "acknowledged writes on node$n" xfer_acked_on "$n" \
+        && pass "node$n has every acknowledged write" \
+        || fail "node$n is missing acknowledged writes"
+done
+r=$(q "$target" "SELECT count(*) FROM generate_series(1, 20) k
+                 WHERE pgraft.kv_put('xfer_after_' || k, 'v')")
+[ "$r" = 20 ] && pass "all 20 writes on the new leader succeeded" \
+              || fail "$r of 20 writes on the new leader succeeded"
+is_leader "$old" && fail "node$old still reports is_leader()" \
+                 || pass "node$old stepped down"
+
+# Without an argument the most up to date follower takes over.
+r=$(q "$leader" "SELECT pgraft.transfer_leadership()")
+if [ -n "$r" ] && [ "$r" != "$leader" ] && [[ " $(others "$leader")" == *" $r "* ]]; then
+    pass "transfer_leadership() handed over to node$r"
+else
+    fail "transfer_leadership() returned '$r'"
+fi
+if leader=$(wait_leader 30 1 2 3) && [ "$leader" = "$r" ]; then
+    pass "all three nodes follow node$leader"
+else
+    fail "leader after the transfer is '$leader', expected '$r'"
+fi
+
+# A stopped member is refused by name and passed over when none is named.
+down=$(others "$leader" | awk '{print $1}')
+up=$(others "$leader" | awk '{print $2}')
+stop_node "$down"
+wait_for 30 "node$down to be seen as unreachable" \
+        xfer_refused "$leader" "$down" "node $down is not reachable" \
+    && pass "a member that is down is refused as a target" \
+    || fail "transfer to stopped node$down was not refused as expected"
+is_leader "$leader" && pass "node$leader is still the leader" \
+                    || fail "node$leader lost leadership to a refused transfer"
+r=$(q "$leader" "SELECT pgraft.transfer_leadership()")
+[ "$r" = "$up" ] && pass "transfer_leadership() passed over node$down for node$up" \
+                 || fail "transfer_leadership() returned '$r', expected $up"
+start_node "$down"
+if leader=$(wait_leader 60 1 2 3) && [ "$leader" = "$up" ]; then
+    pass "all three nodes follow node$up"
+else
+    fail "leader after the transfer is '$leader', expected $up"
 fi
 
 # ---------------------------------------------------------------------------

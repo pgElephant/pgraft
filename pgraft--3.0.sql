@@ -45,6 +45,20 @@ LANGUAGE C
 STRICT
 AS 'pgraft', 'pgraft_remove_node';
 
+-- Hand leadership to another voting member before maintenance on the
+-- leader.  Run on the leader; returns the new leader's ID.  Without an
+-- argument the follower with the most up to date log takes over.
+CREATE OR REPLACE FUNCTION pgraft.transfer_leadership(node_id integer)
+RETURNS integer
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_transfer_leadership';
+
+CREATE OR REPLACE FUNCTION pgraft.transfer_leadership()
+RETURNS integer
+LANGUAGE C
+AS 'pgraft', 'pgraft_transfer_leadership';
+
 -- Get cluster status as table with individual columns
 CREATE OR REPLACE FUNCTION pgraft.get_cluster_status()
 RETURNS TABLE(
@@ -560,6 +574,8 @@ ORDER BY m."memberID"::int;
 REVOKE ALL ON FUNCTION pgraft.init() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.add_node(integer, text, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.remove_node(integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.transfer_leadership(integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.transfer_leadership() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.set_debug(boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.test() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_append(bigint, text) FROM PUBLIC;

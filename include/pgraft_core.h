@@ -27,7 +27,8 @@ typedef enum
 	COMMAND_LOG_APPLY = 6,
 	COMMAND_SHUTDOWN = 7,
 	COMMAND_KV_PUT = 8,
-	COMMAND_KV_DELETE = 9
+	COMMAND_KV_DELETE = 9,
+	COMMAND_TRANSFER_LEADERSHIP = 10
 }			COMMAND_TYPE;
 
 /* Command status enum */
@@ -246,6 +247,7 @@ bool		pgraft_queue_is_empty(void);
 bool		pgraft_add_command_to_status(pgraft_command_t *cmd);
 bool		pgraft_get_command_status(int64_t timestamp, pgraft_command_t *status_cmd);
 bool		pgraft_update_command_status(int64_t timestamp, COMMAND_STATUS status, const char *error_message);
+bool		pgraft_set_command_node(int64_t timestamp, int node_id);
 bool		pgraft_remove_completed_commands(void);
 
 /*
@@ -327,6 +329,7 @@ void		pgraft_apply_queue_report_drops(void);
 uint32		pgraft_wait_event_worker_main(void);
 uint32		pgraft_wait_event_kv_apply(void);
 uint32		pgraft_wait_event_membership_change(void);
+uint32		pgraft_wait_event_leadership_transfer(void);
 
 /* Update cluster state from Go layer */
 void		pgraft_update_shared_memory_from_go(void);

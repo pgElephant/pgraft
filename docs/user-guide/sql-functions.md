@@ -52,6 +52,8 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.init()` | superuser, or granted roles |
 | `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
 | `pgraft.remove_node(integer)` | superuser, or granted roles |
+| `pgraft.transfer_leadership(integer)` | superuser, or granted roles |
+| `pgraft.transfer_leadership()` | superuser, or granted roles |
 | `pgraft.set_debug(boolean)` | superuser, or granted roles |
 | `pgraft.test()` | superuser, or granted roles |
 | `pgraft.log_append(bigint, text)` | superuser, or granted roles |
@@ -170,6 +172,45 @@ member returns `true`.
 
 !!! warning "Leader Only"
     Must be called on the leader node. Like `add_node`, it waits until the change has been applied, for at most `pgraft.write_timeout`.
+
+---
+
+### `pgraft.transfer_leadership([node_id integer])`
+Hand leadership to another member without waiting for an election
+timeout, for example before maintenance on the leader.
+
+```sql
+-- Must be called on the leader
+SELECT pgraft.transfer_leadership(2);   -- to node 2
+SELECT pgraft.transfer_leadership();    -- to the most up to date follower
+```
+
+**Parameters:**
+- `node_id` - The raft ID of the member that is to become the leader.
+  Without it, pgraft picks the reachable voting follower whose log is the
+  most up to date, the one with the lowest ID if several are level.
+
+**Returns:** `integer` - the ID of the new leader, once this node has
+seen it take over. Naming the node that is already the leader returns
+its ID and changes nothing. `NULL` if no outcome was reported within 30
+seconds; `pgraft.get_leader()` and `pgraft.command_status` then show
+what happened.
+
+The leader first brings the target's log up to date and then tells it to
+start an election at once, which it wins. Until the new leader is known,
+the old leader accepts no writes: `pgraft.kv_put()` and the other
+writing functions fail during that time and can be retried on the new
+leader. Writes that were acknowledged before the transfer are kept.
+
+The function raises an error, and the leader stays as it is, when:
+
+- it is not called on the leader; the error names the current leader
+- the target is not a voting member of the cluster
+- the target is not reachable: the leader has had no message from it
+  within the last election timeout
+- no argument is given and no voting follower is reachable
+- the target does not take over within one election timeout
+  (`pgraft.election_timeout`), after which raft abandons the transfer
 
 ---
 
@@ -668,10 +709,10 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | Column        | Type    | Description |
 |---------------|---------|-------------|
 | command_id    | bigint  | Unique id of the command |
-| command_type  | text    | `add_node`, `remove_node`, `kv_put`, `kv_delete`, ... |
+| command_type  | text    | `add_node`, `remove_node`, `transfer_leadership`, `kv_put`, `kv_delete`, ... |
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
-| node_id       | integer | Node, for membership commands |
+| node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied) |
 | key           | text    | Key, for key/value commands |
 | client_id     | text    | Id named in the warning when `kv_put`, `kv_delete`, `add_node` or `remove_node` returns `NULL` |
 | error_message | text    | Why the command failed |
@@ -813,7 +854,7 @@ SELECT * FROM pgraft.log_get_stats();
 
 | Category             | Functions                                                              |
 |----------------------|------------------------------------------------------------------------|
-| Cluster Management   | `pgraft.add_node`, `pgraft.remove_node` (`pgraft.init` is compatibility only) |
+| Cluster Management   | `pgraft.add_node`, `pgraft.remove_node`, `pgraft.transfer_leadership` (`pgraft.init` is compatibility only) |
 | Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
 | Log Replication      | `pgraft.log_*` functions                                               |
 | Key-Value Store      | `pgraft.kv_*` functions                                                |

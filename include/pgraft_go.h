@@ -77,6 +77,18 @@ typedef struct pgraft_go_config {
 	int		max_batch_delay;
 } pgraft_go_config_t;
 
+/*
+ * Results of pgraft_go_transfer_leadership, which returns the new leader's
+ * ID on success.  They match the constants in pgraft_go.go.
+ */
+#define PGRAFT_GO_NOT_RUNNING			(-1)
+#define PGRAFT_GO_STOPPED				(-5)
+#define PGRAFT_GO_TRANSFER_NOT_LEADER	(-10)
+#define PGRAFT_GO_TRANSFER_NOT_VOTER	(-11)
+#define PGRAFT_GO_TRANSFER_UNREACHABLE	(-12)
+#define PGRAFT_GO_TRANSFER_NO_TARGET	(-13)
+#define PGRAFT_GO_TRANSFER_FAILED		(-14)
+
 /* Function pointers for Go functions */
 /* Legacy init; the Go library no longer exports it (see pgraft_go_get_init_func) */
 typedef int (*pgraft_go_init_func) (int nodeID, char *address, int port);
@@ -85,6 +97,7 @@ typedef int (*pgraft_go_start_func) (void);
 typedef int (*pgraft_go_stop_func) (void);
 typedef int (*pgraft_go_add_peer_func) (int nodeID, char *address, int port);
 typedef int (*pgraft_go_remove_peer_func) (int nodeID);
+typedef int (*pgraft_go_transfer_leadership_func) (int nodeID);
 typedef char *(*pgraft_go_get_state_func) (void);
 typedef int64_t (*pgraft_go_get_leader_func) (void);
 typedef int64_t (*pgraft_go_get_term_func) (void);
@@ -142,6 +155,7 @@ extern pgraft_go_start_func pgraft_go_get_start_func(void);
 extern pgraft_go_stop_func pgraft_go_get_stop_func(void);
 extern pgraft_go_add_peer_func pgraft_go_get_add_peer_func(void);
 extern pgraft_go_remove_peer_func pgraft_go_get_remove_peer_func(void);
+extern pgraft_go_transfer_leadership_func pgraft_go_get_transfer_leadership_func(void);
 extern pgraft_go_get_leader_func pgraft_go_get_get_leader_func(void);
 extern pgraft_go_get_term_func pgraft_go_get_get_term_func(void);
 extern pgraft_go_is_leader_func pgraft_go_get_is_leader_func(void);

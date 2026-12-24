@@ -501,7 +501,8 @@ pgraft_core_get_shared_memory(void)
 /* Commands whose kv_client_id is set by the caller and may be looked up */
 #define PGRAFT_HAS_CLIENT_ID(c) \
 	(PGRAFT_IS_KV_COMMAND(c) || \
-	 (c)->type == COMMAND_ADD_NODE || (c)->type == COMMAND_REMOVE_NODE)
+	 (c)->type == COMMAND_ADD_NODE || (c)->type == COMMAND_REMOVE_NODE || \
+	 (c)->type == COMMAND_TRANSFER_LEADERSHIP)
 
 /*
  * Find the most recent key/value or membership command whose kv_client_id

@@ -245,16 +245,47 @@ psql -c "SELECT node_id, pgraft.is_leader() FROM pgraft.get_nodes();"
 # Wait for each to rejoin before restarting next
 ```
 
-**2. Finally restart leader:**
+**2. Hand leadership over, then restart the old leader:**
+
+Stopping the leader outright leaves the cluster without one until an
+election timeout has passed, and writes fail for that long. Move
+leadership first with `pgraft.transfer_leadership()`, run on the leader:
+
+```sql
+-- To the follower whose log is the most up to date
+SELECT pgraft.transfer_leadership();
+-- Returns the ID of the new leader, for example: 2
+
+-- Or to a member of your choice
+SELECT pgraft.transfer_leadership(3);
+```
+
+The function returns once the new leader has taken over, which normally
+takes a few heartbeats. Writes sent to the old leader in that moment
+fail and can be retried on the new one; nothing that was acknowledged is
+lost. From then on, send writes to the new leader.
 
 ```bash
-# Last, restart the leader
-# A new leader will be elected automatically
-pg_ctl restart -D $PGDATA
+# The old leader is now a follower
+psql -c "SELECT pgraft.is_leader(), pgraft.get_leader();"
 
-# Verify new leader elected
-psql -c "SELECT pgraft.get_leader();"
+# Restart it like any other follower
+pg_ctl restart -D $PGDATA
 ```
+
+If the transfer is refused or fails, the function raises an error that
+says why and the leader stays as it is:
+
+- the named node is not a voting member, or is not reachable (the leader
+  has not heard from it within the last election timeout)
+- no follower is reachable, when no node is named
+- the target did not take over within one election timeout, for example
+  because it was too far behind to catch up in that time; try again, or
+  name another node
+
+Leadership may move again later if the new leader fails; pgraft does not
+pin it. To keep it away from a node for longer, leave that node stopped
+or remove it.
 
 ### Backup and Restore
 
@@ -415,7 +446,8 @@ FROM pgraft.get_nodes();
 
 ### During Maintenance
 
-1. Start with followers, end with leader
+1. Start with followers, end with leader, and move leadership away with
+   `pgraft.transfer_leadership()` before stopping it
 2. Wait for each node to rejoin before proceeding
 3. Monitor term changes (should be minimal)
 4. Keep majority online at all times
@@ -470,6 +502,7 @@ Key operations:
 - **Form the cluster**: `pgraft.initial_cluster` in `postgresql.conf` on every node
 - **Add node to a running cluster**: `pgraft.add_node()` on leader
 - **Remove node**: `pgraft.remove_node()` on leader
+- **Move leadership before maintenance**: `pgraft.transfer_leadership()` on leader
 - **Monitor**: `pgraft.get_cluster_status()`, `pgraft.get_nodes()`
 - **Verify leader**: `pgraft.is_leader()`, `pgraft.get_leader()`
 

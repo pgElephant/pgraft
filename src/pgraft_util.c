@@ -397,6 +397,37 @@ pgraft_update_command_status(int64_t timestamp, COMMAND_STATUS status, const cha
 }
 
 /*
+ * Record the node a command ended up acting on, for a command that was
+ * queued without one, so that the caller waiting for it can report it.
+ */
+bool
+pgraft_set_command_node(int64_t timestamp, int node_id)
+{
+	pgraft_worker_state_t *state;
+	int			i;
+
+	state = pgraft_worker_get_state();
+	if (state == NULL)
+		return false;
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count; i++)
+	{
+		int			index = (state->status_head + i) % MAX_COMMANDS;
+
+		if (state->status_commands[index].timestamp == timestamp)
+		{
+			state->status_commands[index].node_id = node_id;
+			SpinLockRelease(&state->mutex);
+			return true;
+		}
+	}
+	SpinLockRelease(&state->mutex);
+
+	return false;
+}
+
+/*
  * Remove completed commands from status buffer
  */
 bool

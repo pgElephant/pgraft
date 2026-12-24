@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -30,7 +30,9 @@ it, so the stand-alone test binary must link without them. The tests do
 not call them.
 
 These cover the raft log storage (restart, compaction, and recovery from a
-torn or corrupt record) and the member list the Go layer reports.
+torn or corrupt record), the member list the Go layer reports, and
+leadership transfer: which targets are refused, which follower is picked,
+and how the outcome is recognised.
 
 ## Regression tests
 
@@ -78,6 +80,9 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - rejection of a peer with the wrong `pgraft.initial_cluster_token`
 - `pgraft.write_timeout`, and a statement timeout and
   `pg_cancel_backend()` ending a wait for a commit
+- `transfer_leadership` to a named node and to the most up to date
+  follower while writes arrive, and its refusal of a node that is not a
+  member or is down
 
 It needs no running server. The comment at the top of the script lists
 its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.

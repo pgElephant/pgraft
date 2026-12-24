@@ -37,6 +37,7 @@ PG_FUNCTION_INFO_V1(pgraft_init);
 PG_FUNCTION_INFO_V1(pgraft_init_guc);
 PG_FUNCTION_INFO_V1(pgraft_add_node);
 PG_FUNCTION_INFO_V1(pgraft_remove_node);
+PG_FUNCTION_INFO_V1(pgraft_transfer_leadership);
 PG_FUNCTION_INFO_V1(pgraft_get_cluster_status_table);
 PG_FUNCTION_INFO_V1(pgraft_get_nodes_table);
 PG_FUNCTION_INFO_V1(pgraft_get_leader);
@@ -473,6 +474,100 @@ pgraft_remove_node(PG_FUNCTION_ARGS)
 	if (outcome == MEMBERSHIP_UNKNOWN)
 		PG_RETURN_NULL();
 	PG_RETURN_BOOL(outcome == MEMBERSHIP_APPLIED);
+}
+
+/*
+ * How long transfer_leadership() waits for the background worker to report
+ * the outcome.  raft gives up on a transfer after one election timeout, so
+ * the worker normally answers well within this.
+ */
+#define PGRAFT_TRANSFER_WAIT_TIMEOUT_MS		30000
+#define PGRAFT_TRANSFER_WAIT_POLL_MS		20
+
+/*
+ * Hand leadership to another voting member: the one named, or with no
+ * argument the follower whose log is the most up to date.  Must be run on
+ * the leader.  Returns the new leader's ID once that node has taken over,
+ * raises an error if the transfer is refused or fails, and returns NULL if
+ * no outcome was reported in time.
+ */
+Datum
+pgraft_transfer_leadership(PG_FUNCTION_ARGS)
+{
+	static uint64 call_counter = 0;
+	int32		node_id = 0;
+	char		client_id[64];
+	pgraft_command_t cmd;
+	TimestampTz deadline;
+
+	if (PG_NARGS() > 0)
+	{
+		/* Declared STRICT; guard anyway. */
+		if (PG_ARGISNULL(0))
+			PG_RETURN_NULL();
+
+		node_id = PG_GETARG_INT32(0);
+		if (node_id < 1 || node_id > 1000)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+	}
+
+	if (!pgraft_core_is_leader())
+	{
+		int64_t		leader_id = pgraft_core_get_leader_id();
+
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft: leadership can only be transferred from the leader node"),
+				 leader_id > 0 ?
+				 errdetail("The current leader is node %lld.", (long long) leader_id) :
+				 errdetail("No leader is known yet.")));
+	}
+
+	snprintf(client_id, sizeof(client_id), "pg_%d_t" UINT64_FORMAT,
+			 MyProcPid, ++call_counter);
+
+	if (!pgraft_queue_command(COMMAND_TRANSFER_LEADERSHIP, node_id, NULL, 0,
+							  NULL, client_id))
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("pgraft: could not queue the leadership transfer"),
+				 errhint("The command queue is full; try again later.")));
+
+	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+										   PGRAFT_TRANSFER_WAIT_TIMEOUT_MS);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+
+		if (pgraft_find_command_by_client_id(client_id, &cmd))
+		{
+			if (cmd.status == COMMAND_STATUS_APPLIED)
+				PG_RETURN_INT32(cmd.node_id);
+			if (cmd.status == COMMAND_STATUS_FAILED)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("pgraft: %s", cmd.error_message)));
+		}
+
+		if (GetCurrentTimestamp() >= deadline)
+		{
+			ereport(WARNING,
+					(errmsg("pgraft: leadership transfer was not confirmed within %d ms",
+							PGRAFT_TRANSFER_WAIT_TIMEOUT_MS),
+					 errdetail("It may still take effect later."),
+					 errhint("Check pgraft.get_leader(), and pgraft.command_status for client_id \"%s\".",
+							 client_id)));
+			PG_RETURN_NULL();
+		}
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 PGRAFT_TRANSFER_WAIT_POLL_MS,
+						 pgraft_wait_event_leadership_transfer());
+		ResetLatch(MyLatch);
+	}
 }
 
 
@@ -1141,6 +1236,8 @@ pgraft_command_type_name(COMMAND_TYPE type)
 			return "kv_put";
 		case COMMAND_KV_DELETE:
 			return "kv_delete";
+		case COMMAND_TRANSFER_LEADERSHIP:
+			return "transfer_leadership";
 	}
 	return "unknown";
 }

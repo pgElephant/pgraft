@@ -45,6 +45,10 @@ SELECT pgraft.add_node(4, '127.0.0.1', 7004);
 ERROR:  permission denied for function add_node
 SELECT pgraft.remove_node(4);
 ERROR:  permission denied for function remove_node
+SELECT pgraft.transfer_leadership(2);
+ERROR:  permission denied for function transfer_leadership
+SELECT pgraft.transfer_leadership();
+ERROR:  permission denied for function transfer_leadership
 SELECT pgraft.log_append(1, 'x');
 ERROR:  permission denied for function log_append
 RESET ROLE;

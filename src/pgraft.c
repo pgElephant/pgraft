@@ -51,6 +51,7 @@
 /* Forward declarations */
 static int pgraft_add_node_system(int node_id, const char *address, int port);
 static int pgraft_remove_node_system(int node_id);
+static int pgraft_transfer_leadership_system(int node_id, char *reason, size_t reason_size);
 static int pgraft_log_append_system(const char *log_data, int log_index);
 static int pgraft_log_commit_system(int log_index);
 static int pgraft_log_apply_system(int log_index);
@@ -306,7 +307,31 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
-			
+
+		case COMMAND_TRANSFER_LEADERSHIP:
+			{
+				int			new_leader;
+
+				/*
+				 * Returns once the new leader is known here, or the transfer
+				 * has failed.  node_id 0 lets raft's most up to date follower
+				 * take over; record which one it was.
+				 */
+				new_leader = pgraft_transfer_leadership_system(cmd->node_id,
+															   cmd->error_message,
+															   sizeof(cmd->error_message));
+				if (new_leader > 0)
+				{
+					cmd->node_id = new_leader;
+					cmd->status = COMMAND_STATUS_APPLIED;
+					pgraft_set_command_node(cmd->timestamp, new_leader);
+				}
+				else
+					cmd->status = COMMAND_STATUS_FAILED;
+				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			}
+			break;
+
 		case COMMAND_LOG_APPEND:
 			if (pgraft_log_append_system(cmd->log_data, cmd->log_index) != 0)
 			{
@@ -717,6 +742,20 @@ pgraft_wait_event_membership_change(void)
 
 	if (wait_event == 0)
 		wait_event = WaitEventExtensionNew("PgraftMembershipChange");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
+uint32
+pgraft_wait_event_leadership_transfer(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftLeadershipTransfer");
 	return wait_event;
 #else
 	return PG_WAIT_EXTENSION;
@@ -1463,6 +1502,75 @@ pgraft_remove_node_system(int node_id)
 
 	elog(LOG, "pgraft: node %d removed from the cluster", node_id);
 	return 0;
+}
+
+/*
+ * Hand leadership to node_id, or to the most up to date follower when
+ * node_id is 0.  The Go library checks the target, asks raft to transfer and
+ * waits for the outcome.  Returns the new leader's ID, or -1 with the reason
+ * in *reason.
+ */
+static int
+pgraft_transfer_leadership_system(int node_id, char *reason, size_t reason_size)
+{
+	pgraft_go_transfer_leadership_func transfer_func;
+	int			result;
+
+	if (!pgraft_go_is_loaded() ||
+		(transfer_func = pgraft_go_get_transfer_leadership_func()) == NULL)
+	{
+		snprintf(reason, reason_size,
+				 "cannot transfer leadership: raft is not running");
+		elog(WARNING, "pgraft: %s", reason);
+		return -1;
+	}
+
+	result = transfer_func(node_id);
+	if (result > 0)
+	{
+		/* Let sessions on this node see the new leader at once. */
+		pgraft_update_shared_memory_from_go();
+		elog(LOG, "pgraft: leadership transferred to node %d", result);
+		return result;
+	}
+
+	switch (result)
+	{
+		case PGRAFT_GO_NOT_RUNNING:
+		case PGRAFT_GO_STOPPED:
+			snprintf(reason, reason_size,
+					 "cannot transfer leadership: raft is not running");
+			break;
+		case PGRAFT_GO_TRANSFER_NOT_LEADER:
+			snprintf(reason, reason_size,
+					 "cannot transfer leadership: this node is no longer the leader");
+			break;
+		case PGRAFT_GO_TRANSFER_NOT_VOTER:
+			snprintf(reason, reason_size,
+					 "cannot transfer leadership: node %d is not a voting member",
+					 node_id);
+			break;
+		case PGRAFT_GO_TRANSFER_UNREACHABLE:
+			snprintf(reason, reason_size,
+					 "cannot transfer leadership: node %d is not reachable",
+					 node_id);
+			break;
+		case PGRAFT_GO_TRANSFER_NO_TARGET:
+			snprintf(reason, reason_size,
+					 "cannot transfer leadership: no voting follower is reachable");
+			break;
+		default:
+			if (node_id > 0)
+				snprintf(reason, reason_size,
+						 "leadership was not transferred: node %d did not take over",
+						 node_id);
+			else
+				snprintf(reason, reason_size,
+						 "leadership was not transferred: the chosen follower did not take over");
+			break;
+	}
+	elog(WARNING, "pgraft: %s", reason);
+	return -1;
 }
 
 /*
