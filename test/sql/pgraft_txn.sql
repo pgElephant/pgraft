@@ -125,7 +125,7 @@ SELECT pgraft.kv_revision() - :rev0 AS revision;
 CREATE FUNCTION pg_temp.complaint(txn jsonb) RETURNS text
 LANGUAGE plpgsql AS $$
 BEGIN
-    RETURN 'accepted: ' || pgraft.kv_txn(txn);
+    RETURN 'accepted: ' || pgraft.kv_txn(txn)::text;
 EXCEPTION
     WHEN invalid_parameter_value THEN
         RETURN replace(SQLERRM, 'pgraft_kv: invalid transaction: ', '');
