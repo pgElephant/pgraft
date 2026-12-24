@@ -3305,6 +3305,10 @@ func processReady(rd raft.Ready) {
 	// 4. Send outgoing messages.
 	debugLog("About to send %d messages...", len(rd.Messages))
 	for _, msg := range rd.Messages {
+		if passedOn(msg, raftConfig.ID) {
+			debugLog("not passing on %s from node %d", msg.Type, msg.From)
+			continue
+		}
 		if withholdReadMessage(msg, raftConfig.ID, raftStorage) {
 			debugLog("not sending %s to node %d", msg.Type, msg.To)
 			continue
@@ -3757,6 +3761,15 @@ func withholdReadMessage(msg raftpb.Message, self uint64, st raft.Storage) bool 
 		return err != nil || entryTerm != msg.Term
 	}
 	return false
+}
+
+// passedOn says whether an outgoing message is another node's proposal, which
+// raft passes on when this node has stopped being the leader.  It keeps the
+// name of the original sender, and peers close the connection on a message
+// that does not come from the node they are connected to.  A proposal may be
+// lost at any time, so not sending it is safe.
+func passedOn(msg raftpb.Message, self uint64) bool {
+	return msg.Type == raftpb.MsgProp && msg.From != self
 }
 
 // Return codes of the proposing entry points (pgraft_go_append_log,

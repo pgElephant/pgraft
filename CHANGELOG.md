@@ -200,6 +200,9 @@ maintained on the `V2_STABLE` branch.
 
 ### Fixed
 
+- A node that has stopped being the leader no longer passes on writes it
+  still receives from other members. The new leader refused them and
+  closed the connection between the two nodes (#99).
 - A node that restarts keeps a membership change made since its last
   raft snapshot. If a key/value write had followed the change, the node
   came back with the membership of the snapshot, counted majorities by
