@@ -98,6 +98,11 @@ maintained on the `V2_STABLE` branch.
 
 ### Fixed
 
+- A node that catches up from a raft snapshot takes over the membership
+  the snapshot carries, learners included. It kept the membership it had
+  before, so a member removed in the meantime was still listed and
+  connected to, and one added was missing. A member added that way gets
+  the address `pgraft.initial_cluster` gives it on that node (#95).
 - A node refuses to start when the raft state in `pgraft.data_dir`
   belongs to another member or another cluster, as it does after the
   directory is copied from another node or after `pgraft.initial_cluster`

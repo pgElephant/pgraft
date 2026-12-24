@@ -24,23 +24,25 @@
 #                        receives the log, is not counted towards a commit
 #                        or the leader's quorum, is promoted only once it
 #                        has caught up, and counts as a voter afterwards
-#   8. peer auth         a node with the wrong cluster token is rejected
-#   9. commit waits      pgraft.write_timeout bounds the wait of kv_put and
+#   8. snapshot members  a node that catches up from a snapshot takes over
+#                        the membership the snapshot carries
+#   9. peer auth         a node with the wrong cluster token is rejected
+#  10. commit waits      pgraft.write_timeout bounds the wait of kv_put and
 #                        add_node, and a statement timeout or
 #                        pg_cancel_backend() ends it with an error
-#  10. transfer          transfer_leadership moves the leader to a named
+#  11. transfer          transfer_leadership moves the leader to a named
 #                        node or to the most up to date follower, loses no
 #                        acknowledged write, and refuses a target that is
 #                        not a voting member or not reachable
-#  11. disaster recovery two of the three nodes are lost for good, the third
+#  12. disaster recovery two of the three nodes are lost for good, the third
 #                        recovers the cluster alone with
 #                        pgraft.force_new_cluster, and two fresh nodes are
 #                        added back
-#  12. TLS               a node with TLS and the nodes without it say why
+#  13. TLS               a node with TLS and the nodes without it say why
 #                        they cannot connect; with TLS and client certificate
 #                        authentication on all three the cluster works, and a
 #                        peer whose certificate is from another CA is refused
-#  13. data directory    raft does not start, and says what to do, when
+#  14. data directory    raft does not start, and says what to do, when
 #                        pgraft.data_dir is not set, is relative, or is
 #                        inside the PostgreSQL data directory, also through
 #                        a symbolic link or ".."; nothing is written there
@@ -680,7 +682,46 @@ stop_node 4
 mv "$WORKDIR/node4.log" "$WORKDIR/node4-learner.log"
 
 # ---------------------------------------------------------------------------
-log "8. peer authentication"
+log "8. membership from a snapshot"
+# A learner joins and every node applies the change.  It is then removed
+# while one node is down for longer than the leader keeps its log, so that
+# node never sees the removal as a log entry: it has to take the membership
+# from the snapshot it catches up from.
+create_node 4
+configure 4 existing "$TOKEN" 1 2 3 4
+r=$(q "$leader" "SELECT pgraft.add_learner(4, '127.0.0.1', $(peerport 4))")
+[ "$r" = "t" ] && pass "add_learner(4) returned true" \
+               || fail "add_learner(4) returned '$r'"
+for n in 1 2 3; do
+    wait_for 60 "node4 as a learner on node$n" role_is "$n" 4 learner \
+        && pass "node$n lists node4 as a learner" || fail "node$n does not list node4 as a learner"
+done
+lagger=$(others "$leader" | awk '{print $1}')
+installed=$(grep -c "installed snapshot at index" "$WORKDIR/node$lagger.log" || true)
+stop_node "$lagger"
+r=$(q "$leader" "SELECT pgraft.remove_node(4)")
+[ "$r" = "t" ] && pass "remove_node(4) returned true" \
+               || fail "remove_node(4) returned '$r'"
+wait_for 15 "three members" members_are "$leader" 3 \
+    && pass "leader lists three members" || fail "leader does not list three members"
+for w in 0 1 2 3 4 5 6 7 8 9; do
+    q "$leader" "SELECT count(*) FROM generate_series(1, 8) r, generate_series(1, 20) k
+                 WHERE pgraft.kv_put('mem_${w}_' || k, 'r' || r)" >/dev/null &
+done
+wait
+start_node "$lagger"
+wait_for 120 "node$lagger to hold the final values" kv_is "$lagger" mem_9_20 r8 \
+    && pass "node$lagger caught up" || fail "node$lagger did not catch up"
+r=$(grep -c "installed snapshot at index" "$WORKDIR/node$lagger.log" || true)
+[ "$r" -gt "$installed" ] && pass "node$lagger caught up from a snapshot" \
+    || fail "node$lagger did not catch up from a snapshot"
+wait_for 15 "three members on node$lagger" members_are "$lagger" 3 \
+    && pass "node$lagger took the membership from the snapshot" \
+    || fail "node$lagger lists $(q "$lagger" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)") members, not three"
+leader=$(wait_leader 30 1 2 3) || fail "no leader agreed by nodes 1 2 3"
+
+# ---------------------------------------------------------------------------
+log "9. peer authentication"
 # Peers with the lower raft ID dial the higher ones, so the impostor lists
 # itself first: as ID 1 it dials nodes 2 and 3 claiming to be node 1, with
 # the wrong token.
@@ -709,7 +750,7 @@ l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
     && pass "term unchanged" || fail "term changed"
 
 # ---------------------------------------------------------------------------
-log "9. commit waits"
+log "10. commit waits"
 # With the leader's worker stopped, commands are queued but never proposed,
 # so every wait below can only end through the timeout or a cancel.  The
 # other nodes may elect a new leader meanwhile; that is settled at the end.
@@ -814,7 +855,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "10. leadership transfer"
+log "11. leadership transfer"
 old=$leader
 target=$(others "$old" | awk '{print $1}')
 
@@ -898,7 +939,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "11. disaster recovery"
+log "12. disaster recovery"
 # The survivor is a follower, so the leader is among the nodes that are lost.
 survivor=$(others "$leader" | awk '{print $1}')
 lost1=$(others "$survivor" | awk '{print $1}')
@@ -992,7 +1033,7 @@ leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader at the en
     || fail "nodes disagree on the leader at the end"
 
 # ---------------------------------------------------------------------------
-log "12. TLS"
+log "13. TLS"
 if ! command -v openssl >/dev/null 2>&1; then
     fail "the openssl command is needed to make the test certificates"
 elif ! make_certs; then
@@ -1088,7 +1129,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "13. data directory"
+log "14. data directory"
 
 # refused_data_dir VALUE PATTERN WHAT: start node 4 with pgraft.data_dir set
 # to VALUE and expect its log to match PATTERN.  PostgreSQL itself starts;

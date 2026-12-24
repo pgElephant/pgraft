@@ -2,8 +2,11 @@ package main
 
 import (
 	"fmt"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"go.etcd.io/raft/v3"
@@ -111,5 +114,90 @@ func BenchmarkNodeListPoll(b *testing.B) {
 				pgraft_go_free_string(pgraft_go_get_nodes())
 			}
 		})
+	}
+}
+
+// A snapshot's membership replaces the one the node had: members it drops
+// lose their address and connection record, members it adds get the address
+// initial_cluster gives them, and the saved member list follows.
+func TestAdoptSnapshotMembership(t *testing.T) {
+	isolateNodeListFixture(t)
+	oldStorage, oldConfig, oldConns := raftStorage, raftConfig, connections
+	t.Cleanup(func() {
+		raftStorage, raftConfig, connections = oldStorage, oldConfig, oldConns
+	})
+
+	ps, err := NewPersistentStorage(1, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close()
+	raftStorage = ps
+	raftConfig = &raft.Config{ID: 1}
+	connections = map[uint64]*ManagedConnection{3: {}, 6: {}}
+	peerLastHeard = map[uint64]time.Time{3: time.Now(), 6: time.Now()}
+
+	initialClusterMembers = []clusterMember{
+		{name: "a", addr: "127.0.0.1:7001"},
+		{name: "b", addr: "127.0.0.1:7002"},
+		{name: "c", addr: "127.0.0.1:7003"},
+		{name: "d", addr: "127.0.0.1:7004"},
+		{name: "e", addr: "127.0.0.1:7005"},
+	}
+	nodes = map[uint64]string{
+		1: "127.0.0.1:7001",
+		2: "127.0.0.1:7002",
+		3: "127.0.0.1:7003",
+		6: "127.0.0.1:7006",
+		7: "127.0.0.1:7007",
+	}
+	prev := raftpb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{6, 7}}
+	setConfState(prev)
+
+	// The snapshot covers the removal of voter 3 and learner 6, the
+	// promotion of learner 7, and the addition of voters 4 and 9 and of
+	// learner 5; 9 is not in initial_cluster.
+	cur := raftpb.ConfState{Voters: []uint64{1, 2, 4, 7, 9}, Learners: []uint64{5}}
+	setConfState(cur)
+	adoptSnapshotMembership(prev, cur)
+
+	want := map[uint64]string{
+		1: "127.0.0.1:7001",
+		2: "127.0.0.1:7002",
+		4: "127.0.0.1:7004",
+		5: "127.0.0.1:7005",
+		7: "127.0.0.1:7007",
+	}
+	if fmt.Sprint(nodes) != fmt.Sprint(want) {
+		t.Fatalf("addresses are %v, want %v", nodes, want)
+	}
+	if len(connections) != 0 {
+		t.Fatalf("connections to removed members were kept: %v", connections)
+	}
+	if len(peerLastHeard) != 0 {
+		t.Fatalf("activity records of removed members were kept: %v", peerLastHeard)
+	}
+
+	saved, err := loadMembers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(saved) != fmt.Sprint(want) {
+		t.Fatalf("saved members are %v, want %v", saved, want)
+	}
+
+	got := readNodeListFixture()
+	for id, role := range map[int]string{
+		1: roleVoter, 2: roleVoter, 4: roleVoter, 5: roleLearner, 7: roleVoter, 9: roleVoter,
+	} {
+		member := regexp.MustCompile(fmt.Sprintf(`"id":%d,[^}]*"role":"%s"`, id, role))
+		if !member.MatchString(got) {
+			t.Errorf("member list %s lacks member %d as a %s", got, id, role)
+		}
+	}
+	for _, id := range []string{`"id":3,`, `"id":6,`} {
+		if strings.Contains(got, id) {
+			t.Errorf("member list %s still has a removed member (%s)", got, id)
+		}
 	}
 }

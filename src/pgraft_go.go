@@ -1730,9 +1730,11 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		logError("cannot read the raft snapshot: %v", err)
 		return -1
 	}
+	snapshotPending := false
 	if !raft.IsEmptySnap(snap) {
 		snapshotLastIndex = snap.Metadata.Index
 		if snap.Metadata.Index > startApplied {
+			snapshotPending = true
 			if len(snap.Data) == 0 {
 				logWarning("the raft snapshot at index %d carries no state machine data "+
 					"(it was written by an older release), so the key/value store, at "+
@@ -1808,6 +1810,17 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	}
 	peerActivityWindow = time.Duration(electionTick*tickIntervalMs) * time.Millisecond
 	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
+
+	// The node stopped after storing a snapshot but before applying it, so
+	// the saved member addresses may still be those of the membership it had
+	// before.  Bring them in line with the snapshot's, as applying it does.
+	if snapshotPending && saved != nil {
+		var had raftpb.ConfState
+		for id := range saved {
+			had.Voters = append(had.Voters, id)
+		}
+		adoptSnapshotMembership(had, snap.Metadata.ConfState)
+	}
 
 	// With pgraft.initial_cluster_state = 'existing' this node is joining a
 	// cluster that is already running.  It must not bootstrap a cluster of
@@ -2698,10 +2711,11 @@ func processReady(rd raft.Ready) {
 		}
 		atomic.StoreUint64(&appliedIndex, rd.Snapshot.Metadata.Index)
 		// The snapshot stands in for the configuration changes it covers,
-		// so the membership and each member's role come from it.  Without
-		// this a node that joined from a snapshot would not know that it
-		// or another member is a learner until the next change.
+		// so the membership and each member's role come from it, and the
+		// transport and the saved addresses follow.
+		prev := getConfState()
 		setConfState(rd.Snapshot.Metadata.ConfState)
+		adoptSnapshotMembership(prev, getConfState())
 		if rd.Snapshot.Metadata.Index > snapshotLastIndex {
 			snapshotLastIndex = rd.Snapshot.Metadata.Index
 		}
@@ -3387,6 +3401,40 @@ func updateTransportMembership(prev, cur raftpb.ConfState) {
 	if err := saveMembers(cur); err != nil {
 		logError("cannot save the member addresses: %v", err)
 	}
+}
+
+// adoptSnapshotMembership brings the transport and the saved member addresses
+// in line with the configuration of a snapshot, cur, as a configuration
+// change would have.  prev is the membership this node had until then.  Voters
+// and learners are treated alike: both have a connection and an address.
+//
+// A snapshot carries member IDs but no addresses.  A member it adds that this
+// node has not heard of gets the address pgraft.initial_cluster gives that
+// ID, if any; otherwise it has none until a later change names it.
+func adoptSnapshotMembership(prev, cur raftpb.ConfState) {
+	initialClusterMutex.RLock()
+	initial := append([]clusterMember(nil), initialClusterMembers...)
+	initialClusterMutex.RUnlock()
+
+	nodesMutex.Lock()
+	if nodes == nil {
+		nodes = make(map[uint64]string)
+	}
+	for id := range confMembers(cur) {
+		if _, ok := nodes[id]; ok {
+			continue
+		}
+		if id >= 1 && id <= uint64(len(initial)) {
+			nodes[id] = initial[id-1].addr
+			logInfo("node %d, a member since the snapshot, is at %s", id, nodes[id])
+		} else {
+			logWarning("the snapshot has member %d, whose address is not known; "+
+				"add it to pgraft.initial_cluster on this node", id)
+		}
+	}
+	nodesMutex.Unlock()
+
+	updateTransportMembership(prev, cur)
 }
 
 // confMembers returns every node in a configuration: voters, learners, and
