@@ -226,6 +226,24 @@ messages to find the cause.
   key; `total_bytes` in `pgraft.kv_store_status` shows the current size.
   A write that would grow a full store fails with an error. Both limits
   are applied by the leader, so set them alike on every node.
+- Conditional writes (`pgraft.kv_put_if()`, `pgraft.kv_delete_if()`)
+  and transactions (`pgraft.kv_txn()`) run only on the leader, and wait
+  and time out like the other writes. After a timeout the result is
+  `NULL` and it is not known which branch was taken, or whether the
+  write was applied at all; read the keys before retrying.
+- A transaction takes at most **128** compares and **128** operations in
+  each branch, and may not write the same key twice in one branch. Each
+  compare and each operation names one key; ranges of keys are not
+  accepted. The whole transaction is one raft entry, so it must fit in
+  `pgraft.max_request_bytes`, and the store must have room for the puts
+  of either branch.
+- The store keeps the current value of each key and its revisions, not
+  the earlier values. A read cannot ask for the store as it was at an
+  earlier revision, and there are no change notifications.
+- `pgraft.kv_put()` and `pgraft.kv_delete()` do not report the revision
+  they produced. `pgraft.kv_put_local()`, `pgraft.kv_delete_local()` and
+  `pgraft.kv_reset()` change one node's store only, revisions included,
+  and are for offline repair.
 - A deleted key's space is free at once. `pgraft.kv_compact()` has
   nothing left to do and is kept only for compatibility.
 - The store lives in dynamic shared memory, outside `shared_buffers`,

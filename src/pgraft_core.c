@@ -536,8 +536,7 @@ pgraft_core_get_shared_memory(void)
  * Only key/value commands set kv_client_id; in other commands the field may
  * still hold whatever an earlier command left in the reused queue slot.
  */
-#define PGRAFT_IS_KV_COMMAND(c) \
-	((c)->type == COMMAND_KV_PUT || (c)->type == COMMAND_KV_DELETE)
+#define PGRAFT_IS_KV_COMMAND(c)	PGRAFT_IS_KV_COMMAND_TYPE((c)->type)
 
 /* Commands whose kv_client_id is set by the caller and may be looked up */
 #define PGRAFT_HAS_CLIENT_ID(c) \

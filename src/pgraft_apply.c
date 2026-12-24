@@ -396,6 +396,39 @@ pgraft_apply_shutdown(void)
 }
 
 /*
+ * Leave the outcome of a transaction for the backend that is waiting for it.
+ *
+ * Every node works out the same outcome from the raft entry, but only the
+ * node the transaction was sent to has a backend waiting, and only that node
+ * has a command queued under the entry's client id.  The outcome must be in
+ * place before the command is marked applied, which is what wakes the
+ * backend.
+ */
+static void
+pgraft_apply_post_txn_result(const char *client_id,
+							 const pgraft_kv_txn_result_t *txn_result)
+{
+	pgraft_command_t cmd;
+	char	   *response;
+
+	if (!pgraft_find_command_by_client_id(client_id, &cmd) ||
+		cmd.type != COMMAND_KV_TXN)
+		return;
+
+	/* Without the responses the backend reports that it does not know. */
+	if (txn_result->incomplete)
+		return;
+
+	response = pgraft_json_create_kv_txn_result(txn_result);
+	if (response == NULL)
+		return;
+
+	pgraft_kv_post_result(client_id, txn_result->succeeded,
+						  txn_result->revision, response);
+	pfree(response);
+}
+
+/*
  * Apply KV operation from JSON data
  *
  * Returns PGRAFT_APPLY_OK, PGRAFT_APPLY_REJECTED (the entry is invalid in a
@@ -409,6 +442,7 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 	char *key = NULL;
 	char *value = NULL;
 	char *client_id = NULL;
+	char *type = NULL;
 	const char *reject_reason = NULL;
 	int op_type = -1;
 	int kv_result = PGRAFT_KV_OK;
@@ -429,6 +463,28 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 		goto done;
 	}
 	
+	/* A conditional write or a transaction has its own form and its own result. */
+	type = pgraft_json_get_string_field(json_data, "type");
+	if (type != NULL && strcmp(type, "kv_txn") == 0)
+	{
+		pgraft_kv_txn_t txn;
+		pgraft_kv_txn_result_t txn_result;
+		char	   *errmsg = NULL;
+
+		if (pgraft_json_parse_kv_txn(json_data, true, &txn, &errmsg) != 0)
+		{
+			reject_reason = errmsg ? errmsg : "malformed transaction";
+			result = PGRAFT_APPLY_REJECTED;
+		}
+		else
+		{
+			kv_result = pgraft_kv_txn_apply(&txn, (int64_t) raft_index, &txn_result);
+			if (kv_result == PGRAFT_KV_OK && client_id)
+				pgraft_apply_post_txn_result(client_id, &txn_result);
+		}
+		goto finish;
+	}
+
 	/* Parse JSON to extract operation details using json-c */
 	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value) != 0) {
 		reject_reason = "malformed key/value entry";
@@ -465,6 +521,7 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 			break;
 	}
 	
+finish:
 	if (result == PGRAFT_APPLY_OK)
 	{
 		if (kv_result == PGRAFT_KV_OK)
@@ -472,7 +529,8 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 		else if (kv_result == PGRAFT_KV_REJECTED)
 		{
 			/* The key is empty or too long, on every node alike. */
-			reject_reason = "key/value entry refused by the store (invalid key)";
+			if (reject_reason == NULL)
+				reject_reason = "key/value entry refused by the store (invalid key)";
 			result = PGRAFT_APPLY_REJECTED;
 		}
 		else
@@ -502,6 +560,7 @@ done:
 	if (key) pfree(key);
 	if (value) pfree(value);
 	if (client_id) pfree(client_id);
+	if (type) pfree(type);
 	
 	return result;
 }

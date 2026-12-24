@@ -30,6 +30,16 @@ char *pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *k
 /* Parse KV operation from JSON using json-c library */
 int pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, char **key, char **value);
 
+/*
+ * Transactions: parse one from a client's document or from a raft entry,
+ * build the raft entry, and build the document that reports the outcome.
+ */
+int pgraft_json_parse_kv_txn(const char *json_data, bool is_entry,
+							 pgraft_kv_txn_t *txn, char **errmsg);
+char *pgraft_json_create_kv_txn(const pgraft_kv_txn_t *txn, const char *client_id,
+								size_t *json_len);
+char *pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res);
+
 /* Return a palloc'd copy of a string member of a JSON object, or NULL */
 char *pgraft_json_get_string_field(const char *json_data, const char *field);
 

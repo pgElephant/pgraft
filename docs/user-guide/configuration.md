@@ -171,14 +171,16 @@ entry whatever its own settings say.
     `pgraft.kv_put()` accepts. The entry holds the key, the value with
     JSON escaping (a quote, a backslash or a control character takes two
     to six bytes), and about 100 bytes more. A larger write fails with an
-    error and changes nothing.
+    error and changes nothing. A transaction (`pgraft.kv_txn()`) is one
+    entry, with all its compares and both its branches.
 
 `pgraft.quota_backend_bytes`
 :   Largest size of the key/value store, as `total_bytes` in
     `pgraft.kv_store_status` reports it: the keys, the values and 64
     bytes for each key. A `pgraft.kv_put()` that would grow the store
     beyond it fails with an error; deletes and writes that do not grow
-    the store are still accepted. The store lives in shared memory, is
+    the store are still accepted. A transaction needs room for the puts
+    of whichever of its branches adds more. The store lives in shared memory, is
     saved as one file and travels to a lagging node as one snapshot, so
     choose a value the nodes have memory for. Whatever the setting, the
     store is kept below 2 GB, the most a snapshot can carry.

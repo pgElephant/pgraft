@@ -10,6 +10,12 @@
 #      statistics        the counters in pgraft.stats move with the writes,
 #                        the failover and the snapshot below, and the leader
 #                        reports its peers in pgraft.peer_stats
+#      revisions         kv_put_if and kv_txn: of several sessions racing
+#                        kv_put_if on one revision exactly one succeeds, a
+#                        transaction that compares two keys and writes
+#                        others is applied whole or not at all, and every
+#                        node ends up with the same values and revisions,
+#                        also after a snapshot, a restart and a crash
 #   3. follower writes   refused, naming the leader
 #   4. failover          the leader stops promptly, a new one is elected, and
 #                        the old leader catches up when it returns
@@ -291,6 +297,39 @@ kv_wide() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list
 kv_wide_is() { [ "$(kv_wide "$1")" = "$2" ]; }
 # shellcheck disable=SC2329  # called through wait_for
 kv_large_ok() { [ "$(q "$1" "SELECT pgraft.kv_get('blob') = repeat('0123456789', 20000)")" = "t" ]; }
+# kv_entry NODE KEY: the key's value, revisions and version on the node.
+kv_entry() {
+    q "$1" "SELECT concat_ws('|', value, create_revision, mod_revision, version)
+            FROM pgraft.kv_get_entry('$2')"
+}
+# shellcheck disable=SC2329  # called through wait_for
+kv_entry_is() { [ "$(kv_entry "$1" "$2")" = "$3" ]; }
+# shellcheck disable=SC2329  # called through wait_for
+kv_revision_is() { [ "$(q "$1" "SELECT pgraft.kv_revision()")" = "$2" ]; }
+# kv_digest NODE: the store revision and a digest of every key with its
+# value, revisions and version.  Equal on two nodes only if their stores are.
+kv_digest() {
+    q "$1" "SELECT pgraft.kv_revision() || ':' || count(*) || ':' ||
+                   coalesce(md5(string_agg(concat_ws('|', k, md5(e.value), e.create_revision,
+                                                     e.mod_revision, e.version),
+                                           ',' ORDER BY k COLLATE \"C\")), '')
+            FROM json_array_elements_text(pgraft.kv_list_keys()::json) AS k,
+                 pgraft.kv_get_entry(k) AS e"
+}
+# shellcheck disable=SC2329  # called through wait_for
+kv_digest_is() { [ "$(kv_digest "$1")" = "$2" ]; }
+# kv_same_everywhere WHAT NODES...: every one of NODES reaches the digest of
+# the leader's store.  Nothing may be writing meanwhile.
+kv_same_everywhere() {
+    local what=$1 digest n
+    shift
+    digest=$(kv_digest "$leader")
+    for n in "$@"; do
+        wait_for 60 "node$n to match the leader's store" kv_digest_is "$n" "$digest" \
+            && pass "node$n has the leader's values and revisions $what" \
+            || fail "node$n: $(kv_digest "$n"), leader: $digest ($what)"
+    done
+}
 # stat NODE EXPRESSION: evaluate EXPRESSION over the node's pgraft.stats.
 stat() { q "$1" "SELECT $2 FROM pgraft.stats"; }
 # shellcheck disable=SC2329  # called through wait_for
@@ -450,6 +489,85 @@ for n in $(others "$leader"); do
         || fail "follower node$n reports peers"
 done
 
+# Revisions and conditional writes.  Four sessions try to replace the value
+# they all read at the same revision: one must win, on every node's view.
+rev0=$(q "$leader" "SELECT pgraft.kv_revision()")
+r=$(q "$leader" "SELECT succeeded, revision FROM pgraft.kv_put_if('cas', 'start', 0)")
+[ "$r" = "t|$((rev0 + 1))" ] && pass "kv_put_if created a key at the next revision" \
+    || fail "kv_put_if on a new key returned '$r' at revision $rev0"
+r=$(q "$leader" "SELECT succeeded, revision FROM pgraft.kv_put_if('cas', 'again', 0)")
+[ "$r" = "f|$((rev0 + 1))" ] && pass "kv_put_if does not create a key that exists" \
+    || fail "kv_put_if on an existing key with revision 0 returned '$r'"
+cas_rev=$(q "$leader" "SELECT mod_revision FROM pgraft.kv_get_entry('cas')")
+for w in 1 2 3 4; do
+    q "$leader" "SELECT succeeded FROM pgraft.kv_put_if('cas', 'writer$w', $cas_rev)" \
+        > "$WORKDIR/cas.$w" 2>&1 &
+done
+wait
+won=$(cat "$WORKDIR"/cas.[1-4] | grep -cx t)
+lost=$(cat "$WORKDIR"/cas.[1-4] | grep -cx f)
+if [ "$won" = 1 ] && [ "$lost" = 3 ]; then
+    pass "of four sessions racing kv_put_if on one revision, one succeeded"
+else
+    fail "racing kv_put_if: $won succeeded and $lost did not: $(cat "$WORKDIR"/cas.[1-4] | tr '\n' ' ')"
+fi
+winner=$(grep -lx t "$WORKDIR"/cas.[1-4] | head -n 1)
+winner="writer${winner##*.}"
+# Written twice in all: created at one revision, replaced at the next.
+cas_entry="$winner|$cas_rev|$((cas_rev + 1))|2"
+for n in 1 2 3; do
+    wait_for 15 "the winning write on node$n" kv_entry_is "$n" cas "$cas_entry" \
+        && pass "node$n has the winner's value at version 2" \
+        || fail "node$n has '$(kv_entry "$n" cas)' for the raced key, not '$cas_entry'"
+done
+r=$(q "$leader" "SELECT succeeded FROM pgraft.kv_delete_if('cas', $cas_rev)")
+[ "$r" = "f" ] && pass "kv_delete_if refuses a stale revision" \
+               || fail "kv_delete_if with a stale revision returned '$r'"
+
+# A transaction that compares two keys and writes two others.
+q "$leader" "SELECT pgraft.kv_put('txn_a', '1'), pgraft.kv_put('txn_b', '2')" >/dev/null
+txn='{"compare": [{"key": "txn_a", "target": "value", "cmp": "=", "value": "1"},
+                  {"key": "txn_b", "target": "value", "cmp": "=", "value": "2"}],
+      "success": [{"op": "put", "key": "txn_c", "value": "both"},
+                  {"op": "put", "key": "txn_d", "value": "both"}],
+      "failure": [{"op": "put", "key": "txn_c", "value": "neither"},
+                  {"op": "delete", "key": "txn_d"}]}'
+r=$(q "$leader" "SELECT r->>'succeeded', r->>'revision' FROM pgraft.kv_txn('$txn') AS r")
+txn_rev=${r#*|}
+[ "${r%|*}" = "true" ] && pass "a transaction whose compares hold took the success branch" \
+    || fail "the transaction returned '$r'"
+for n in 1 2 3; do
+    wait_for 15 "the transaction on node$n" kv_revision_is "$n" "$txn_rev" \
+        || fail "node$n did not reach revision $txn_rev"
+    if [ "$(kv_entry "$n" txn_c)" = "both|$txn_rev|$txn_rev|1" ] &&
+       [ "$(kv_entry "$n" txn_d)" = "both|$txn_rev|$txn_rev|1" ]; then
+        pass "node$n applied both writes of the transaction at one revision"
+    else
+        fail "node$n after the transaction: '$(kv_entry "$n" txn_c)' and '$(kv_entry "$n" txn_d)'"
+    fi
+done
+# One compare no longer holds: the other branch, again whole and everywhere.
+q "$leader" "SELECT pgraft.kv_put('txn_b', 'changed')" >/dev/null
+r=$(q "$leader" "SELECT r->>'succeeded', r->>'revision', r->'responses' FROM pgraft.kv_txn('$txn') AS r")
+fail_rev=$(cut -d'|' -f2 <<< "$r")
+if [ "$(cut -d'|' -f1 <<< "$r")" = "false" ] && [ "$fail_rev" = $((txn_rev + 2)) ] &&
+   [ "$(cut -d'|' -f3 <<< "$r")" = '[{"op": "put"}, {"op": "delete", "deleted": 1}]' ]; then
+    pass "a transaction with a compare that fails took the failure branch"
+else
+    fail "the second transaction returned '$r'"
+fi
+for n in 1 2 3; do
+    wait_for 15 "the second transaction on node$n" kv_revision_is "$n" "$fail_rev" \
+        || fail "node$n did not reach revision $fail_rev"
+    if [ "$(kv_entry "$n" txn_c)" = "neither|$txn_rev|$fail_rev|2" ] &&
+       [ "$(q "$n" "SELECT pgraft.kv_exists('txn_d')")" = "f" ]; then
+        pass "node$n applied the failure branch whole"
+    else
+        fail "node$n after the second transaction: '$(kv_entry "$n" txn_c)'"
+    fi
+done
+kv_same_everywhere "after conditional writes" 1 2 3
+
 # ---------------------------------------------------------------------------
 log "3. writes on a follower"
 follower=$(others "$leader" | awk '{print $1}')
@@ -553,6 +671,12 @@ wait_for 60 "the wide keys on node$lagger" kv_wide_is "$lagger" 1100 \
     || fail "node$lagger has $(kv_wide "$lagger") of 1100 values of 2 kB"
 wait_for 30 "the large value on node$lagger" kv_large_ok "$lagger" \
     && pass "node$lagger got the 200 kB value" || fail "node$lagger lacks the 200 kB value"
+# The snapshot carries the revisions: the node that was restored from it
+# reports the same ones as the nodes that applied every write.
+kv_same_everywhere "after catching up from a snapshot" 1 2 3
+r=$(kv_entry "$lagger" cas)
+[ "$r" = "$cas_entry" ] && pass "node$lagger has the raced key's revisions from the snapshot" \
+    || fail "node$lagger has '$r' for the raced key, not '$cas_entry'"
 
 # The store survives a restart.  A fast shutdown saves it, so the node reads
 # it back whole; after an immediate one the file is as old as the last
@@ -568,6 +692,7 @@ kv_large_ok "$lagger" && pass "node$lagger holds the 200 kB value after a restar
 [ "$(grep -c "pgraft_kv: loaded store from" "$WORKDIR/node$lagger.log")" -gt "$loads" ] \
     && pass "node$lagger read the store from its file" \
     || fail "node$lagger did not read the store from its file"
+kv_same_everywhere "after a restart" "$lagger"
 r=$(q "$leader" "SELECT pgraft.kv_put('after_restart', 'yes')")
 [ "$r" = "t" ] && pass "kv_put after the restart returned true" \
                || fail "kv_put after the restart returned '$r'"
@@ -581,6 +706,13 @@ wait_for 60 "node$lagger to recover its store" kv_is "$lagger" after_restart yes
 wait_for 60 "the wide keys on node$lagger" kv_wide_is "$lagger" 1100 \
     && pass "node$lagger holds all 1100 values after a crash" \
     || fail "node$lagger has $(kv_wide "$lagger") of 1100 values after a crash"
+kv_same_everywhere "after a crash" "$lagger"
+# A conditional write still sees the same revision on the recovered node.
+r=$(q "$leader" "SELECT succeeded FROM pgraft.kv_put_if('after_restart', 'again',
+                 (SELECT mod_revision FROM pgraft.kv_get_entry('after_restart')))")
+[ "$r" = "t" ] && pass "kv_put_if on the revision read back succeeded" \
+               || fail "kv_put_if on the revision read back returned '$r'"
+kv_same_everywhere "after a conditional write" 1 2 3
 
 # A deleted key is gone everywhere and its space is given back.
 before=$(q "$leader" "SELECT total_bytes FROM pgraft.kv_store_status")

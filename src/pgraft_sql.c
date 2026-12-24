@@ -1325,6 +1325,8 @@ pgraft_command_type_name(COMMAND_TYPE type)
 			return "kv_put";
 		case COMMAND_KV_DELETE:
 			return "kv_delete";
+		case COMMAND_KV_TXN:
+			return "kv_txn";
 		case COMMAND_TRANSFER_LEADERSHIP:
 			return "transfer_leadership";
 	}
@@ -1437,8 +1439,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 	for (i = 0; i < nrows; i++)
 	{
 		pgraft_command_status_row *cmd = &rows[i];
-		bool		is_kv = (cmd->type == COMMAND_KV_PUT ||
-							 cmd->type == COMMAND_KV_DELETE);
+		bool		is_kv = PGRAFT_IS_KV_COMMAND_TYPE(cmd->type);
 		Datum		values[8];
 		bool		nulls[8];
 

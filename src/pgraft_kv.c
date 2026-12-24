@@ -82,11 +82,11 @@ static dsa_area *kv_area = NULL;
 #define PGRAFT_KV_INDEX_MIN			1024
 
 /*
- * Image header.  revision and the reserved fields are zero for now.  They
- * leave room for store-wide state (a revision counter, the next lease ID,
- * the sizes of sections that follow the entries, such as leases or a history
- * of changes) without a new layout: an image written today reads as one with
- * revision 0 and no such sections.
+ * Image header.  revision is the store revision.  The reserved fields are
+ * zero for now.  They leave room for more store-wide state (the next lease
+ * ID, the sizes of sections that follow the entries, such as leases or a
+ * history of changes) without a new layout: an image written today reads as
+ * one with no such sections.
  */
 typedef struct pgraft_kv_file_header
 {
@@ -178,6 +178,8 @@ pgraft_kv_init_shared_memory(void)
 		/* Locks (see pgraft_kv.h) */
 		g_kv_store->lock = &(GetNamedLWLockTranche("pgraft_kv"))[0].lock;
 		g_kv_store->persist_lock = &(GetNamedLWLockTranche("pgraft_kv"))[1].lock;
+		g_kv_store->result_lock = &(GetNamedLWLockTranche("pgraft_kv"))[2].lock;
+		g_kv_store->revision = PGRAFT_KV_FIRST_REVISION;
 #if PG_VERSION_NUM >= 190000
 		g_kv_store->area_tranche = LWLockNewTrancheId("pgraft_kv_area");
 #else
@@ -441,6 +443,118 @@ pgraft_kv_advance_applied_locked(pgraft_kv_store_t *store, int64_t log_index)
 }
 
 /*
+ * Compare two byte strings the way keys are ordered: bytewise, a prefix
+ * before the strings it starts.
+ */
+static int
+pgraft_kv_bytes_cmp(const char *a, size_t alen, const char *b, size_t blen)
+{
+	int			cmp = memcmp(a, b, Min(alen, blen));
+
+	if (cmp == 0 && alen != blen)
+		cmp = (alen < blen) ? -1 : 1;
+	return cmp;
+}
+
+/*
+ * Put the new entry newdp where pos says its key is (found) or belongs, as
+ * the write that produces store revision "revision".  The caller holds the
+ * store lock exclusively, has made room in the index array, and sets the
+ * store's revision.  Nothing here can fail.
+ */
+static void
+pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
+							 dsa_pointer newdp, int64_t revision,
+							 int64_t log_index, int64_t timestamp)
+{
+	pgraft_kv_entry_t *entry = pgraft_kv_entry_at(newdp);
+	dsa_pointer *index = pgraft_kv_index(store);
+
+	entry->updated_at = timestamp;
+	entry->log_index = log_index;
+	entry->mod_revision = revision;
+
+	if (found)
+	{
+		/* Replace the entry; the old one's memory is free at once. */
+		pgraft_kv_entry_t *old = pgraft_kv_entry_at(index[pos]);
+
+		entry->version = old->version + 1;
+		entry->created_at = old->created_at;
+		entry->create_revision = old->create_revision;
+		store->total_bytes += (int64_t) entry->value_len - (int64_t) old->value_len;
+		dsa_free(kv_area, index[pos]);
+		index[pos] = newdp;
+	}
+	else
+	{
+		entry->version = 1;
+		entry->created_at = timestamp;
+		entry->create_revision = revision;
+		memmove(&index[pos + 1], &index[pos],
+				(size_t) (store->num_entries - pos) * sizeof(dsa_pointer));
+		index[pos] = newdp;
+		store->num_entries++;
+		store->total_bytes += PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
+	}
+
+	store->puts++;
+	store->total_operations++;
+}
+
+/*
+ * Remove the entry at pos and free its memory.  The caller holds the store
+ * lock exclusively and sets the store's revision.
+ */
+static void
+pgraft_kv_remove_entry_locked(pgraft_kv_store_t *store, int64_t pos)
+{
+	dsa_pointer *index = pgraft_kv_index(store);
+	pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[pos]);
+
+	store->total_bytes -= PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
+	dsa_free(kv_area, index[pos]);
+	memmove(&index[pos], &index[pos + 1],
+			(size_t) (store->num_entries - pos - 1) * sizeof(dsa_pointer));
+	store->num_entries--;
+	store->deletes++;
+	store->total_operations++;
+}
+
+/*
+ * Copy an entry into *item.  flags are for palloc_extended(); with
+ * MCXT_ALLOC_NO_OOM, returns false if memory runs out.  Caller holds the
+ * store lock.
+ */
+static bool
+pgraft_kv_copy_item(const pgraft_kv_entry_t *entry, pgraft_kv_item_t *item,
+					bool keys_only, int flags)
+{
+	item->value = NULL;
+	item->key = palloc_extended((Size) entry->key_len + 1, flags);
+	if (item->key == NULL)
+		return false;
+	memcpy(item->key, PGRAFT_KV_ENTRY_KEY(entry), (size_t) entry->key_len + 1);
+	if (!keys_only)
+	{
+		item->value = palloc_extended((Size) entry->value_len + 1,
+									  flags | MCXT_ALLOC_HUGE);
+		if (item->value == NULL)
+			return false;
+		memcpy(item->value, PGRAFT_KV_ENTRY_VALUE(entry),
+			   (size_t) entry->value_len + 1);
+	}
+	item->key_len = entry->key_len;
+	item->value_len = entry->value_len;
+	item->version = entry->version;
+	item->log_index = entry->log_index;
+	item->create_revision = entry->create_revision;
+	item->mod_revision = entry->mod_revision;
+	item->lease_id = entry->lease_id;
+	return true;
+}
+
+/*
  * Highest Raft index reflected in the store.
  */
 int64_t
@@ -496,8 +610,6 @@ int
 pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	pgraft_kv_entry_t *entry;
-	dsa_pointer *index;
 	dsa_pointer newdp;
 	size_t		key_len;
 	size_t		value_len;
@@ -549,35 +661,10 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 		return PGRAFT_KV_NO_MEMORY;
 	}
 
-	entry = pgraft_kv_entry_at(newdp);
-	entry->updated_at = timestamp;
-	entry->log_index = log_index;
-	index = pgraft_kv_index(store);
-
-	if (found)
-	{
-		/* Replace the entry; the old one's memory is free at once. */
-		pgraft_kv_entry_t *old = pgraft_kv_entry_at(index[pos]);
-
-		entry->version = old->version + 1;
-		entry->created_at = old->created_at;
-		store->total_bytes += (int64_t) value_len - (int64_t) old->value_len;
-		dsa_free(kv_area, index[pos]);
-		index[pos] = newdp;
-	}
-	else
-	{
-		entry->version = 1;
-		entry->created_at = timestamp;
-		memmove(&index[pos + 1], &index[pos],
-				(size_t) (store->num_entries - pos) * sizeof(dsa_pointer));
-		index[pos] = newdp;
-		store->num_entries++;
-		store->total_bytes += PGRAFT_KV_ENTRY_BYTES(key_len, value_len);
-	}
-
-	store->puts++;
-	store->total_operations++;
+	/* Every put changes the store, so every put is a new revision. */
+	store->revision++;
+	pgraft_kv_place_entry_locked(store, pos, found, newdp, store->revision,
+								 log_index, timestamp);
 
 	/*
 	 * Only ever advance.  This value is saved with the store and is what we
@@ -668,16 +755,9 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	pos = pgraft_kv_search(store, key, strlen(key), &found);
 	if (found)
 	{
-		dsa_pointer *index = pgraft_kv_index(store);
-		pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[pos]);
-
-		store->total_bytes -= PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
-		dsa_free(kv_area, index[pos]);
-		memmove(&index[pos], &index[pos + 1],
-				(size_t) (store->num_entries - pos - 1) * sizeof(dsa_pointer));
-		store->num_entries--;
-		store->deletes++;
-		store->total_operations++;
+		/* Deleting a key that is not there changes nothing: no revision. */
+		pgraft_kv_remove_entry_locked(store, pos);
+		store->revision++;
 
 		/* Shrinking is optional, so its failure does not matter. */
 		(void) pgraft_kv_resize_index(store, store->num_entries);
@@ -729,6 +809,57 @@ pgraft_kv_exists(const char *key)
 }
 
 /*
+ * Read one key with its revisions, and the store revision the read saw.
+ */
+bool
+pgraft_kv_get_entry(const char *key, pgraft_kv_item_t *item, int64_t *revision)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int64_t		pos;
+	bool		found = false;
+
+	if (revision)
+		*revision = 0;
+	if (!store || !key)
+		return false;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	pos = pgraft_kv_search(store, key, strlen(key), &found);
+	if (found && item)
+		(void) pgraft_kv_copy_item(pgraft_kv_entry_at(pgraft_kv_index(store)[pos]),
+								   item, false, 0);
+	if (revision)
+		*revision = store->revision;
+	LWLockRelease(store->lock);
+
+	if (found)
+		pg_atomic_fetch_add_u64(&store->gets, 1);
+
+	return found;
+}
+
+int64_t
+pgraft_kv_get_revision(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int64_t		revision;
+
+	if (!store)
+		return 0;
+
+	/* The revision of a store that has not been read yet means nothing. */
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	revision = store->revision;
+	LWLockRelease(store->lock);
+
+	return revision;
+}
+
+/*
  * Copy a range of entries, in key order, out of one state of the store.
  *
  * The store lock is held shared from the first entry to the last, so no
@@ -766,25 +897,8 @@ pgraft_kv_scan(const char *start_key, const char *end_key, int64_t limit,
 	index = pgraft_kv_index(store);
 	for (i = 0; i < n; i++)
 	{
-		pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[first + i]);
-
-		result[i].key = palloc((Size) entry->key_len + 1);
-		memcpy(result[i].key, PGRAFT_KV_ENTRY_KEY(entry), (size_t) entry->key_len + 1);
-		result[i].value = NULL;
-		if (!keys_only)
-		{
-			result[i].value = palloc_extended((Size) entry->value_len + 1,
-											  MCXT_ALLOC_HUGE);
-			memcpy(result[i].value, PGRAFT_KV_ENTRY_VALUE(entry),
-				   (size_t) entry->value_len + 1);
-		}
-		result[i].version = entry->version;
-		result[i].key_len = entry->key_len;
-		result[i].value_len = entry->value_len;
-		result[i].log_index = entry->log_index;
-		result[i].create_revision = entry->create_revision;
-		result[i].mod_revision = entry->mod_revision;
-		result[i].lease_id = entry->lease_id;
+		(void) pgraft_kv_copy_item(pgraft_kv_entry_at(index[first + i]),
+								   &result[i], keys_only, 0);
 	}
 
 	LWLockRelease(store->lock);
@@ -891,6 +1005,7 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 	hdr.total_bytes = store->total_bytes;
 	hdr.total_operations = store->total_operations;
 	hdr.last_applied_index = store->last_applied_index;
+	hdr.revision = store->revision;
 	hdr.puts = store->puts;
 	hdr.deletes = store->deletes;
 	hdr.gets = (int64) pg_atomic_read_u64(&store->gets);
@@ -944,7 +1059,7 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 		hdr->version != PGRAFT_KV_FILE_VERSION ||
 		hdr->header_size != sizeof(pgraft_kv_file_header) ||
 		hdr->entry_header_size != sizeof(pgraft_kv_file_entry) ||
-		hdr->num_entries < 0 || hdr->total_bytes < 0)
+		hdr->num_entries < 0 || hdr->total_bytes < 0 || hdr->revision < 0)
 	{
 		elog(WARNING, "pgraft_kv: %s is not a valid key/value store image", what);
 		return false;
@@ -1047,6 +1162,17 @@ pgraft_kv_build_from_image(const char *image, const pgraft_kv_file_header *hdr,
 		entry->create_revision = fe.create_revision;
 		entry->mod_revision = fe.mod_revision;
 		entry->lease_id = fe.lease_id;
+
+		/*
+		 * An image from before the store had revisions has none.  Give its
+		 * keys the first one, so that none of them looks absent to a
+		 * compare.
+		 */
+		if (entry->mod_revision < PGRAFT_KV_FIRST_REVISION)
+		{
+			entry->create_revision = PGRAFT_KV_FIRST_REVISION;
+			entry->mod_revision = PGRAFT_KV_FIRST_REVISION;
+		}
 	}
 
 	return PGRAFT_KV_OK;
@@ -1070,6 +1196,7 @@ pgraft_kv_install_locked(pgraft_kv_store_t *store,
 	store->total_bytes = hdr->total_bytes;
 	store->total_operations = hdr->total_operations;
 	store->last_applied_index = hdr->last_applied_index;
+	store->revision = Max(hdr->revision, PGRAFT_KV_FIRST_REVISION);
 	store->puts = hdr->puts;
 	store->deletes = hdr->deletes;
 	pg_atomic_write_u64(&store->gets, (uint64) hdr->gets);
@@ -1509,6 +1636,8 @@ pgraft_kv_reset(void)
 	store->total_bytes = 0;
 	store->total_operations = 0;
 	store->last_applied_index = 0;
+	/* Back to the start, so that replaying the log gives the same revisions. */
+	store->revision = PGRAFT_KV_FIRST_REVISION;
 	store->puts = 0;
 	store->deletes = 0;
 	pg_atomic_write_u64(&store->gets, 0);
@@ -1526,25 +1655,112 @@ pgraft_kv_reset(void)
 
 /*
  * By how much a put of key would grow the store's total_bytes.  Negative if
- * it replaces a longer value.
+ * it replaces a longer value.  Caller holds the store lock.
  */
 static int64_t
-pgraft_kv_put_growth(pgraft_kv_store_t *store, const char *key, size_t value_len)
+pgraft_kv_put_growth_locked(pgraft_kv_store_t *store, const char *key,
+							size_t value_len)
 {
-	int64_t		growth;
 	int64_t		pos;
 	bool		found;
 
-	LWLockAcquire(store->lock, LW_SHARED);
 	pos = pgraft_kv_search(store, key, strlen(key), &found);
 	if (found)
-		growth = (int64_t) value_len -
+		return (int64_t) value_len -
 			(int64_t) pgraft_kv_entry_at(pgraft_kv_index(store)[pos])->value_len;
-	else
-		growth = PGRAFT_KV_ENTRY_BYTES(strlen(key), value_len);
-	LWLockRelease(store->lock);
+	return PGRAFT_KV_ENTRY_BYTES(strlen(key), value_len);
+}
 
+/* The same for all the puts of one branch of a transaction. */
+static int64_t
+pgraft_kv_ops_growth_locked(pgraft_kv_store_t *store,
+							const pgraft_kv_txn_op_t *ops, int nops)
+{
+	int64_t		growth = 0;
+	int			i;
+
+	for (i = 0; i < nops; i++)
+	{
+		if (ops[i].type == PGRAFT_KV_PUT)
+			growth += pgraft_kv_put_growth_locked(store, ops[i].key,
+												  strlen(ops[i].value));
+	}
 	return growth;
+}
+
+/*
+ * Raise an error unless this node is the leader.
+ *
+ * Writes are accepted only on the leader.  pgraft_core_is_leader() reads the
+ * shared state under its lock and reports false while no leader is known;
+ * comparing node_id with leader_id directly treated a node whose raft had not
+ * started (both -1) as the leader.
+ */
+static void
+pgraft_kv_check_leader(void)
+{
+	if (!pgraft_core_is_leader())
+	{
+		int64_t		leader_id = pgraft_core_get_leader_id();
+
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft_kv: write operations are only allowed on the leader node"),
+				 leader_id > 0 ?
+				 errdetail("The current leader is node %lld.", (long long) leader_id) :
+				 errdetail("No leader is known yet.")));
+	}
+}
+
+/*
+ * Raise an error if the store has no room for "growth" more bytes.  "what"
+ * names the write for the message.
+ */
+static void
+pgraft_kv_check_quota(int64_t total, int64_t growth, const char *what)
+{
+	int64_t		quota = Min((int64_t) pgraft_guc_quota_backend_bytes,
+							PGRAFT_KV_STORE_BYTES_MAX);
+
+	if (growth > 0 && total + growth > quota)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("pgraft_kv: the key/value store is full"),
+				 errdetail("It holds " INT64_FORMAT " bytes, and %s would add " INT64_FORMAT "; the limit is " INT64_FORMAT " (pgraft.quota_backend_bytes).",
+						   total, what, growth, quota),
+				 errhint("Delete keys that are no longer needed, or raise pgraft.quota_backend_bytes.")));
+}
+
+/*
+ * Check a raft entry against pgraft.max_request_bytes and hand it to the
+ * background worker in shared memory.  payload is freed.  "what" names the
+ * write for the messages, and key is what pgraft.command_status shows.
+ */
+static void
+pgraft_kv_queue_payload(COMMAND_TYPE cmd_type, const char *key, char *payload,
+						size_t payload_len, const char *client_id,
+						const char *what)
+{
+	dsa_area   *area = pgraft_kv_attach();
+	dsa_pointer payload_dp;
+
+	if (payload_len > (size_t) pgraft_guc_max_request_bytes)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("pgraft_kv: the entry for %s is %zu bytes, more than pgraft.max_request_bytes (%d)",
+						what, payload_len, pgraft_guc_max_request_bytes),
+				 errhint("Store a smaller value, or raise pgraft.max_request_bytes on every node.")));
+
+	/* Hand the entry over in shared memory; the worker frees it. */
+	payload_dp = dsa_allocate_extended(area, payload_len + 1, DSA_ALLOC_HUGE);
+	memcpy(dsa_get_address(area, payload_dp), payload, payload_len + 1);
+	pfree(payload);
+
+	if (!pgraft_queue_kv_command(cmd_type, key, payload_dp, payload_len, client_id))
+	{
+		dsa_free(area, payload_dp);
+		elog(ERROR, "pgraft_kv: failed to queue operation for Raft replication");
+	}
 }
 
 /*
@@ -1559,29 +1775,11 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	COMMAND_TYPE cmd_type;
-	dsa_area   *area;
-	dsa_pointer payload_dp;
 	char	   *payload;
+	char	   *what;
 	size_t		payload_len = 0;
 
-	/*
-	 * Writes are accepted only on the leader.  pgraft_core_is_leader() reads
-	 * the shared state under its lock and reports false while no leader is
-	 * known; comparing node_id with leader_id directly treated a node whose
-	 * raft had not started (both -1) as the leader.
-	 */
-	if (!pgraft_core_is_leader())
-	{
-		int64_t		leader_id = pgraft_core_get_leader_id();
-
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("pgraft_kv: write operations are only allowed on the leader node"),
-				 leader_id > 0 ?
-				 errdetail("The current leader is node %lld.", (long long) leader_id) :
-				 errdetail("No leader is known yet.")));
-		return -1;
-	}
+	pgraft_kv_check_leader();
 
 	/* Convert operation type to command type */
 	if (op_type == PGRAFT_KV_PUT) {
@@ -1593,54 +1791,499 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 		return -1;
 	}
 
-	area = pgraft_kv_attach();
+	(void) pgraft_kv_attach();
+	what = psprintf("key \"%s\"", key);
 
 	/* The raft entry, as every node will apply it. */
 	payload = pgraft_json_create_kv_operation(op_type, key, value, client_id, &payload_len);
 	if (payload == NULL)
 		elog(ERROR, "pgraft_kv: failed to build the raft entry for key \"%s\"", key);
 
-	if (payload_len > (size_t) pgraft_guc_max_request_bytes)
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("pgraft_kv: the entry for key \"%s\" is %zu bytes, more than pgraft.max_request_bytes (%d)",
-						key, payload_len, pgraft_guc_max_request_bytes),
-				 errhint("Store a smaller value, or raise pgraft.max_request_bytes on every node.")));
-
 	if (op_type == PGRAFT_KV_PUT)
 	{
-		int64_t		growth = pgraft_kv_put_growth(store, key, strlen(value));
-		int64_t		quota = Min((int64_t) pgraft_guc_quota_backend_bytes,
-								PGRAFT_KV_STORE_BYTES_MAX);
+		int64_t		growth;
 		int64_t		total;
 
 		LWLockAcquire(store->lock, LW_SHARED);
+		growth = pgraft_kv_put_growth_locked(store, key, strlen(value));
 		total = store->total_bytes;
 		LWLockRelease(store->lock);
 
-		if (growth > 0 && total + growth > quota)
-			ereport(ERROR,
-					(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-					 errmsg("pgraft_kv: the key/value store is full"),
-					 errdetail("It holds " INT64_FORMAT " bytes, and storing key \"%s\" would add " INT64_FORMAT "; the limit is " INT64_FORMAT " (pgraft.quota_backend_bytes).",
-							   total, key, growth, quota),
-					 errhint("Delete keys that are no longer needed, or raise pgraft.quota_backend_bytes.")));
+		/* The entry's own size is checked first, as it always was. */
+		if (payload_len <= (size_t) pgraft_guc_max_request_bytes)
+			pgraft_kv_check_quota(total, growth, psprintf("storing %s", what));
 	}
 
-	/* Hand the entry over in shared memory; the worker frees it. */
-	payload_dp = dsa_allocate_extended(area, payload_len + 1, DSA_ALLOC_HUGE);
-	memcpy(dsa_get_address(area, payload_dp), payload, payload_len + 1);
-	pfree(payload);
-
-	if (!pgraft_queue_kv_command(cmd_type, key, payload_dp, payload_len, client_id))
-	{
-		dsa_free(area, payload_dp);
-		elog(ERROR, "pgraft_kv: failed to queue operation for Raft replication");
-		return -1;
-	}
+	pgraft_kv_queue_payload(cmd_type, key, payload, payload_len, client_id, what);
 
 	elog(DEBUG1, "pgraft_kv: operation queued for Raft replication (type=%d, key=%s)", op_type, key);
 	return 0;
+}
+
+/*
+ * Check a transaction against the rules for proposing one.
+ *
+ * These are applied where the transaction is proposed and not where it is
+ * applied: a node applies every committed entry.  Keys follow the rules of
+ * pgraft.kv_put().  As in etcd, one branch may not write the same key twice,
+ * so that a key changes at most once per revision.
+ */
+char *
+pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn)
+{
+	const pgraft_kv_txn_op_t *branches[2];
+	int			nops[2];
+	int			b;
+	int			i;
+	int			j;
+
+	branches[0] = txn->success;
+	nops[0] = txn->nsuccess;
+	branches[1] = txn->failure;
+	nops[1] = txn->nfailure;
+
+	if (txn->ncompares > PGRAFT_KV_TXN_MAX_OPS ||
+		txn->nsuccess > PGRAFT_KV_TXN_MAX_OPS ||
+		txn->nfailure > PGRAFT_KV_TXN_MAX_OPS)
+		return psprintf("a transaction takes at most %d compares and %d operations in each branch",
+						PGRAFT_KV_TXN_MAX_OPS, PGRAFT_KV_TXN_MAX_OPS);
+
+	for (i = 0; i < txn->ncompares + txn->nsuccess + txn->nfailure; i++)
+	{
+		const char *key;
+		size_t		key_len;
+
+		if (i < txn->ncompares)
+			key = txn->compares[i].key;
+		else if (i < txn->ncompares + txn->nsuccess)
+			key = txn->success[i - txn->ncompares].key;
+		else
+			key = txn->failure[i - txn->ncompares - txn->nsuccess].key;
+
+		key_len = strlen(key);
+		if (key_len == 0)
+			return pstrdup("a key cannot be empty");
+		if (key_len > PGRAFT_KV_MAX_KEY_LEN)
+			return psprintf("a key is %zu bytes long; the limit is %d",
+							key_len, PGRAFT_KV_MAX_KEY_LEN);
+		if (strpbrk(key, "\r\n\t"))
+			return psprintf("key \"%s\" contains a newline, tab or carriage return", key);
+	}
+
+	for (i = 0; i < txn->ncompares; i++)
+	{
+		if (txn->compares[i].target != PGRAFT_KV_TARGET_VALUE &&
+			txn->compares[i].number < 0)
+			return psprintf("the compare of key \"%s\" is with a negative number",
+							txn->compares[i].key);
+	}
+
+	for (b = 0; b < 2; b++)
+	{
+		for (i = 0; i < nops[b]; i++)
+		{
+			if (branches[b][i].type == PGRAFT_KV_GET)
+				continue;
+			for (j = 0; j < i; j++)
+			{
+				if (branches[b][j].type != PGRAFT_KV_GET &&
+					strcmp(branches[b][i].key, branches[b][j].key) == 0)
+					return psprintf("key \"%s\" is written more than once in the \"%s\" branch",
+									branches[b][i].key,
+									b == 0 ? "success" : "failure");
+			}
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Queue a transaction for the background worker to process through Raft
+ */
+int
+pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	const char *key = "";
+	char	   *payload;
+	size_t		payload_len = 0;
+	int64_t		growth;
+	int64_t		total;
+
+	pgraft_kv_check_leader();
+	(void) pgraft_kv_attach();
+
+	payload = pgraft_json_create_kv_txn(txn, client_id, &payload_len);
+	if (payload == NULL)
+		elog(ERROR, "pgraft_kv: failed to build the raft entry for a transaction");
+
+	/* Either branch may be the one taken, so there must be room for both. */
+	LWLockAcquire(store->lock, LW_SHARED);
+	growth = Max(pgraft_kv_ops_growth_locked(store, txn->success, txn->nsuccess),
+				 pgraft_kv_ops_growth_locked(store, txn->failure, txn->nfailure));
+	total = store->total_bytes;
+	LWLockRelease(store->lock);
+
+	if (payload_len <= (size_t) pgraft_guc_max_request_bytes)
+		pgraft_kv_check_quota(total, growth, "the transaction");
+
+	/* Something for pgraft.command_status to show. */
+	if (txn->nsuccess > 0)
+		key = txn->success[0].key;
+	else if (txn->ncompares > 0)
+		key = txn->compares[0].key;
+	else if (txn->nfailure > 0)
+		key = txn->failure[0].key;
+
+	pgraft_kv_queue_payload(COMMAND_KV_TXN, key, payload, payload_len, client_id,
+							"the transaction");
+
+	elog(DEBUG1, "pgraft_kv: transaction queued for Raft replication");
+	return 0;
+}
+
+/* Whether a compare holds.  Caller holds the store lock. */
+static bool
+pgraft_kv_compare_holds(pgraft_kv_store_t *store, const pgraft_kv_compare_t *cmp)
+{
+	pgraft_kv_entry_t *entry = NULL;
+	int64_t		pos;
+	int64_t		have = 0;
+	bool		found;
+	int			r;
+
+	pos = pgraft_kv_search(store, cmp->key, strlen(cmp->key), &found);
+	if (found)
+		entry = pgraft_kv_entry_at(pgraft_kv_index(store)[pos]);
+
+	if (cmp->target == PGRAFT_KV_TARGET_VALUE)
+	{
+		/* A key that does not exist has no value to compare. */
+		if (entry == NULL || cmp->value == NULL)
+			return false;
+		r = pgraft_kv_bytes_cmp(PGRAFT_KV_ENTRY_VALUE(entry), entry->value_len,
+								cmp->value, strlen(cmp->value));
+	}
+	else
+	{
+		/* A key that does not exist compares as 0. */
+		if (entry != NULL)
+		{
+			if (cmp->target == PGRAFT_KV_TARGET_VERSION)
+				have = entry->version;
+			else if (cmp->target == PGRAFT_KV_TARGET_CREATE)
+				have = entry->create_revision;
+			else if (cmp->target == PGRAFT_KV_TARGET_MOD)
+				have = entry->mod_revision;
+			else
+				return false;
+		}
+		r = (have > cmp->number) - (have < cmp->number);
+	}
+
+	switch (cmp->op)
+	{
+		case PGRAFT_KV_CMP_EQUAL:
+			return r == 0;
+		case PGRAFT_KV_CMP_NOT_EQUAL:
+			return r != 0;
+		case PGRAFT_KV_CMP_LESS:
+			return r < 0;
+		case PGRAFT_KV_CMP_GREATER:
+			return r > 0;
+	}
+	return false;
+}
+
+/* Whether every key of a transaction is one the store can hold. */
+static bool
+pgraft_kv_txn_keys_ok(const pgraft_kv_txn_t *txn)
+{
+	int			i;
+
+	for (i = 0; i < txn->ncompares; i++)
+	{
+		if (txn->compares[i].key == NULL ||
+			(txn->compares[i].op < PGRAFT_KV_CMP_EQUAL ||
+			 txn->compares[i].op > PGRAFT_KV_CMP_GREATER))
+			return false;
+	}
+	for (i = 0; i < txn->nsuccess + txn->nfailure; i++)
+	{
+		const pgraft_kv_txn_op_t *op = (i < txn->nsuccess) ?
+			&txn->success[i] : &txn->failure[i - txn->nsuccess];
+		size_t		key_len;
+
+		if (op->key == NULL || (op->type == PGRAFT_KV_PUT && op->value == NULL))
+			return false;
+		key_len = strlen(op->key);
+		if (key_len == 0 || key_len > PGRAFT_KV_MAX_KEY_LEN)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Apply a committed transaction.
+ *
+ * The compares are evaluated and the branch they select is applied under one
+ * exclusive hold of the store lock, so no other write can fall between a
+ * compare and the writes that depend on it, and a reader sees the store
+ * before the transaction or after it.  All the memory the branch needs is
+ * allocated before the first change, so running out of it leaves the store as
+ * it was and the entry can be applied again later.
+ *
+ * The operations run in order and each sees the ones before it.  Those that
+ * change the store all carry the same new revision; a transaction that
+ * changes nothing leaves the revision alone.
+ *
+ * Nothing here depends on this node's settings, or the nodes would end up
+ * with different stores.
+ */
+int
+pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
+					pgraft_kv_txn_result_t *result)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	const pgraft_kv_txn_op_t *ops;
+	dsa_pointer *newdp;
+	int64_t		timestamp = GetCurrentTimestamp();
+	int64_t		revision;
+	int64_t		pos;
+	int			maxops;
+	int			nops;
+	int			nputs = 0;
+	int			i;
+	bool		found;
+	bool		succeeded = true;
+	bool		changed = false;
+	bool		shrink = false;
+	bool		have_memory = true;
+
+	memset(result, 0, sizeof(*result));
+
+	if (!store || !txn || !pgraft_kv_txn_keys_ok(txn))
+	{
+		elog(WARNING, "pgraft_kv: invalid transaction");
+		return PGRAFT_KV_REJECTED;
+	}
+
+	(void) pgraft_kv_attach();
+
+	/* Nothing may be palloc'd while the store is half changed. */
+	maxops = Max(Max(txn->nsuccess, txn->nfailure), 1);
+	newdp = palloc(sizeof(dsa_pointer) * maxops);
+	result->responses = palloc0(sizeof(pgraft_kv_txn_response_t) * maxops);
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+
+	for (i = 0; i < txn->ncompares && succeeded; i++)
+		succeeded = pgraft_kv_compare_holds(store, &txn->compares[i]);
+
+	ops = succeeded ? txn->success : txn->failure;
+	nops = succeeded ? txn->nsuccess : txn->nfailure;
+
+	/* Allocate before changing anything, so a failure changes nothing. */
+	for (i = 0; i < nops; i++)
+	{
+		newdp[i] = InvalidDsaPointer;
+		if (ops[i].type != PGRAFT_KV_PUT || !have_memory)
+			continue;
+		newdp[i] = pgraft_kv_new_entry(ops[i].key, strlen(ops[i].key),
+									   ops[i].value, strlen(ops[i].value));
+		if (newdp[i] == InvalidDsaPointer)
+			have_memory = false;
+		else
+			nputs++;
+	}
+	if (have_memory && nputs > 0 &&
+		!pgraft_kv_resize_index(store, store->num_entries + nputs))
+		have_memory = false;
+	if (!have_memory)
+	{
+		for (i = 0; i < nops; i++)
+		{
+			if (newdp[i] != InvalidDsaPointer)
+				dsa_free(kv_area, newdp[i]);
+		}
+		LWLockRelease(store->lock);
+		ereport(WARNING,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("pgraft_kv: out of shared memory applying a transaction of %d operations",
+						nops)));
+		return PGRAFT_KV_NO_MEMORY;
+	}
+
+	revision = store->revision + 1;
+	for (i = 0; i < nops; i++)
+	{
+		pgraft_kv_txn_response_t *resp = &result->responses[i];
+
+		resp->type = ops[i].type;
+		pos = pgraft_kv_search(store, ops[i].key, strlen(ops[i].key), &found);
+
+		switch (ops[i].type)
+		{
+			case PGRAFT_KV_PUT:
+				pgraft_kv_place_entry_locked(store, pos, found, newdp[i],
+											 revision, log_index, timestamp);
+				changed = true;
+				break;
+			case PGRAFT_KV_DELETE:
+				if (found)
+				{
+					pgraft_kv_remove_entry_locked(store, pos);
+					resp->count = 1;
+					changed = true;
+					shrink = true;
+				}
+				break;
+			case PGRAFT_KV_GET:
+				if (found)
+				{
+					resp->count = 1;
+
+					/*
+					 * Without memory for the copy the store is still right;
+					 * only this node's answer to the caller is lost.
+					 */
+					if (!pgraft_kv_copy_item(pgraft_kv_entry_at(pgraft_kv_index(store)[pos]),
+											 &resp->item, false,
+											 MCXT_ALLOC_NO_OOM))
+						result->incomplete = true;
+				}
+				break;
+			default:
+				/* Not an operation; every node skips it alike. */
+				break;
+		}
+	}
+
+	if (changed)
+		store->revision = revision;
+
+	/* Shrinking is optional, so its failure does not matter. */
+	if (shrink)
+		(void) pgraft_kv_resize_index(store, store->num_entries);
+
+	/* The entry has been applied, whether or not it changed anything. */
+	pgraft_kv_advance_applied_locked(store, log_index);
+
+	result->succeeded = succeeded;
+	result->revision = store->revision;
+	result->nresponses = nops;
+
+	LWLockRelease(store->lock);
+
+	pfree(newdp);
+
+	elog(DEBUG1, "pgraft_kv: applied a transaction (%s branch, %d operations, revision " INT64_FORMAT ")",
+		 succeeded ? "success" : "failure", nops, result->revision);
+
+	return PGRAFT_KV_OK;
+}
+
+/*
+ * Leave the outcome of a transaction for the backend waiting for it.
+ *
+ * Called by the background worker, before it marks the command applied.  If
+ * there is no shared memory for the response document the outcome is left
+ * out altogether, and the backend reports that it does not know it.
+ */
+void
+pgraft_kv_post_result(const char *client_id, bool succeeded, int64_t revision,
+					  const char *response)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_result_slot_t *slot;
+	dsa_area   *area;
+	dsa_pointer dp = InvalidDsaPointer;
+	dsa_pointer old;
+	size_t		len = 0;
+
+	if (!store || !client_id || client_id[0] == '\0')
+		return;
+
+	area = pgraft_kv_attach();
+
+	if (response != NULL)
+	{
+		len = strlen(response);
+		dp = dsa_allocate_extended(area, len + 1,
+								   DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+		if (dp == InvalidDsaPointer)
+		{
+			elog(WARNING, "pgraft_kv: out of shared memory for the result of a transaction");
+			return;
+		}
+		memcpy(dsa_get_address(area, dp), response, len + 1);
+	}
+
+	LWLockAcquire(store->result_lock, LW_EXCLUSIVE);
+	slot = &store->results[store->next_result];
+	store->next_result = (store->next_result + 1) % PGRAFT_KV_RESULT_SLOTS;
+	old = (slot->client_id[0] != '\0') ? slot->response : InvalidDsaPointer;
+	strlcpy(slot->client_id, client_id, sizeof(slot->client_id));
+	slot->succeeded = succeeded;
+	slot->revision = revision;
+	slot->response = dp;
+	slot->response_len = len;
+	LWLockRelease(store->result_lock);
+
+	/* An outcome nobody came for. */
+	if (old != InvalidDsaPointer)
+		dsa_free(area, old);
+}
+
+/*
+ * Take the outcome of the transaction queued under client_id.
+ */
+bool
+pgraft_kv_take_result(const char *client_id, bool *succeeded, int64_t *revision,
+					  char **response)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	dsa_area   *area;
+	dsa_pointer dp = InvalidDsaPointer;
+	size_t		len = 0;
+	bool		found = false;
+	int			i;
+
+	*response = NULL;
+	if (!store || !client_id || client_id[0] == '\0')
+		return false;
+
+	area = pgraft_kv_attach();
+
+	LWLockAcquire(store->result_lock, LW_EXCLUSIVE);
+	for (i = 0; i < PGRAFT_KV_RESULT_SLOTS; i++)
+	{
+		pgraft_kv_result_slot_t *slot = &store->results[i];
+
+		if (strcmp(slot->client_id, client_id) != 0)
+			continue;
+		*succeeded = slot->succeeded;
+		*revision = slot->revision;
+		dp = slot->response;
+		len = slot->response_len;
+		slot->client_id[0] = '\0';
+		slot->response = InvalidDsaPointer;
+		found = true;
+		break;
+	}
+	LWLockRelease(store->result_lock);
+
+	if (dp != InvalidDsaPointer)
+	{
+		/* Not an ERROR for lack of memory: the copy in shared memory must go. */
+		*response = palloc_extended(len + 1, MCXT_ALLOC_NO_OOM | MCXT_ALLOC_HUGE);
+		if (*response != NULL)
+			memcpy(*response, dsa_get_address(area, dp), len + 1);
+		dsa_free(area, dp);
+	}
+
+	return found;
 }
 
 /*

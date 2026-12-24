@@ -356,6 +356,75 @@ RETURNS boolean
 LANGUAGE C
 AS 'pgraft', 'pgraft_kv_reset_sql';
 
+-- Revisions and conditional writes.
+--
+-- The store has a revision, which starts at 1 and grows by one with every
+-- write that changes the store.  Each key has the revision that created it
+-- (create_revision), the revision that last changed it (mod_revision) and
+-- the number of writes to it since it was created (version).  They are the
+-- same on every node, and have the meaning etcd gives them.
+
+-- GET ENTRY operation - read a key with its revisions.  Always one row:
+-- revision is the store revision the read saw, and the other columns are
+-- NULL if the key does not exist.
+CREATE OR REPLACE FUNCTION pgraft.kv_get_entry(
+    key text,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_get_entry_sql';
+
+-- REVISION operation - the store revision
+CREATE OR REPLACE FUNCTION pgraft.kv_revision()
+RETURNS bigint
+LANGUAGE C
+AS 'pgraft', 'pgraft_kv_revision_sql';
+
+-- PUT IF operation - store a value only if the key's mod_revision is
+-- expected_revision; 0 means the key must not exist.  One raft entry.
+-- succeeded says whether the value was stored, revision is the store
+-- revision afterwards.  Both are NULL (with a WARNING) if the outcome was
+-- not confirmed within pgraft.write_timeout.
+CREATE OR REPLACE FUNCTION pgraft.kv_put_if(
+    key text,
+    value text,
+    expected_revision bigint,
+    OUT succeeded boolean,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_put_if_sql';
+
+-- DELETE IF operation - delete a key only if its mod_revision is
+-- expected_revision.  Returns like pgraft.kv_put_if().
+CREATE OR REPLACE FUNCTION pgraft.kv_delete_if(
+    key text,
+    expected_revision bigint,
+    OUT succeeded boolean,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_delete_if_sql';
+
+-- TXN operation - a transaction: {"compare": [...], "success": [...],
+-- "failure": [...]}.  If every compare holds the operations in "success"
+-- are applied, otherwise those in "failure"; all of it is one raft entry.
+-- Returns {"succeeded": ..., "revision": ..., "responses": [...]}, or NULL
+-- (with a WARNING) if the outcome was not confirmed within
+-- pgraft.write_timeout.
+CREATE OR REPLACE FUNCTION pgraft.kv_txn(txn jsonb)
+RETURNS jsonb
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_txn_sql';
+
 -- ============================================================================
 -- Key/Value Store Views
 -- ============================================================================
@@ -623,6 +692,9 @@ REVOKE ALL ON FUNCTION pgraft.kv_put_local(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_delete_local(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_compact() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_reset() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_put_if(text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_delete_if(text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_txn(jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.record_applied_index(bigint) FROM PUBLIC;
 
 -- Read-only introspection: revoke the default grant, then hand it back
@@ -647,6 +719,8 @@ REVOKE ALL ON FUNCTION pgraft.kv_get(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_exists(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_list_keys() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get_stats() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_get_entry(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_revision() FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pgraft.get_cluster_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_nodes() TO PUBLIC;
@@ -668,6 +742,8 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_stats() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_revision() TO PUBLIC;
 
 -- The schema itself must be usable for any of the grants below to matter.
 -- CREATE EXTENSION creates it from the control file with no privileges for

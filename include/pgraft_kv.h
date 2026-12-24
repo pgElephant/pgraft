@@ -17,7 +17,8 @@ typedef enum pgraft_kv_op_type
 {
 	PGRAFT_KV_PUT = 1,
 	PGRAFT_KV_DELETE = 2,
-	PGRAFT_KV_GET = 3
+	PGRAFT_KV_GET = 3,
+	PGRAFT_KV_TXN = 4
 } pgraft_kv_op_type_t;
 
 /* Longest key, in bytes.  Values are bounded by pgraft.max_request_bytes. */
@@ -31,10 +32,18 @@ typedef enum pgraft_kv_op_type
  * handle text, which is all the SQL functions and the raft entries carry.
  *
  * log_index is the raft index of the entry that last wrote the key, the same
- * on every node.  create_revision, mod_revision and lease_id are reserved
- * for store revisions and expiring keys and are 0; they are carried in the
- * saved store and in snapshots already, so that using them does not change
- * the layout of either.
+ * on every node.
+ *
+ * The revisions have the meaning etcd gives them.  The store has a revision,
+ * which starts at 1 and grows by one with every write that changes the
+ * store; a transaction that changes several keys is one write.
+ * create_revision is the store revision of the write that created the key,
+ * mod_revision that of the write that last changed it, and version counts
+ * the writes to the key since it was created, starting at 1.  A key that is
+ * deleted and written again starts over.  Every node applies the same
+ * entries in the same order, so all three are the same on every node.
+ *
+ * lease_id is reserved for expiring keys and is 0.
  */
 typedef struct pgraft_kv_entry
 {
@@ -42,8 +51,8 @@ typedef struct pgraft_kv_entry
 	int64_t		created_at;		/* Creation timestamp */
 	int64_t		updated_at;		/* Last update timestamp */
 	int64_t		log_index;		/* Raft index that last wrote this key */
-	int64_t		create_revision;	/* Reserved; 0 */
-	int64_t		mod_revision;	/* Reserved; 0 */
+	int64_t		create_revision;	/* Store revision that created the key */
+	int64_t		mod_revision;	/* Store revision that last changed it */
 	int64_t		lease_id;		/* Reserved; 0 */
 	uint32		key_len;
 	uint32		value_len;
@@ -52,6 +61,31 @@ typedef struct pgraft_kv_entry
 
 #define PGRAFT_KV_ENTRY_KEY(e)		((e)->data)
 #define PGRAFT_KV_ENTRY_VALUE(e)	((e)->data + (e)->key_len + 1)
+
+/* Revision of a store that has never been written to, as in etcd */
+#define PGRAFT_KV_FIRST_REVISION	1
+
+/*
+ * The outcome of a transaction, kept for the backend that waits for it.
+ *
+ * Every node works out the same outcome when it applies the entry, but only
+ * the node the transaction was sent to has a backend waiting.  The worker
+ * leaves the outcome here before it marks the command applied, and the
+ * backend takes it.  The slots are used in turn, so an outcome nobody takes
+ * (its backend was cancelled or timed out) is dropped when its slot comes up
+ * again.
+ */
+#define PGRAFT_KV_RESULT_SLOTS		128
+#define PGRAFT_KV_CLIENT_ID_LEN		64
+
+typedef struct pgraft_kv_result_slot
+{
+	char		client_id[PGRAFT_KV_CLIENT_ID_LEN]; /* empty: not in use */
+	bool		succeeded;		/* the compares held */
+	int64_t		revision;		/* store revision after the transaction */
+	dsa_pointer response;		/* response document, or invalid */
+	size_t		response_len;
+} pgraft_kv_result_slot_t;
 
 /*
  * Key/Value store state.
@@ -75,6 +109,7 @@ typedef struct pgraft_kv_store
 
 	int64_t		total_operations;	/* Total number of operations performed */
 	int64_t		last_applied_index;	/* Last Raft log index applied to store */
+	int64_t		revision;			/* Store revision; see pgraft_kv_entry */
 
 	/* Statistics */
 	int64_t		puts;				/* Number of PUT operations */
@@ -90,6 +125,11 @@ typedef struct pgraft_kv_store
 
 	/* Serializes writers of the on-disk copy (see pgraft_kv_save_to_disk) */
 	LWLock	   *persist_lock;
+
+	/* Outcomes of transactions; protected by result_lock */
+	LWLock	   *result_lock;
+	int			next_result;
+	pgraft_kv_result_slot_t results[PGRAFT_KV_RESULT_SLOTS];
 
 	/*
 	 * Copy of last_applied_index that can be read without a lock, so that it
@@ -134,6 +174,80 @@ typedef struct pgraft_kv_item
 } pgraft_kv_item_t;
 
 /*
+ * A transaction, with the shape of etcd's Txn: if every compare holds the
+ * operations in "success" are applied, otherwise those in "failure".  It is
+ * one raft entry and is applied under one hold of the store lock, so every
+ * node takes the same branch at the same point of the log, no other write
+ * falls between its operations, and it produces at most one store revision.
+ *
+ * A compare looks at one key.  A key that does not exist has version,
+ * create_revision and mod_revision 0, which is how "the key must not exist"
+ * is written, and no compare of its value holds.  Values compare bytewise.
+ */
+typedef enum pgraft_kv_cmp_target
+{
+	PGRAFT_KV_TARGET_VALUE = 1,
+	PGRAFT_KV_TARGET_VERSION = 2,
+	PGRAFT_KV_TARGET_CREATE = 3,
+	PGRAFT_KV_TARGET_MOD = 4
+} pgraft_kv_cmp_target_t;
+
+typedef enum pgraft_kv_cmp_op
+{
+	PGRAFT_KV_CMP_EQUAL = 1,
+	PGRAFT_KV_CMP_NOT_EQUAL = 2,
+	PGRAFT_KV_CMP_LESS = 3,		/* the key's is less than the given one */
+	PGRAFT_KV_CMP_GREATER = 4
+} pgraft_kv_cmp_op_t;
+
+typedef struct pgraft_kv_compare
+{
+	char	   *key;
+	int			target;			/* pgraft_kv_cmp_target_t */
+	int			op;				/* pgraft_kv_cmp_op_t */
+	char	   *value;			/* for PGRAFT_KV_TARGET_VALUE */
+	int64_t		number;			/* for the other targets */
+} pgraft_kv_compare_t;
+
+/* PGRAFT_KV_PUT, PGRAFT_KV_DELETE or PGRAFT_KV_GET (a read of one key) */
+typedef struct pgraft_kv_txn_op
+{
+	int			type;
+	char	   *key;
+	char	   *value;			/* PGRAFT_KV_PUT only */
+} pgraft_kv_txn_op_t;
+
+typedef struct pgraft_kv_txn
+{
+	int			ncompares;
+	pgraft_kv_compare_t *compares;
+	int			nsuccess;
+	pgraft_kv_txn_op_t *success;
+	int			nfailure;
+	pgraft_kv_txn_op_t *failure;
+} pgraft_kv_txn_t;
+
+/* Most compares, and most operations in a branch, of one transaction */
+#define PGRAFT_KV_TXN_MAX_OPS	128
+
+/* What one operation of the branch taken did */
+typedef struct pgraft_kv_txn_response
+{
+	int			type;			/* as in pgraft_kv_txn_op_t */
+	int64_t		count;			/* keys deleted, or keys read */
+	pgraft_kv_item_t item;		/* PGRAFT_KV_GET with count 1: the key */
+} pgraft_kv_txn_response_t;
+
+typedef struct pgraft_kv_txn_result
+{
+	bool		succeeded;		/* every compare held */
+	int64_t		revision;		/* store revision after the transaction */
+	int			nresponses;		/* one per operation of the branch taken */
+	pgraft_kv_txn_response_t *responses;
+	bool		incomplete;		/* responses could not be copied out */
+} pgraft_kv_txn_result_t;
+
+/*
  * Results of the key/value write functions.  REJECTED is deterministic (the
  * same input is refused on every node).  NO_MEMORY and PERSIST_FAILED are
  * local to this node: the change could not be made for lack of shared memory,
@@ -166,6 +280,17 @@ int			pgraft_kv_put(const char *key, const char *value, int64_t log_index);
 char	   *pgraft_kv_get(const char *key, int64_t *version);
 int			pgraft_kv_delete(const char *key, int64_t log_index);
 bool		pgraft_kv_exists(const char *key);
+
+/*
+ * Read one key with its revisions, and the store revision the read saw, out
+ * of one state of the store.  Either output may be NULL.  Returns whether the
+ * key exists; what *item points to is palloc'd.
+ */
+bool		pgraft_kv_get_entry(const char *key, pgraft_kv_item_t *item,
+								int64_t *revision);
+
+/* The store revision as it stands */
+int64_t		pgraft_kv_get_revision(void);
 
 /*
  * Copy the entries with start_key <= key < end_key, in key order, out of one
@@ -204,6 +329,37 @@ void		pgraft_kv_check_local_write_allowed(const char *funcname);
  * is at pgraft.quota_backend_bytes or the queue is full.
  */
 int			pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id);
+
+/*
+ * Transactions.
+ *
+ * pgraft_kv_txn_validate() applies the rules a transaction must meet to be
+ * proposed and returns NULL, or a palloc'd description of the first one it
+ * breaks.
+ *
+ * pgraft_kv_queue_txn() queues a transaction for the background worker like
+ * pgraft_kv_queue_operation(), raising the same errors.
+ *
+ * pgraft_kv_txn_apply() applies a committed transaction and fills *result,
+ * whose contents are palloc'd.  Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED for
+ * a transaction every node refuses alike, or PGRAFT_KV_NO_MEMORY, in which
+ * case nothing was changed.
+ */
+char	   *pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn);
+int			pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id);
+int			pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
+								pgraft_kv_txn_result_t *result);
+
+/*
+ * Leave the outcome of the transaction queued under client_id for the
+ * backend waiting for it, and take it.  response is the response document or
+ * NULL.  Taking returns false if there is no outcome under client_id; it
+ * sets *response to a palloc'd copy, or to NULL if there is none.
+ */
+void		pgraft_kv_post_result(const char *client_id, bool succeeded,
+								  int64_t revision, const char *response);
+bool		pgraft_kv_take_result(const char *client_id, bool *succeeded,
+								  int64_t *revision, char **response);
 
 /*
  * Take the raft entry queued with a command out of the store's memory area.

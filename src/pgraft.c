@@ -118,7 +118,7 @@ pgraft_shmem_request_hook(void)
 	RequestAddinShmemSpace(pgraft_stats_shmem_size());
 	
 	/* LWLocks for the key/value store and the shared-memory log */
-	RequestNamedLWLockTranche("pgraft_kv", 2);
+	RequestNamedLWLockTranche("pgraft_kv", 3);
 	RequestNamedLWLockTranche("pgraft_log", 1);
 
 	elog(LOG, "pgraft: shared memory request hook completed");
@@ -448,8 +448,10 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			
 		case COMMAND_KV_PUT:
 		case COMMAND_KV_DELETE:
+		case COMMAND_KV_TXN:
 			{
-				const char *opname = (cmd->type == COMMAND_KV_PUT) ? "PUT" : "DELETE";
+				const char *opname = (cmd->type == COMMAND_KV_PUT) ? "PUT" :
+					(cmd->type == COMMAND_KV_DELETE) ? "DELETE" : "TXN";
 				char	   *payload;
 				int			result;
 

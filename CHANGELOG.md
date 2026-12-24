@@ -13,6 +13,23 @@ maintained on the `V2_STABLE` branch.
 
 ### Added
 
+- The key/value store has revisions, conditional writes and
+  transactions, with the meaning etcd gives them. The store has a
+  revision that starts at 1 and grows by one with every write that
+  changes it, and each key has the revision that created it, the revision
+  that last changed it and a version counting its changes.
+  `pgraft.kv_get_entry(key)` returns a key with these and the store
+  revision, and `pgraft.kv_revision()` the store revision.
+  `pgraft.kv_put_if(key, value, expected_revision)` and
+  `pgraft.kv_delete_if(key, expected_revision)` write only if the key is
+  still at the revision the caller read; revision 0 means the key must
+  not exist. `pgraft.kv_txn(jsonb)` compares the value, version or
+  revisions of some keys and applies one of two lists of puts, deletes
+  and reads, as one raft entry that every node applies in one step and
+  that produces one revision. All three report which branch was taken and
+  the store revision. Revisions are part of `kv_store.dat` and of
+  snapshots, so they are the same on every node after a restart and after
+  catching up from a snapshot (#86).
 - The key/value store has no fixed size. It was a table of 1000 slots in
   shared memory with values of up to 1023 bytes, and a deleted key kept
   its slot. It now lives in dynamic shared memory that grows and shrinks

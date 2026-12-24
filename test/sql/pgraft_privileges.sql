@@ -34,6 +34,9 @@ $$;
 -- Writes and membership changes are refused.
 SELECT pgraft.kv_put('k', 'v');
 SELECT pgraft.kv_delete('k');
+SELECT pgraft.kv_put_if('k', 'v', 0);
+SELECT pgraft.kv_delete_if('k', 0);
+SELECT pgraft.kv_txn('{}');
 SELECT pgraft.kv_reset();
 SELECT pgraft.add_node(4, '127.0.0.1', 7004);
 SELECT pgraft.remove_node(4);

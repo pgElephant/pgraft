@@ -33,6 +33,12 @@ SELECT pgraft.kv_put(NULL, 'v') IS NULL AS kv_put_key,
        pgraft.kv_put_local(NULL, NULL) IS NULL AS kv_put_local,
        pgraft.kv_delete_local(NULL) IS NULL AS kv_delete_local;
 
+SELECT pgraft.kv_put_if(NULL, 'v', 0) IS NULL AS kv_put_if_key,
+       pgraft.kv_put_if('k', 'v', NULL) IS NULL AS kv_put_if_revision,
+       pgraft.kv_delete_if('k', NULL) IS NULL AS kv_delete_if,
+       pgraft.kv_txn(NULL) IS NULL AS kv_txn,
+       pgraft.kv_get_entry(NULL) IS NULL AS kv_get_entry;
+
 -- A node ID out of range is refused before anything else is looked at.
 SELECT pgraft.transfer_leadership(0);
 SELECT pgraft.transfer_leadership(-1);

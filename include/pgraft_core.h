@@ -30,9 +30,15 @@ typedef enum
 	COMMAND_KV_PUT = 8,
 	COMMAND_KV_DELETE = 9,
 	COMMAND_TRANSFER_LEADERSHIP = 10,
+	COMMAND_KV_TXN = 11,		/* conditional write or transaction */
 	COMMAND_ADD_LEARNER = 20,
 	COMMAND_PROMOTE_LEARNER = 21
 }			COMMAND_TYPE;
+
+/* Commands that carry a raft entry for the key/value store */
+#define PGRAFT_IS_KV_COMMAND_TYPE(type) \
+	((type) == COMMAND_KV_PUT || (type) == COMMAND_KV_DELETE || \
+	 (type) == COMMAND_KV_TXN)
 
 /* Commands that change the membership and carry the member in node_id */
 #define PGRAFT_IS_MEMBERSHIP_COMMAND(type) \

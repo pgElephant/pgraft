@@ -503,6 +503,456 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
 }
 
 /*
+ * Transactions.
+ *
+ * The document a client passes to pgraft.kv_txn() and the raft entry built
+ * from it have the same three members, so one parser reads both:
+ *
+ *   {"compare": [{"key": "a", "target": "mod_revision", "cmp": "=", "value": 5}],
+ *    "success": [{"op": "put", "key": "b", "value": "x"},
+ *                {"op": "delete", "key": "c"}],
+ *    "failure": [{"op": "range", "key": "a"}]}
+ *
+ * The raft entry adds "type": "kv_txn", "timestamp" and "client_id".
+ */
+static const char *const kv_txn_targets[] = {
+	NULL, "value", "version", "create_revision", "mod_revision"
+};
+static const char *const kv_txn_cmps[] = {
+	NULL, "=", "!=", "<", ">"
+};
+
+static const char *
+kv_txn_op_name(int type)
+{
+	switch (type)
+	{
+		case PGRAFT_KV_PUT:
+			return "put";
+		case PGRAFT_KV_DELETE:
+			return "delete";
+		case PGRAFT_KV_GET:
+			return "range";
+	}
+	return "unknown";
+}
+
+/* The index of name in names[1..n], or 0. */
+static int
+kv_txn_lookup(const char *const *names, int n, const char *name)
+{
+	int			i;
+
+	for (i = 1; i <= n; i++)
+	{
+		if (strcmp(names[i], name) == 0)
+			return i;
+	}
+	return 0;
+}
+
+/*
+ * The name of the first member of obj that is not in the NULL-terminated
+ * list allowed, or NULL.  The name belongs to obj.
+ */
+static const char *
+kv_txn_unknown_member(json_object *obj, const char *const *allowed)
+{
+	json_object_object_foreach(obj, name, member)
+	{
+		int			i;
+
+		(void) member;
+		for (i = 0; allowed[i] != NULL; i++)
+		{
+			if (strcmp(name, allowed[i]) == 0)
+				break;
+		}
+		if (allowed[i] == NULL)
+			return name;
+	}
+	return NULL;
+}
+
+/* A palloc'd copy of the string member "field" of obj, or NULL. */
+static char *
+kv_txn_string_member(json_object *obj, const char *field)
+{
+	json_object *val;
+
+	if (!json_object_object_get_ex(obj, field, &val) ||
+		!json_object_is_type(val, json_type_string))
+		return NULL;
+	return pstrdup(json_object_get_string(val));
+}
+
+/* The array member "field" of root; false if it is there but not an array. */
+static bool
+kv_txn_array_member(json_object *root, const char *field, json_object **arr,
+					int *n)
+{
+	*arr = NULL;
+	*n = 0;
+	if (!json_object_object_get_ex(root, field, arr) || *arr == NULL)
+	{
+		*arr = NULL;
+		return true;
+	}
+	if (!json_object_is_type(*arr, json_type_array))
+		return false;
+	*n = (int) json_object_array_length(*arr);
+	return true;
+}
+
+/* Parse one branch.  Returns NULL, or a palloc'd description of the error. */
+static char *
+kv_txn_parse_ops(json_object *arr, int n, const char *branch,
+				 pgraft_kv_txn_op_t *ops)
+{
+	static const char *const allowed[] = {"op", "key", "value", NULL};
+	int			i;
+
+	for (i = 0; i < n; i++)
+	{
+		json_object *obj = json_object_array_get_idx(arr, i);
+		const char *unknown;
+		char	   *opname;
+
+		if (obj == NULL || !json_object_is_type(obj, json_type_object))
+			return psprintf("\"%s\" element %d is not an object", branch, i + 1);
+		if (json_object_object_get_ex(obj, "range_end", NULL))
+			return psprintf("\"%s\" element %d has \"range_end\"; an operation takes one key",
+							branch, i + 1);
+		unknown = kv_txn_unknown_member(obj, allowed);
+		if (unknown != NULL)
+			return psprintf("\"%s\" element %d has an unknown member \"%s\"",
+							branch, i + 1, unknown);
+
+		opname = kv_txn_string_member(obj, "op");
+		if (opname == NULL)
+			return psprintf("\"%s\" element %d has no \"op\"", branch, i + 1);
+		if (strcmp(opname, "put") == 0)
+			ops[i].type = PGRAFT_KV_PUT;
+		else if (strcmp(opname, "delete") == 0)
+			ops[i].type = PGRAFT_KV_DELETE;
+		else if (strcmp(opname, "range") == 0)
+			ops[i].type = PGRAFT_KV_GET;
+		else
+			return psprintf("\"%s\" element %d has an unknown \"op\" \"%s\"; it is \"put\", \"delete\" or \"range\"",
+							branch, i + 1, opname);
+
+		ops[i].key = kv_txn_string_member(obj, "key");
+		if (ops[i].key == NULL)
+			return psprintf("\"%s\" element %d has no \"key\", or one that is not a string",
+							branch, i + 1);
+
+		ops[i].value = kv_txn_string_member(obj, "value");
+		if (ops[i].type == PGRAFT_KV_PUT && ops[i].value == NULL)
+			return psprintf("\"%s\" element %d is a put with no \"value\", or one that is not a string",
+							branch, i + 1);
+		if (ops[i].type != PGRAFT_KV_PUT &&
+			json_object_object_get_ex(obj, "value", NULL))
+			return psprintf("\"%s\" element %d has a \"value\", which only a put takes",
+							branch, i + 1);
+	}
+	return NULL;
+}
+
+/* Parse the compares.  Returns NULL, or a palloc'd description of the error. */
+static char *
+kv_txn_parse_compares(json_object *arr, int n, pgraft_kv_compare_t *compares)
+{
+	static const char *const allowed[] = {"key", "target", "cmp", "value", NULL};
+	int			i;
+
+	for (i = 0; i < n; i++)
+	{
+		json_object *obj = json_object_array_get_idx(arr, i);
+		json_object *val;
+		const char *unknown;
+		char	   *name;
+
+		if (obj == NULL || !json_object_is_type(obj, json_type_object))
+			return psprintf("\"compare\" element %d is not an object", i + 1);
+		unknown = kv_txn_unknown_member(obj, allowed);
+		if (unknown != NULL)
+			return psprintf("\"compare\" element %d has an unknown member \"%s\"",
+							i + 1, unknown);
+
+		compares[i].key = kv_txn_string_member(obj, "key");
+		if (compares[i].key == NULL)
+			return psprintf("\"compare\" element %d has no \"key\", or one that is not a string",
+							i + 1);
+
+		name = kv_txn_string_member(obj, "target");
+		compares[i].target = name ? kv_txn_lookup(kv_txn_targets, 4, name) : 0;
+		if (compares[i].target == 0)
+			return psprintf("\"compare\" element %d needs a \"target\": \"value\", \"version\", \"create_revision\" or \"mod_revision\"",
+							i + 1);
+
+		name = kv_txn_string_member(obj, "cmp");
+		compares[i].op = name ? kv_txn_lookup(kv_txn_cmps, 4, name) : 0;
+		if (compares[i].op == 0)
+			return psprintf("\"compare\" element %d needs a \"cmp\": \"=\", \"!=\", \"<\" or \">\"",
+							i + 1);
+
+		if (!json_object_object_get_ex(obj, "value", &val) || val == NULL)
+			return psprintf("\"compare\" element %d has no \"value\"", i + 1);
+		if (compares[i].target == PGRAFT_KV_TARGET_VALUE)
+		{
+			if (!json_object_is_type(val, json_type_string))
+				return psprintf("\"compare\" element %d compares a value, so its \"value\" must be a string",
+								i + 1);
+			compares[i].value = pstrdup(json_object_get_string(val));
+		}
+		else
+		{
+			if (!json_object_is_type(val, json_type_int))
+				return psprintf("\"compare\" element %d compares a %s, so its \"value\" must be a whole number",
+								i + 1, kv_txn_targets[compares[i].target]);
+			compares[i].number = json_object_get_int64(val);
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Parse a transaction, from the document a client wrote (is_entry false) or
+ * from a raft entry.  A client's document may have no members but "compare",
+ * "success" and "failure", so that a misspelt one is not silently ignored.
+ *
+ * Returns 0 and fills *txn, whose contents are palloc'd, or returns -1 with a
+ * palloc'd description of the error in *errmsg.
+ */
+int
+pgraft_json_parse_kv_txn(const char *json_data, bool is_entry,
+						 pgraft_kv_txn_t *txn, char **errmsg)
+{
+	static const char *const allowed[] = {"compare", "success", "failure", NULL};
+	json_object *root;
+	json_object *compare;
+	json_object *success;
+	json_object *failure;
+	const char *unknown;
+	char	   *err = NULL;
+
+	memset(txn, 0, sizeof(*txn));
+	*errmsg = NULL;
+
+	root = json_tokener_parse(json_data);
+	if (root == NULL || !json_object_is_type(root, json_type_object))
+	{
+		if (root)
+			json_object_put(root);
+		*errmsg = pstrdup("a transaction must be a JSON object");
+		return -1;
+	}
+
+	if (!is_entry && (unknown = kv_txn_unknown_member(root, allowed)) != NULL)
+		err = psprintf("unknown member \"%s\"; a transaction has \"compare\", \"success\" and \"failure\"",
+					   unknown);
+	else if (!kv_txn_array_member(root, "compare", &compare, &txn->ncompares) ||
+			 !kv_txn_array_member(root, "success", &success, &txn->nsuccess) ||
+			 !kv_txn_array_member(root, "failure", &failure, &txn->nfailure))
+		err = pstrdup("\"compare\", \"success\" and \"failure\" must be arrays");
+	else
+	{
+		txn->compares = palloc0(sizeof(pgraft_kv_compare_t) * Max(txn->ncompares, 1));
+		txn->success = palloc0(sizeof(pgraft_kv_txn_op_t) * Max(txn->nsuccess, 1));
+		txn->failure = palloc0(sizeof(pgraft_kv_txn_op_t) * Max(txn->nfailure, 1));
+
+		err = kv_txn_parse_compares(compare, txn->ncompares, txn->compares);
+		if (err == NULL)
+			err = kv_txn_parse_ops(success, txn->nsuccess, "success", txn->success);
+		if (err == NULL)
+			err = kv_txn_parse_ops(failure, txn->nfailure, "failure", txn->failure);
+	}
+
+	json_object_put(root);
+
+	if (err != NULL)
+	{
+		*errmsg = err;
+		return -1;
+	}
+	return 0;
+}
+
+/* One branch of a transaction, as a JSON array. */
+static json_object *
+kv_txn_ops_to_json(const pgraft_kv_txn_op_t *ops, int n)
+{
+	json_object *arr = json_object_new_array();
+	int			i;
+
+	for (i = 0; i < n; i++)
+	{
+		json_object *obj = json_object_new_object();
+
+		json_object_object_add(obj, "op",
+							   json_object_new_string(kv_txn_op_name(ops[i].type)));
+		json_object_object_add(obj, "key", json_object_new_string(ops[i].key));
+		if (ops[i].type == PGRAFT_KV_PUT)
+			json_object_object_add(obj, "value",
+								   json_object_new_string(ops[i].value));
+		json_object_array_add(arr, obj);
+	}
+	return arr;
+}
+
+/* A palloc'd copy of obj as text, or NULL if memory runs out; frees obj. */
+static char *
+kv_txn_json_to_string(json_object *obj, size_t *json_len)
+{
+	const char *json_string;
+	char	   *result = NULL;
+	size_t		len = 0;
+
+	json_string = json_object_to_json_string_ext(obj, PGRAFT_JSON_ENTRY_FLAGS);
+	if (json_string != NULL)
+	{
+		len = strlen(json_string);
+		result = palloc_extended(len + 1, MCXT_ALLOC_NO_OOM | MCXT_ALLOC_HUGE);
+		if (result != NULL)
+			memcpy(result, json_string, len + 1);
+	}
+	json_object_put(obj);
+
+	if (result != NULL && json_len)
+		*json_len = len;
+	return result;
+}
+
+/*
+ * Create the raft entry of a transaction.
+ *
+ * Returns a palloc'd string and its length in *json_len, or NULL on failure.
+ * The caller checks the result against pgraft.max_request_bytes.
+ */
+char *
+pgraft_json_create_kv_txn(const pgraft_kv_txn_t *txn, const char *client_id,
+						  size_t *json_len)
+{
+	json_object *root;
+	json_object *compares;
+	char	   *result;
+	int			i;
+
+	root = json_object_new_object();
+	if (!root)
+	{
+		elog(WARNING, "pgraft_json: failed to create JSON object");
+		return NULL;
+	}
+
+	json_object_object_add(root, "type", json_object_new_string("kv_txn"));
+
+	compares = json_object_new_array();
+	for (i = 0; i < txn->ncompares; i++)
+	{
+		const pgraft_kv_compare_t *cmp = &txn->compares[i];
+		json_object *obj = json_object_new_object();
+
+		json_object_object_add(obj, "key", json_object_new_string(cmp->key));
+		json_object_object_add(obj, "target",
+							   json_object_new_string(kv_txn_targets[cmp->target]));
+		json_object_object_add(obj, "cmp",
+							   json_object_new_string(kv_txn_cmps[cmp->op]));
+		if (cmp->target == PGRAFT_KV_TARGET_VALUE)
+			json_object_object_add(obj, "value",
+								   json_object_new_string(cmp->value));
+		else
+			json_object_object_add(obj, "value",
+								   json_object_new_int64(cmp->number));
+		json_object_array_add(compares, obj);
+	}
+	json_object_object_add(root, "compare", compares);
+	json_object_object_add(root, "success",
+						   kv_txn_ops_to_json(txn->success, txn->nsuccess));
+	json_object_object_add(root, "failure",
+						   kv_txn_ops_to_json(txn->failure, txn->nfailure));
+	json_object_object_add(root, "timestamp",
+						   json_object_new_int64(GetCurrentTimestamp()));
+	json_object_object_add(root, "client_id",
+						   json_object_new_string(client_id ? client_id : ""));
+
+	result = kv_txn_json_to_string(root, json_len);
+	if (result == NULL)
+		elog(WARNING, "pgraft_json: out of memory for a transaction");
+	return result;
+}
+
+/*
+ * Create the document pgraft.kv_txn() returns:
+ *
+ *   {"succeeded": true, "revision": 7,
+ *    "responses": [{"op": "put"}, {"op": "delete", "deleted": 1},
+ *                  {"op": "range", "count": 1, "kvs": [{"key": "a",
+ *                    "value": "x", "create_revision": 3, "mod_revision": 5,
+ *                    "version": 2}]}]}
+ *
+ * Returns a palloc'd string, or NULL on failure.
+ */
+char *
+pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res)
+{
+	json_object *root;
+	json_object *responses;
+	int			i;
+
+	root = json_object_new_object();
+	if (!root)
+		return NULL;
+
+	json_object_object_add(root, "succeeded",
+						   json_object_new_boolean(res->succeeded));
+	json_object_object_add(root, "revision",
+						   json_object_new_int64(res->revision));
+
+	responses = json_object_new_array();
+	for (i = 0; i < res->nresponses; i++)
+	{
+		const pgraft_kv_txn_response_t *resp = &res->responses[i];
+		json_object *obj = json_object_new_object();
+
+		json_object_object_add(obj, "op",
+							   json_object_new_string(kv_txn_op_name(resp->type)));
+		if (resp->type == PGRAFT_KV_DELETE)
+			json_object_object_add(obj, "deleted",
+								   json_object_new_int64(resp->count));
+		else if (resp->type == PGRAFT_KV_GET)
+		{
+			json_object *kvs = json_object_new_array();
+
+			json_object_object_add(obj, "count",
+								   json_object_new_int64(resp->count));
+			if (resp->count > 0 && resp->item.key != NULL &&
+				resp->item.value != NULL)
+			{
+				json_object *kv = json_object_new_object();
+
+				json_object_object_add(kv, "key",
+									   json_object_new_string(resp->item.key));
+				json_object_object_add(kv, "value",
+									   json_object_new_string(resp->item.value));
+				json_object_object_add(kv, "create_revision",
+									   json_object_new_int64(resp->item.create_revision));
+				json_object_object_add(kv, "mod_revision",
+									   json_object_new_int64(resp->item.mod_revision));
+				json_object_object_add(kv, "version",
+									   json_object_new_int64(resp->item.version));
+				json_object_array_add(kvs, kv);
+			}
+			json_object_object_add(obj, "kvs", kvs);
+		}
+		json_object_array_add(responses, obj);
+	}
+	json_object_object_add(root, "responses", responses);
+
+	return kv_txn_json_to_string(root, NULL);
+}
+
+/*
  * Return a palloc'd copy of the string member "field" of the JSON object in
  * json_data, or NULL if it is missing or not a string.
  */

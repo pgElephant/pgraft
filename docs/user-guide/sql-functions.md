@@ -52,6 +52,8 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_exists(text)` | `PUBLIC` |
 | `pgraft.kv_list_keys()` | `PUBLIC` |
 | `pgraft.kv_get_stats()` | `PUBLIC` |
+| `pgraft.kv_get_entry(text)` | `PUBLIC` |
+| `pgraft.kv_revision()` | `PUBLIC` |
 | `pgraft.init()` | superuser, or granted roles |
 | `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
 | `pgraft.remove_node(integer)` | superuser, or granted roles |
@@ -68,6 +70,9 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.replicate_entry(text)` | superuser, or granted roles |
 | `pgraft.kv_put(text, text)` | superuser, or granted roles |
 | `pgraft.kv_delete(text)` | superuser, or granted roles |
+| `pgraft.kv_put_if(text, text, bigint)` | superuser, or granted roles |
+| `pgraft.kv_delete_if(text, bigint)` | superuser, or granted roles |
+| `pgraft.kv_txn(jsonb)` | superuser, or granted roles |
 | `pgraft.kv_put_local(text, text)` | superuser, or granted roles |
 | `pgraft.kv_delete_local(text)` | superuser, or granted roles |
 | `pgraft.kv_compact()` | superuser, or granted roles |
@@ -599,6 +604,229 @@ key is a successful no-op once the operation has been committed and applied.
 
 ---
 
+### Revisions
+
+The store has a **revision**, a number that starts at 1 and grows by one
+with every write that changes the store. A put is such a write even when
+it stores the value the key already has. A delete of a key that does not
+exist is not, and neither is a transaction that changes nothing. A
+transaction that changes several keys is one write and produces one
+revision.
+
+Each key carries three numbers:
+
+| Name              | Meaning |
+|-------------------|---------|
+| `create_revision` | Store revision of the write that created the key |
+| `mod_revision`    | Store revision of the write that last changed the key |
+| `version`         | Writes to the key since it was created; 1 for a new key |
+
+A key that is deleted and written again starts over: it gets a new
+`create_revision` and `version` 1. A key that does not exist has
+`create_revision`, `mod_revision` and `version` 0 wherever one is compared.
+
+These numbers have the meaning etcd gives them. Every node applies the
+same writes in the same order, so they are the same on every node, and they
+are part of the saved store and of snapshots: a node reports the same
+revisions after a restart, and after catching up from a snapshot, as the
+others.
+
+The revisions are what makes a write safe to base on a read. Read a key,
+keep its `mod_revision`, and pass it to `pgraft.kv_put_if()`: the write
+takes effect only if nobody changed the key in between.
+
+`pgraft.kv_put()` and `pgraft.kv_delete()` report only whether they were
+applied. To learn the revision a write produced, make it with
+`pgraft.kv_put_if()`, `pgraft.kv_delete_if()` or `pgraft.kv_txn()`.
+
+---
+
+### `pgraft.kv_get_entry(key text)`
+Read a key with its revisions.
+
+```sql
+SELECT * FROM pgraft.kv_get_entry('config/setting');
+--   value   | create_revision | mod_revision | version | revision
+-- ----------+-----------------+--------------+---------+----------
+--  value123 |               4 |            9 |       3 |       12
+```
+
+**Returns:** always one row.
+
+| Column          | Type   | Description |
+|-----------------|--------|-------------|
+| value           | text   | The value, or `NULL` if the key does not exist |
+| create_revision | bigint | See [Revisions](#revisions); `NULL` if the key does not exist |
+| mod_revision    | bigint | Likewise |
+| version         | bigint | Likewise |
+| revision        | bigint | Store revision the read saw; never `NULL` |
+
+The row is one state of the store: the key's columns and `revision` belong
+together. Like the other reads it shows what this node has applied, which
+on a follower can be a little behind the leader.
+
+---
+
+### `pgraft.kv_revision()`
+The store revision of this node.
+
+```sql
+SELECT pgraft.kv_revision();
+```
+
+**Returns:** `bigint`
+
+---
+
+### `pgraft.kv_put_if(key text, value text, expected_revision bigint)`
+Store a value only if the key's `mod_revision` is `expected_revision`
+(Raft-replicated). An `expected_revision` of `0` means that the key must
+not exist, which gives "create if absent".
+
+```sql
+-- Create the key unless somebody else already has.
+SELECT * FROM pgraft.kv_put_if('locks/job', 'worker-1', 0);
+--  succeeded | revision
+-- -----------+----------
+--  t         |       13
+
+-- Change it only if it is still as it was read.
+SELECT mod_revision FROM pgraft.kv_get_entry('locks/job');   -- 13
+SELECT * FROM pgraft.kv_put_if('locks/job', 'worker-1 renewed', 13);
+```
+
+**Returns:** one row.
+
+| Column    | Type    | Description |
+|-----------|---------|-------------|
+| succeeded | boolean | `true` if the value was stored; `false` if the key was not at `expected_revision`, in which case nothing changed |
+| revision  | bigint  | Store revision after the write. After a successful write it is the key's new `mod_revision` |
+
+The check and the write are one raft entry. Every node makes the same
+decision at the same point of the log, and no other write can fall between
+the check and the write. When two sessions pass the same
+`expected_revision` for the same key, exactly one gets `succeeded = true`.
+
+Both columns are `NULL`, with a warning, when the outcome was not confirmed
+within `pgraft.write_timeout`; the write may still take effect, so read the
+key before retrying. See [Waiting for a commit](#waiting-for-a-commit). An
+invalid key, a negative `expected_revision` and a write that could not be
+proposed raise an error. The limits of `pgraft.kv_put()` apply.
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
+### `pgraft.kv_delete_if(key text, expected_revision bigint)`
+Delete a key only if its `mod_revision` is `expected_revision`
+(Raft-replicated).
+
+```sql
+SELECT * FROM pgraft.kv_delete_if('locks/job', 14);
+```
+
+**Returns:** like `pgraft.kv_put_if()`. With an `expected_revision` of `0`
+it succeeds, and changes nothing, if the key does not exist.
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
+### `pgraft.kv_txn(txn jsonb)`
+Run a transaction: compare some keys, then apply one of two lists of
+operations (Raft-replicated). It has the shape of an etcd transaction.
+
+```sql
+SELECT pgraft.kv_txn('{
+    "compare": [
+        {"key": "leader",        "target": "value",        "cmp": "=", "value": "node1"},
+        {"key": "config/epoch",  "target": "mod_revision", "cmp": "=", "value": 21}
+    ],
+    "success": [
+        {"op": "put",    "key": "config/epoch", "value": "8"},
+        {"op": "delete", "key": "config/pending"}
+    ],
+    "failure": [
+        {"op": "range", "key": "leader"}
+    ]
+}');
+```
+
+The argument is an object with three members, each an array that may be
+left out:
+
+- **`compare`**: conditions, each on one key. The transaction succeeds if
+  all of them hold, and also if there are none.
+
+    | Member   | Value |
+    |----------|-------|
+    | `key`    | The key |
+    | `target` | What to compare: `"value"`, `"version"`, `"create_revision"` or `"mod_revision"` |
+    | `cmp`    | `"="`, `"!="`, `"<"` or `">"`. `"<"` holds when the key's is less than `value` |
+    | `value`  | A string for target `"value"`, compared byte by byte; a whole number for the others |
+
+    A key that does not exist has version and revisions 0, so
+    `{"key": "k", "target": "create_revision", "cmp": "=", "value": 0}`
+    holds exactly when `k` does not exist. No compare of the value of a key
+    that does not exist holds, `"!="` included.
+
+- **`success`**: operations applied if every compare holds.
+- **`failure`**: operations applied otherwise.
+
+    | Operation | Members | Effect |
+    |-----------|---------|--------|
+    | `{"op": "put", "key": ..., "value": ...}` | `value` is a string | Stores the value |
+    | `{"op": "delete", "key": ...}` | | Deletes the key, if it exists |
+    | `{"op": "range", "key": ...}` | | Reads the key |
+
+    Operations run in the order given, and each sees the ones before it.
+    A branch may not write (put or delete) the same key twice. An operation
+    takes one key; a range of keys is not accepted.
+
+A member that is not listed here is an error, so that a misspelt name is
+not taken for an empty list.
+
+**Returns:** `jsonb`.
+
+```json
+{"succeeded": false,
+ "revision": 21,
+ "responses": [
+     {"op": "range", "count": 1,
+      "kvs": [{"key": "leader", "value": "node2",
+               "create_revision": 5, "mod_revision": 17, "version": 3}]}
+ ]}
+```
+
+| Member      | Description |
+|-------------|-------------|
+| `succeeded` | Whether every compare held, that is which branch was applied |
+| `revision`  | Store revision after the transaction. It is one more than before if the transaction changed anything, and unchanged otherwise. Every key the transaction wrote has it as its `mod_revision` |
+| `responses` | One element for each operation of the branch applied, in order. A put reports `{"op": "put"}`, a delete `{"op": "delete", "deleted": n}` with the number of keys deleted, and a range `{"op": "range", "count": n, "kvs": [...]}` with the key as `pgraft.kv_get_entry()` reports it |
+
+The whole transaction is one raft entry and is applied in one step. Every
+node takes the same branch at the same point of the log, no other write
+falls between the compares and the operations, and a reader sees the store
+either before the transaction or after it, never part of it. It is applied
+fully or not at all.
+
+The result is `NULL`, with a warning, when the outcome was not confirmed
+within `pgraft.write_timeout`; the transaction may still take effect. See
+[Waiting for a commit](#waiting-for-a-commit). A transaction that is not
+valid, or that could not be proposed, raises an error and changes nothing.
+
+A transaction takes at most 128 compares and 128 operations in each
+branch. Its raft entry is bounded by `pgraft.max_request_bytes`, and the
+store must have room under `pgraft.quota_backend_bytes` for the puts of
+either branch. See [Limits](../operations/limits.md#keyvalue-store).
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
 ### `pgraft.kv_exists(key text)`
 Check if a key exists.
 
@@ -673,7 +901,8 @@ SELECT pgraft.kv_reset();
 
 ## Waiting for a Commit
 
-`pgraft.kv_put()`, `pgraft.kv_delete()`, `pgraft.add_node()` and
+`pgraft.kv_put()`, `pgraft.kv_delete()`, `pgraft.kv_put_if()`,
+`pgraft.kv_delete_if()`, `pgraft.kv_txn()`, `pgraft.add_node()` and
 `pgraft.remove_node()` hand their change to the background worker and wait
 until it has been committed and applied on the leader. The wait is the
 same for all of them:
@@ -701,7 +930,8 @@ SELECT status, error_message
 ```
 
 A status of `applied` means the change took effect and `failed` that it
-did not. `pgraft.command_status` keeps only the most recent commands of
+did not. For a conditional write or a transaction, `applied` means that the
+entry was applied, not which branch was taken: read the keys to find out. `pgraft.command_status` keeps only the most recent commands of
 the node the function was called on, and is emptied by a restart.
 
 ---
@@ -797,11 +1027,11 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | Column        | Type    | Description |
 |---------------|---------|-------------|
 | command_id    | bigint  | Unique id of the command |
-| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, ... |
+| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, `kv_txn` (also for `kv_put_if` and `kv_delete_if`), ... |
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
 | node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied) |
-| key           | text    | Key, for key/value commands |
+| key           | text    | Key, for key/value commands; for a transaction, the first key it names |
 | client_id     | text    | Id named in the warning when `kv_put`, `kv_delete` or a membership function returns `NULL` |
 | error_message | text    | Why the command failed |
 

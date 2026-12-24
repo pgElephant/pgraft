@@ -8,6 +8,7 @@
 #include "storage/proc.h"
 #include "access/tupdesc.h"
 #include "funcapi.h"
+#include "utils/jsonb.h"
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_guc.h"
@@ -25,6 +26,11 @@ PG_FUNCTION_INFO_V1(pgraft_kv_stats_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_get_stats_table);
 PG_FUNCTION_INFO_V1(pgraft_kv_compact_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_reset_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_put_if_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_delete_if_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_txn_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_get_entry_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_revision_sql);
 
 /* Outcome of a replicated key/value operation */
 typedef enum
@@ -386,4 +392,234 @@ pgraft_kv_reset_sql(PG_FUNCTION_ARGS)
 	pgraft_kv_reset();
 
 	PG_RETURN_BOOL(true);
+}
+/*
+ * Replicate a transaction through Raft and wait for its outcome.
+ *
+ * Like replicate_kv_operation(), but a transaction has more to report than
+ * whether it was applied: which branch was taken, the store revision, and
+ * what its operations did.  The worker works that out when it applies the
+ * entry, as every node does, and leaves it for us under our client id before
+ * it marks the command applied.
+ *
+ * The client id of a plain write need only be unique on this node.  This one
+ * selects an outcome, and every node sees the client id of every entry, so it
+ * also carries this backend's start time: the entry of a backend on another
+ * node, or of an earlier backend with the same process ID, must not match.
+ *
+ * An invalid transaction and one that could not be proposed raise an ERROR.
+ * Returns KV_OUTCOME_APPLIED with the outcome, or KV_OUTCOME_UNKNOWN after a
+ * WARNING.
+ */
+static kv_outcome
+replicate_kv_txn(const pgraft_kv_txn_t *txn, bool *succeeded, int64_t *revision,
+				 char **response)
+{
+	static uint64 call_counter = 0;
+	char		client_id[PGRAFT_KV_CLIENT_ID_LEN];
+	pgraft_command_t cmd;
+	char	   *invalid;
+
+	invalid = pgraft_kv_txn_validate(txn);
+	if (invalid != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: invalid transaction: %s", invalid)));
+
+	snprintf(client_id, sizeof(client_id), "pg_%d_c%llx_" UINT64_FORMAT,
+			 MyProcPid, (unsigned long long) MyStartTimestamp, ++call_counter);
+
+	/* Raises ERROR; see replicate_kv_operation(). */
+	(void) pgraft_kv_queue_txn(txn, client_id);
+
+	switch (pgraft_wait_for_command(client_id, pgraft_wait_event_kv_apply(),
+									&cmd))
+	{
+		case PGRAFT_WAIT_APPLIED:
+			if (pgraft_kv_take_result(client_id, succeeded, revision, response) &&
+				*response != NULL)
+				return KV_OUTCOME_APPLIED;
+			ereport(WARNING,
+					(errmsg("pgraft_kv: the transaction was applied, but its result is not available"),
+					 errhint("Read the keys it touched to see which branch was taken.")));
+			return KV_OUTCOME_UNKNOWN;
+		case PGRAFT_WAIT_FAILED:
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("pgraft_kv: the transaction failed: %s",
+							cmd.error_message)));
+			break;
+		case PGRAFT_WAIT_TIMED_OUT:
+			break;
+	}
+
+	ereport(WARNING,
+			(errmsg("pgraft_kv: the transaction was not confirmed within %d ms",
+					pgraft_write_timeout),
+			 errdetail("It may still be committed later."),
+			 errhint("Check pgraft.command_status for client_id \"%s\".",
+					 client_id)));
+	return KV_OUTCOME_UNKNOWN;
+}
+
+/*
+ * Run a write of one key that depends on the key's modification revision,
+ * and return (succeeded, revision).  Both are NULL if the outcome is not
+ * known.
+ */
+static Datum
+conditional_write(FunctionCallInfo fcinfo, int op_type, char *key, char *value,
+				  int64 expected_revision)
+{
+	pgraft_kv_txn_t txn;
+	pgraft_kv_compare_t compare;
+	pgraft_kv_txn_op_t op;
+	TupleDesc	tupdesc;
+	Datum		values[2];
+	bool		nulls[2] = {false, false};
+	bool		succeeded = false;
+	int64_t		revision = 0;
+	char	   *response = NULL;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "pgraft_kv: return type must be a row type");
+
+	if (expected_revision < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: expected_revision cannot be negative"),
+				 errhint("Pass 0 for a key that must not exist.")));
+
+	/* A key that does not exist has modification revision 0. */
+	memset(&compare, 0, sizeof(compare));
+	compare.key = key;
+	compare.target = PGRAFT_KV_TARGET_MOD;
+	compare.op = PGRAFT_KV_CMP_EQUAL;
+	compare.number = expected_revision;
+
+	memset(&op, 0, sizeof(op));
+	op.type = op_type;
+	op.key = key;
+	op.value = value;
+
+	memset(&txn, 0, sizeof(txn));
+	txn.ncompares = 1;
+	txn.compares = &compare;
+	txn.nsuccess = 1;
+	txn.success = &op;
+
+	if (replicate_kv_txn(&txn, &succeeded, &revision, &response) == KV_OUTCOME_APPLIED)
+	{
+		values[0] = BoolGetDatum(succeeded);
+		values[1] = Int64GetDatum(revision);
+	}
+	else
+	{
+		values[0] = values[1] = (Datum) 0;
+		nulls[0] = nulls[1] = true;
+	}
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * PUT IF - store a value if the key is at the expected revision
+ * Usage: SELECT * FROM pgraft.kv_put_if('mykey', 'myvalue', 12);
+ */
+Datum
+pgraft_kv_put_if_sql(PG_FUNCTION_ARGS)
+{
+	return conditional_write(fcinfo, PGRAFT_KV_PUT,
+							 text_to_cstring(PG_GETARG_TEXT_PP(0)),
+							 text_to_cstring(PG_GETARG_TEXT_PP(1)),
+							 PG_GETARG_INT64(2));
+}
+
+/*
+ * DELETE IF - delete a key if it is at the expected revision
+ * Usage: SELECT * FROM pgraft.kv_delete_if('mykey', 12);
+ */
+Datum
+pgraft_kv_delete_if_sql(PG_FUNCTION_ARGS)
+{
+	return conditional_write(fcinfo, PGRAFT_KV_DELETE,
+							 text_to_cstring(PG_GETARG_TEXT_PP(0)), NULL,
+							 PG_GETARG_INT64(1));
+}
+
+/*
+ * TXN - compare keys and apply one of two lists of operations, atomically
+ * Usage: SELECT pgraft.kv_txn('{"compare": [...], "success": [...], "failure": [...]}');
+ *
+ * Returns the outcome as jsonb, or NULL if it is not known.
+ */
+Datum
+pgraft_kv_txn_sql(PG_FUNCTION_ARGS)
+{
+	Jsonb	   *jb = PG_GETARG_JSONB_P(0);
+	pgraft_kv_txn_t txn;
+	char	   *document;
+	char	   *why = NULL;
+	char	   *response = NULL;
+	bool		succeeded;
+	int64_t		revision;
+
+	document = JsonbToCString(NULL, &jb->root, VARSIZE(jb));
+	if (pgraft_json_parse_kv_txn(document, false, &txn, &why) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: invalid transaction: %s",
+						why ? why : "malformed document")));
+
+	if (replicate_kv_txn(&txn, &succeeded, &revision, &response) != KV_OUTCOME_APPLIED)
+		PG_RETURN_NULL();
+
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(response)));
+}
+
+/*
+ * GET ENTRY - read a key with its revisions
+ * Usage: SELECT * FROM pgraft.kv_get_entry('mykey');
+ *
+ * Always returns one row.  revision is the store revision the read saw; the
+ * other columns are NULL if the key does not exist.
+ */
+Datum
+pgraft_kv_get_entry_sql(PG_FUNCTION_ARGS)
+{
+	char	   *key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	pgraft_kv_item_t item;
+	TupleDesc	tupdesc;
+	Datum		values[5];
+	bool		nulls[5];
+	int64_t		revision = 0;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "pgraft_kv: return type must be a row type");
+
+	memset(values, 0, sizeof(values));
+	memset(nulls, true, sizeof(nulls));
+
+	if (pgraft_kv_get_entry(key, &item, &revision))
+	{
+		values[0] = CStringGetTextDatum(item.value);
+		values[1] = Int64GetDatum(item.create_revision);
+		values[2] = Int64GetDatum(item.mod_revision);
+		values[3] = Int64GetDatum(item.version);
+		memset(nulls, false, sizeof(nulls));
+	}
+	values[4] = Int64GetDatum(revision);
+	nulls[4] = false;
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * REVISION - the store revision
+ * Usage: SELECT pgraft.kv_revision();
+ */
+Datum
+pgraft_kv_revision_sql(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64(pgraft_kv_get_revision());
 }
