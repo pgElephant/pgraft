@@ -114,6 +114,9 @@ running server.
 | `012_quorum_loss.pl` | one node of three left: no write is acknowledged, and the cluster goes on with the second node |
 | `013_peer_port.pl` | strangers on the peer port are turned away without disturbing raft |
 | `020_crash.pl` | crashes of the leader, of all nodes and of the background worker while writes arrive; a torn or damaged raft log file |
+| `030_membership_load.pl` | a node added and another removed, all nodes restarted in turn, and the removed one added again, while writes arrive |
+| `031_membership_restart.pl` | membership changes made after the last snapshot survive a restart of all nodes |
+| `034_membership_idle.pl` | nodes join a cluster without writes whose snapshots are older than their addition, also after a change of leader |
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.
