@@ -82,6 +82,9 @@ static dsa_area *kv_area = NULL;
 /* Smallest index array, in entries */
 #define PGRAFT_KV_INDEX_MIN			1024
 
+/* Smallest lease table, in leases */
+#define PGRAFT_KV_LEASES_MIN		64
+
 /*
  * Image header.  revision is the store revision.  Two sections can follow the
  * entries: the leases, and the history (see pgraft_kv_file_event).  Their
@@ -103,8 +106,8 @@ typedef struct pgraft_kv_file_header
 	int64		deletes;
 	int64		gets;
 	int64		revision;
-	int64		num_leases;		/* reserved for leases; 0 */
-	int64		lease_section_bytes;	/* likewise */
+	int64		num_leases;
+	int64		lease_section_bytes;
 	int64		num_events;
 	int64		history_section_bytes;
 	int64		compact_revision;
@@ -124,6 +127,14 @@ typedef struct pgraft_kv_file_entry
 	uint32		key_len;
 	uint32		value_len;
 } pgraft_kv_file_entry;
+
+/* A lease in the section after the entries, in ID order */
+typedef struct pgraft_kv_file_lease
+{
+	int64		lease_id;
+	int64		ttl;
+	int64		grant_index;
+} pgraft_kv_file_lease;
 
 /*
  * An event of the history section, followed by its key.  Then come the
@@ -513,6 +524,155 @@ pgraft_kv_bytes_cmp(const char *a, size_t alen, const char *b, size_t blen)
 	return cmp;
 }
 
+/* The array of a lease table that is not empty.  Caller has attached. */
+static inline pgraft_kv_lease_t *
+pgraft_kv_lease_array(const pgraft_kv_lease_table_t *table)
+{
+	return (pgraft_kv_lease_t *) dsa_get_address(kv_area, table->leases);
+}
+
+/*
+ * Find the position of the first lease whose ID is not less than lease_id.
+ * Caller holds the store lock, or is the only one to know the table.
+ */
+static int64_t
+pgraft_kv_lease_search(const pgraft_kv_lease_table_t *table, int64_t lease_id,
+					   bool *found)
+{
+	int64_t		lo = 0;
+	int64_t		hi = table->num_leases;
+
+	*found = false;
+	while (lo < hi)
+	{
+		int64_t		mid = lo + (hi - lo) / 2;
+		int64_t		id = pgraft_kv_lease_array(table)[mid].lease_id;
+
+		if (id == lease_id)
+		{
+			*found = true;
+			return mid;
+		}
+		if (id < lease_id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* The lease with the given ID, or NULL. */
+static pgraft_kv_lease_t *
+pgraft_kv_lease_find(const pgraft_kv_lease_table_t *table, int64_t lease_id)
+{
+	bool		found;
+	int64_t		pos = pgraft_kv_lease_search(table, lease_id, &found);
+
+	return found ? &pgraft_kv_lease_array(table)[pos] : NULL;
+}
+
+/*
+ * Give a lease table room for num_leases, or give memory back if it has
+ * become much larger than that.  Returns false if it had to grow and could
+ * not.
+ */
+static bool
+pgraft_kv_lease_resize(pgraft_kv_lease_table_t *table, int64_t num_leases)
+{
+	int64_t		capacity = PGRAFT_KV_LEASES_MIN;
+	bool		grow = num_leases > table->capacity;
+	dsa_pointer newdp;
+
+	if (!grow && (table->capacity <= PGRAFT_KV_LEASES_MIN ||
+				  num_leases > table->capacity / 4))
+		return true;
+
+	while (capacity < (grow ? num_leases : num_leases * 2))
+		capacity *= 2;
+	newdp = dsa_allocate_extended(kv_area,
+								  (size_t) capacity * sizeof(pgraft_kv_lease_t),
+								  DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	if (newdp == InvalidDsaPointer)
+		return !grow;
+
+	if (table->leases != InvalidDsaPointer)
+	{
+		memcpy(dsa_get_address(kv_area, newdp), pgraft_kv_lease_array(table),
+			   (size_t) table->num_leases * sizeof(pgraft_kv_lease_t));
+		dsa_free(kv_area, table->leases);
+	}
+	table->leases = newdp;
+	table->capacity = capacity;
+	return true;
+}
+
+/* Free a lease table and leave it empty. */
+static void
+pgraft_kv_lease_free(pgraft_kv_lease_table_t *table)
+{
+	if (table->leases != InvalidDsaPointer)
+		dsa_free(kv_area, table->leases);
+	table->leases = InvalidDsaPointer;
+	table->capacity = 0;
+	table->num_leases = 0;
+}
+
+/*
+ * Attach the entry at dp to the lease its lease_id names, which exists: that
+ * is checked before the store is changed.
+ */
+static void
+pgraft_kv_lease_attach(pgraft_kv_lease_table_t *table, dsa_pointer dp)
+{
+	pgraft_kv_entry_t *entry = pgraft_kv_entry_at(dp);
+	pgraft_kv_lease_t *lease;
+
+	if (entry->lease_id == 0)
+		return;
+
+	lease = pgraft_kv_lease_find(table, entry->lease_id);
+	Assert(lease != NULL);
+
+	entry->lease_prev = InvalidDsaPointer;
+	entry->lease_next = lease->keys;
+	if (lease->keys != InvalidDsaPointer)
+		pgraft_kv_entry_at(lease->keys)->lease_prev = dp;
+	lease->keys = dp;
+	lease->num_keys++;
+}
+
+/* Detach an entry that is about to be freed from its lease, if it has one. */
+static void
+pgraft_kv_lease_detach(pgraft_kv_lease_table_t *table, pgraft_kv_entry_t *entry)
+{
+	pgraft_kv_lease_t *lease;
+
+	if (entry->lease_id == 0)
+		return;
+
+	lease = pgraft_kv_lease_find(table, entry->lease_id);
+	Assert(lease != NULL);
+
+	if (entry->lease_prev != InvalidDsaPointer)
+		pgraft_kv_entry_at(entry->lease_prev)->lease_next = entry->lease_next;
+	else
+		lease->keys = entry->lease_next;
+	if (entry->lease_next != InvalidDsaPointer)
+		pgraft_kv_entry_at(entry->lease_next)->lease_prev = entry->lease_prev;
+	lease->num_keys--;
+}
+
+/*
+ * What the store adds to an image: its entries and its leases.  This is what
+ * pgraft.quota_backend_bytes bounds.  Caller holds the store lock.
+ */
+static int64_t
+pgraft_kv_size_locked(pgraft_kv_store_t *store)
+{
+	return store->total_bytes +
+		store->leases.num_leases * (int64_t) sizeof(pgraft_kv_file_lease);
+}
+
 /*
  * The history of changes (see pgraft_kv_event in pgraft_kv.h).
  */
@@ -742,8 +902,11 @@ pgraft_kv_set_revision_locked(pgraft_kv_store_t *store, int64_t revision)
  * Put the new entry newdp where pos says its key is (found) or belongs, as
  * the write that produces store revision "revision".  The caller holds the
  * store lock exclusively, has made room in the index array and the history,
- * and sets the store's revision with pgraft_kv_set_revision_locked().
- * Nothing here can fail.
+ * has checked that the entry's lease exists, and sets the store's revision
+ * with pgraft_kv_set_revision_locked().  Nothing here can fail.
+ *
+ * The entry's own lease_id decides which lease the key is attached to from
+ * now on.  As in etcd a put without a lease detaches the key.
  */
 static void
 pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
@@ -767,6 +930,7 @@ pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
 		entry->created_at = old->created_at;
 		entry->create_revision = old->create_revision;
 		store->total_bytes += (int64_t) entry->value_len - (int64_t) old->value_len;
+		pgraft_kv_lease_detach(&store->leases, old);
 		olddp = index[pos];
 		index[pos] = newdp;
 	}
@@ -781,6 +945,7 @@ pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
 		store->num_entries++;
 		store->total_bytes += PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
 	}
+	pgraft_kv_lease_attach(&store->leases, newdp);
 
 	pgraft_kv_record_event_locked(store, revision, newdp, olddp);
 
@@ -809,6 +974,7 @@ pgraft_kv_remove_entries_locked(pgraft_kv_store_t *store, int64_t pos, int64_t n
 		pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[i]);
 
 		store->total_bytes -= PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
+		pgraft_kv_lease_detach(&store->leases, entry);
 		pgraft_kv_record_event_locked(store, store->revision + 1,
 									  InvalidDsaPointer, index[i]);
 	}
@@ -933,8 +1099,11 @@ pgraft_kv_advance_applied_index(int64_t log_index)
 /*
  * PUT operation - store or update a key/value pair
  *
+ * lease_id is the lease to attach the key to, or 0 for none.
+ *
  * Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED for a key that is empty or too
- * long (the same on every node), PGRAFT_KV_NO_MEMORY if this node has no
+ * long and PGRAFT_KV_NO_LEASE for a lease that does not exist (both the same
+ * on every node), PGRAFT_KV_NO_MEMORY if this node has no
  * shared memory left for it, in which case nothing was changed, or, for a
  * local change, PGRAFT_KV_PERSIST_FAILED.
  *
@@ -943,7 +1112,8 @@ pgraft_kv_advance_applied_index(int64_t log_index)
  * own settings say, or the nodes would end up with different stores.
  */
 int
-pgraft_kv_put(const char *key, const char *value, int64_t log_index)
+pgraft_kv_put(const char *key, const char *value, int64_t lease_id,
+			  int64_t log_index)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	dsa_pointer newdp;
@@ -978,6 +1148,12 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 
+	if (lease_id != 0 && pgraft_kv_lease_find(&store->leases, lease_id) == NULL)
+	{
+		LWLockRelease(store->lock);
+		return PGRAFT_KV_NO_LEASE;
+	}
+
 	/* Allocate before changing anything, so a failure changes nothing. */
 	newdp = pgraft_kv_new_entry(key, key_len, value, value_len);
 	pos = pgraft_kv_search(store, key, strlen(key), &found);
@@ -999,6 +1175,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 		return PGRAFT_KV_NO_MEMORY;
 	}
 
+	pgraft_kv_entry_at(newdp)->lease_id = lease_id;
 	pgraft_kv_reserve_events_locked(store, 1);
 
 	/* Every put changes the store, so every put is a new revision. */
@@ -1728,7 +1905,7 @@ pgraft_kv_compaction_target(void)
 		target = store->revision - keep + 1;
 
 	max_bytes = Min((int64_t) pgraft_guc_history_max_bytes,
-					Max(PGRAFT_KV_IMAGE_BYTES_MAX - store->total_bytes, 0));
+					Max(PGRAFT_KV_IMAGE_BYTES_MAX - pgraft_kv_size_locked(store), 0));
 	bytes = history->bytes;
 	if (bytes > max_bytes)
 	{
@@ -1832,10 +2009,371 @@ pgraft_kv_get_stats(pgraft_kv_counters_t *stats)
 	stats->last_applied_index = store->last_applied_index;
 	stats->puts = store->puts;
 	stats->deletes = store->deletes;
-	stats->total_bytes = store->total_bytes;
+	stats->total_bytes = pgraft_kv_size_locked(store);
 	LWLockRelease(store->lock);
 
 	return 0;
+}
+
+/*
+ * Apply a grant of a lease.  Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED for an
+ * ID or time to live out of range, PGRAFT_KV_LEASE_EXISTS, or
+ * PGRAFT_KV_NO_MEMORY, in which case nothing was changed.
+ */
+int
+pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl, int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_lease_t *leases;
+	int64_t		pos;
+	bool		found;
+
+	if (!store || lease_id <= 0 || ttl <= 0 || ttl > PGRAFT_KV_MAX_LEASE_TTL)
+		return PGRAFT_KV_REJECTED;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+
+	pos = pgraft_kv_lease_search(&store->leases, lease_id, &found);
+	if (found)
+	{
+		LWLockRelease(store->lock);
+		return PGRAFT_KV_LEASE_EXISTS;
+	}
+	if (!pgraft_kv_lease_resize(&store->leases, store->leases.num_leases + 1))
+	{
+		pgraft_kv_shed_history_locked(store);
+		LWLockRelease(store->lock);
+		ereport(WARNING,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("pgraft_kv: out of shared memory granting a lease")));
+		return PGRAFT_KV_NO_MEMORY;
+	}
+
+	leases = pgraft_kv_lease_array(&store->leases);
+	memmove(&leases[pos + 1], &leases[pos],
+			(size_t) (store->leases.num_leases - pos) * sizeof(pgraft_kv_lease_t));
+	leases[pos].lease_id = lease_id;
+	leases[pos].ttl = ttl;
+	leases[pos].grant_index = log_index;
+	leases[pos].num_keys = 0;
+	leases[pos].keys = InvalidDsaPointer;
+	store->leases.num_leases++;
+
+	/* A lease without keys is not a change of the keys: no revision. */
+	pgraft_kv_advance_applied_locked(store, log_index);
+
+	LWLockRelease(store->lock);
+
+	return PGRAFT_KV_OK;
+}
+
+/*
+ * Delete the keys attached to a lease, in key order and as one revision, and
+ * then the lease, which is at position pos.  Caller holds the store lock
+ * exclusively.  Nothing here can fail.
+ */
+static void
+pgraft_kv_lease_drop_locked(pgraft_kv_store_t *store, int64_t pos)
+{
+	pgraft_kv_lease_t *leases = pgraft_kv_lease_array(&store->leases);
+	pgraft_kv_lease_t *lease = &leases[pos];
+
+	if (lease->num_keys > 0)
+	{
+		int64_t		lo = store->num_entries;
+		int64_t		hi = 0;
+		int64_t		i;
+		int64_t		run;
+		dsa_pointer dp;
+
+		/* Only the stretch of the index that holds the keys is looked at. */
+		for (dp = lease->keys; dp != InvalidDsaPointer;
+			 dp = pgraft_kv_entry_at(dp)->lease_next)
+		{
+			pgraft_kv_entry_t *entry = pgraft_kv_entry_at(dp);
+			bool		found;
+
+			i = pgraft_kv_search(store, PGRAFT_KV_ENTRY_KEY(entry),
+								 entry->key_len, &found);
+			Assert(found);
+			lo = Min(lo, i);
+			hi = Max(hi, i + 1);
+		}
+
+		pgraft_kv_reserve_events_locked(store, lease->num_keys);
+		for (i = lo; i < hi; i++)
+		{
+			dsa_pointer *index = pgraft_kv_index(store);
+
+			for (run = 0; i + run < hi; run++)
+			{
+				if (pgraft_kv_entry_at(index[i + run])->lease_id != lease->lease_id)
+					break;
+			}
+			pgraft_kv_remove_entries_locked(store, i, run);
+			hi -= run;
+		}
+		Assert(lease->num_keys == 0);
+		pgraft_kv_set_revision_locked(store, store->revision + 1);
+	}
+
+	memmove(&leases[pos], &leases[pos + 1],
+			(size_t) (store->leases.num_leases - pos - 1) * sizeof(pgraft_kv_lease_t));
+	store->leases.num_leases--;
+}
+
+/*
+ * Apply an entry that ends leases, by a revoke or because they have expired
+ * (see pgraft_kv.h).  All of it happens under one hold of the store lock.
+ */
+int
+pgraft_kv_lease_revoke(const pgraft_kv_lease_ref_t *refs, int nrefs,
+					   int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int64_t		revision;
+	int			nrevoked = 0;
+	int			i;
+
+	if (!store)
+		return PGRAFT_KV_REJECTED;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	revision = store->revision;
+
+	for (i = 0; i < nrefs; i++)
+	{
+		int64_t		pos;
+		bool		found;
+
+		pos = pgraft_kv_lease_search(&store->leases, refs[i].lease_id, &found);
+		if (!found ||
+			(refs[i].grant_index != 0 &&
+			 pgraft_kv_lease_array(&store->leases)[pos].grant_index != refs[i].grant_index))
+			continue;
+		pgraft_kv_lease_drop_locked(store, pos);
+		nrevoked++;
+	}
+
+	/* Shrinking is optional, so its failure does not matter. */
+	if (nrevoked > 0)
+	{
+		(void) pgraft_kv_resize_index(store, store->num_entries);
+		(void) pgraft_kv_lease_resize(&store->leases, store->leases.num_leases);
+	}
+
+	pgraft_kv_advance_applied_locked(store, log_index);
+	revision = store->revision - revision;
+
+	LWLockRelease(store->lock);
+	if (revision > 0)
+		ConditionVariableBroadcast(&store->revision_cv);
+
+	return (nrevoked > 0) ? PGRAFT_KV_OK : PGRAFT_KV_NO_LEASE;
+}
+
+/* Order strings bytewise, for qsort(). */
+static int
+pgraft_kv_string_cmp(const void *a, const void *b)
+{
+	return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+/*
+ * Describe one lease, with its keys if keys is not NULL.
+ */
+bool
+pgraft_kv_lease_lookup(int64_t lease_id, pgraft_kv_lease_t *lease, char ***keys)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_lease_t *found;
+	dsa_pointer dp;
+	int64_t		n = 0;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	found = pgraft_kv_lease_find(&store->leases, lease_id);
+	if (found == NULL)
+	{
+		LWLockRelease(store->lock);
+		return false;
+	}
+	*lease = *found;
+	if (keys != NULL)
+	{
+		*keys = palloc_extended((Size) Max(lease->num_keys, 1) * sizeof(char *),
+								MCXT_ALLOC_HUGE);
+		for (dp = lease->keys; dp != InvalidDsaPointer;
+			 dp = pgraft_kv_entry_at(dp)->lease_next)
+			(*keys)[n++] = pstrdup(PGRAFT_KV_ENTRY_KEY(pgraft_kv_entry_at(dp)));
+	}
+	LWLockRelease(store->lock);
+
+	if (keys != NULL)
+		qsort(*keys, (size_t) n, sizeof(char *), pgraft_kv_string_cmp);
+	return true;
+}
+
+pgraft_kv_lease_t *
+pgraft_kv_lease_list(int64_t *num_leases)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_lease_t *result;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	*num_leases = store->leases.num_leases;
+	result = palloc_extended((Size) Max(*num_leases, 1) * sizeof(pgraft_kv_lease_t),
+							 MCXT_ALLOC_HUGE);
+	if (*num_leases > 0)
+		memcpy(result, pgraft_kv_lease_array(&store->leases),
+			   (size_t) *num_leases * sizeof(pgraft_kv_lease_t));
+	LWLockRelease(store->lock);
+
+	return result;
+}
+
+/*
+ * The lease section of an image, which follows the entries.
+ *
+ * pgraft_kv_leases_to_image() writes it at p and its size into *hdr, and
+ * returns where it ends.  Caller holds the store lock.
+ */
+static char *
+pgraft_kv_leases_to_image(pgraft_kv_store_t *store, char *p,
+						  pgraft_kv_file_header *hdr)
+{
+	int64_t		i;
+
+	hdr->num_leases = store->leases.num_leases;
+	hdr->lease_section_bytes = hdr->num_leases * (int64) sizeof(pgraft_kv_file_lease);
+
+	for (i = 0; i < hdr->num_leases; i++)
+	{
+		pgraft_kv_lease_t *lease = &pgraft_kv_lease_array(&store->leases)[i];
+		pgraft_kv_file_lease fl;
+
+		fl.lease_id = lease->lease_id;
+		fl.ttl = lease->ttl;
+		fl.grant_index = lease->grant_index;
+		memcpy(p, &fl, sizeof(fl));
+		p += sizeof(fl);
+	}
+	return p;
+}
+
+/* Whether the lease section at leases has a lease with the given ID. */
+static bool
+pgraft_kv_image_has_lease(const char *leases, int64 num_leases, int64 lease_id)
+{
+	int64		lo = 0;
+	int64		hi = num_leases;
+
+	while (lo < hi)
+	{
+		int64		mid = lo + (hi - lo) / 2;
+		pgraft_kv_file_lease fl;
+
+		memcpy(&fl, leases + mid * sizeof(fl), sizeof(fl));
+		if (fl.lease_id == lease_id)
+			return true;
+		if (fl.lease_id < lease_id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return false;
+}
+
+/*
+ * Check the lease section at p, in an image whose entries, from entries up
+ * to p, have been checked: the leases are valid and in ID order, and every
+ * lease an entry names is among them.  Returns where the section ends, or
+ * NULL if it is not consistent.
+ */
+static const char *
+pgraft_kv_check_image_leases(const char *entries, const char *p, const char *end,
+							 const pgraft_kv_file_header *hdr)
+{
+	const char *leases = p;
+	const char *e;
+	int64		prev_id = 0;
+	int64		i;
+
+	if (hdr->num_leases < 0 ||
+		hdr->num_leases > (int64) ((size_t) (end - p) / sizeof(pgraft_kv_file_lease)) ||
+		hdr->lease_section_bytes != hdr->num_leases * (int64) sizeof(pgraft_kv_file_lease))
+		return NULL;
+
+	for (i = 0; i < hdr->num_leases; i++)
+	{
+		pgraft_kv_file_lease fl;
+
+		memcpy(&fl, p, sizeof(fl));
+		p += sizeof(fl);
+		if (fl.lease_id <= prev_id || fl.ttl <= 0 || fl.ttl > PGRAFT_KV_MAX_LEASE_TTL)
+			return NULL;
+		prev_id = fl.lease_id;
+	}
+
+	for (e = entries; e < leases;)
+	{
+		pgraft_kv_file_entry fe;
+
+		memcpy(&fe, e, sizeof(fe));
+		e += sizeof(fe) + (size_t) fe.key_len + (size_t) fe.value_len;
+		if (fe.lease_id != 0 &&
+			!pgraft_kv_image_has_lease(leases, hdr->num_leases, fe.lease_id))
+			return NULL;
+	}
+	return p;
+}
+
+/*
+ * Build the lease table a checked image describes and attach the entries,
+ * already built in the index array index_dp, to their leases.  Returns
+ * PGRAFT_KV_OK or PGRAFT_KV_NO_MEMORY, with nothing left allocated here.
+ */
+static int
+pgraft_kv_build_leases(const char *image, const pgraft_kv_file_header *hdr,
+					   dsa_pointer index_dp, pgraft_kv_lease_table_t *table)
+{
+	const char *p = image + sizeof(*hdr) + hdr->total_bytes;
+	dsa_pointer *index = (dsa_pointer *) dsa_get_address(kv_area, index_dp);
+	int64		i;
+
+	table->leases = InvalidDsaPointer;
+	table->capacity = 0;
+	table->num_leases = 0;
+	if (hdr->num_leases == 0)
+		return PGRAFT_KV_OK;
+	if (!pgraft_kv_lease_resize(table, hdr->num_leases))
+		return PGRAFT_KV_NO_MEMORY;
+
+	for (i = 0; i < hdr->num_leases; i++)
+	{
+		pgraft_kv_lease_t *lease = &pgraft_kv_lease_array(table)[i];
+		pgraft_kv_file_lease fl;
+
+		memcpy(&fl, p, sizeof(fl));
+		p += sizeof(fl);
+		lease->lease_id = fl.lease_id;
+		lease->ttl = fl.ttl;
+		lease->grant_index = fl.grant_index;
+		lease->num_keys = 0;
+		lease->keys = InvalidDsaPointer;
+	}
+	table->num_leases = hdr->num_leases;
+
+	for (i = 0; i < hdr->num_entries; i++)
+		pgraft_kv_lease_attach(table, index[i]);
+	return PGRAFT_KV_OK;
 }
 
 /*
@@ -1850,7 +2388,7 @@ static int64_t
 pgraft_kv_image_history_bytes(pgraft_kv_store_t *store, bool snapshot)
 {
 	if (snapshot &&
-		store->total_bytes + store->history.bytes > PGRAFT_KV_IMAGE_BYTES_MAX)
+		pgraft_kv_size_locked(store) + store->history.bytes > PGRAFT_KV_IMAGE_BYTES_MAX)
 	{
 		elog(WARNING, "pgraft_kv: leaving the history out of a snapshot: with it the snapshot would be too large");
 		return 0;
@@ -2242,10 +2780,10 @@ pgraft_kv_install_history_locked(pgraft_kv_store_t *store,
 
 /*
  * Build an image of the store: a header, the entries in key order, the
- * history and a CRC of all three.  It is taken under the store lock, so it is
- * consistent.  If applied_index is not negative it is recorded as the image's
- * applied index instead of the store's own.  *changes, if not NULL, receives
- * the store's change counter as of the image.
+ * leases, the history and a CRC of it all.  It is taken under the store lock,
+ * so it is consistent.  If applied_index is not negative it is recorded as
+ * the image's applied index instead of the store's own.  *changes, if not
+ * NULL, receives the store's change counter as of the image.
  *
  * The image is malloc'd: it may be handed to the Go layer, and it may be
  * larger than palloc allows.  Returns NULL if memory runs out.
@@ -2272,7 +2810,7 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 	LWLockAcquire(store->lock, LW_SHARED);
 
 	history_bytes = pgraft_kv_image_history_bytes(store, applied_index >= 0);
-	body_len = sizeof(hdr) + (size_t) store->total_bytes + (size_t) history_bytes;
+	body_len = sizeof(hdr) + (size_t) pgraft_kv_size_locked(store) + (size_t) history_bytes;
 	buf = malloc(body_len + sizeof(crc));
 	if (buf == NULL)
 	{
@@ -2303,6 +2841,7 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 		memcpy(p, PGRAFT_KV_ENTRY_VALUE(entry), entry->value_len);
 		p += entry->value_len;
 	}
+	p = pgraft_kv_leases_to_image(store, p, &hdr);
 	p = pgraft_kv_write_history(store, p, history_bytes, &hdr);
 	Assert((size_t) (p - buf) == body_len);
 
@@ -2364,8 +2903,7 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 		hdr->version != PGRAFT_KV_FILE_VERSION ||
 		hdr->header_size != sizeof(pgraft_kv_file_header) ||
 		hdr->entry_header_size != sizeof(pgraft_kv_file_entry) ||
-		hdr->num_entries < 0 || hdr->total_bytes < 0 || hdr->revision < 0 ||
-		hdr->num_leases != 0 || hdr->lease_section_bytes != 0)
+		hdr->num_entries < 0 || hdr->total_bytes < 0 || hdr->revision < 0)
 	{
 		elog(WARNING, "pgraft_kv: %s is not a valid key/value store image", what);
 		return false;
@@ -2413,7 +2951,10 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 		p += fe.value_len;
 		nbytes += PGRAFT_KV_ENTRY_BYTES(fe.key_len, fe.value_len);
 	}
-	if (nbytes != hdr->total_bytes || !pgraft_kv_parse_history(hdr, p, end))
+	if (nbytes != hdr->total_bytes)
+		goto corrupt;
+	p = pgraft_kv_check_image_leases(image + sizeof(*hdr), p, end, hdr);
+	if (p == NULL || !pgraft_kv_parse_history(hdr, p, end))
 		goto corrupt;
 
 	return true;
@@ -2426,13 +2967,14 @@ corrupt:
 
 /*
  * Build, in the store's memory area, the entries and index array a parsed
- * image describes, without touching the store.  Returns PGRAFT_KV_OK, with
- * the index array in *index_dp and its size in *capacity, or
- * PGRAFT_KV_NO_MEMORY, with nothing left allocated.
+ * image describes, and its leases, without touching the store.  Returns
+ * PGRAFT_KV_OK, with the index array in *index_dp, its size in *capacity and
+ * the leases in *leases, or PGRAFT_KV_NO_MEMORY, with nothing left allocated.
  */
 static int
 pgraft_kv_build_from_image(const char *image, const pgraft_kv_file_header *hdr,
-						   dsa_pointer *index_dp, int64_t *capacity)
+						   dsa_pointer *index_dp, int64_t *capacity,
+						   pgraft_kv_lease_table_t *leases)
 {
 	dsa_pointer *index;
 	const char *p = image + sizeof(*hdr);
@@ -2481,6 +3023,13 @@ pgraft_kv_build_from_image(const char *image, const pgraft_kv_file_header *hdr,
 		}
 	}
 
+	if (pgraft_kv_build_leases(image, hdr, *index_dp, leases) != PGRAFT_KV_OK)
+	{
+		pgraft_kv_free_contents(*index_dp, hdr->num_entries);
+		*index_dp = InvalidDsaPointer;
+		return PGRAFT_KV_NO_MEMORY;
+	}
+
 	return PGRAFT_KV_OK;
 }
 
@@ -2491,10 +3040,14 @@ pgraft_kv_build_from_image(const char *image, const pgraft_kv_file_header *hdr,
 static void
 pgraft_kv_install_locked(pgraft_kv_store_t *store,
 						 const pgraft_kv_file_header *hdr,
-						 dsa_pointer index_dp, int64_t capacity)
+						 dsa_pointer index_dp, int64_t capacity,
+						 const pgraft_kv_lease_table_t *leases)
 {
 	dsa_pointer old_index = store->index;
 	int64_t		old_entries = store->num_entries;
+
+	pgraft_kv_lease_free(&store->leases);
+	store->leases = *leases;
 
 	store->index = index_dp;
 	store->index_capacity = capacity;
@@ -2688,6 +3241,7 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 	pgraft_kv_history_t history;
 	dsa_pointer index_dp;
 	int64_t		capacity;
+	pgraft_kv_lease_table_t leases;
 	char	   *image;
 	char		what[MAXPGPATH + 2];
 	size_t		nread = 0;
@@ -2753,14 +3307,14 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 		return PGRAFT_KV_REJECTED;
 	}
 
-	rc = pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity);
+	rc = pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity, &leases);
 	if (rc == PGRAFT_KV_OK)
 		pgraft_kv_build_history(image, &hdr, index_dp, &history);
 	free(image);
 	if (rc != PGRAFT_KV_OK)
 		return rc;
 
-	pgraft_kv_install_locked(store, &hdr, index_dp, capacity);
+	pgraft_kv_install_locked(store, &hdr, index_dp, capacity, &leases);
 	pgraft_kv_install_history_locked(store, &history);
 
 	/* What was just read is what is on disk. */
@@ -2829,6 +3383,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 	pgraft_kv_history_t history;
 	dsa_pointer index_dp;
 	int64_t		capacity;
+	pgraft_kv_lease_table_t leases;
 	char		what[64];
 	int64_t		current;
 
@@ -2848,7 +3403,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 		return PGRAFT_KV_REJECTED;
 	}
 
-	if (pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity) != PGRAFT_KV_OK)
+	if (pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity, &leases) != PGRAFT_KV_OK)
 	{
 		ereport(WARNING,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -2863,7 +3418,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 	current = store->last_applied_index;
 	if (current < log_index)
 	{
-		pgraft_kv_install_locked(store, &hdr, index_dp, capacity);
+		pgraft_kv_install_locked(store, &hdr, index_dp, capacity, &leases);
 		pgraft_kv_install_history_locked(store, &history);
 	}
 	LWLockRelease(store->lock);
@@ -2872,6 +3427,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 	{
 		pgraft_kv_history_clear(&history);
 		pgraft_kv_free_contents(index_dp, hdr.num_entries);
+		pgraft_kv_lease_free(&leases);
 	}
 	else
 		ConditionVariableBroadcast(&store->revision_cv);
@@ -2975,6 +3531,7 @@ pgraft_kv_reset(void)
 	pgraft_kv_history_init(&store->history, PGRAFT_KV_FIRST_REVISION);
 	pg_atomic_write_u64(&store->revision_atomic, (uint64) store->revision);
 	pgraft_kv_free_contents(old_index, old_entries);
+	pgraft_kv_lease_free(&store->leases);
 
 	LWLockRelease(store->lock);
 	ConditionVariableBroadcast(&store->revision_cv);
@@ -3028,7 +3585,7 @@ pgraft_kv_ops_growth_locked(pgraft_kv_store_t *store,
  * comparing node_id with leader_id directly treated a node whose raft had not
  * started (both -1) as the leader.
  */
-static void
+void
 pgraft_kv_check_leader(void)
 {
 	if (!pgraft_core_is_leader())
@@ -3103,7 +3660,7 @@ pgraft_kv_queue_payload(COMMAND_TYPE cmd_type, const char *key, char *payload,
  * applies it, whatever its own settings are.
  */
 int
-pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id)
+pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, int64_t lease_id, const char *client_id)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	COMMAND_TYPE cmd_type;
@@ -3127,7 +3684,7 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 	what = psprintf("key \"%s\"", key);
 
 	/* The raft entry, as every node will apply it. */
-	payload = pgraft_json_create_kv_operation(op_type, key, value, client_id, &payload_len);
+	payload = pgraft_json_create_kv_operation(op_type, key, value, lease_id, client_id, &payload_len);
 	if (payload == NULL)
 		elog(ERROR, "pgraft_kv: failed to build the raft entry for key \"%s\"", key);
 
@@ -3138,7 +3695,7 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 
 		LWLockAcquire(store->lock, LW_SHARED);
 		growth = pgraft_kv_put_growth_locked(store, key, strlen(value));
-		total = store->total_bytes;
+		total = pgraft_kv_size_locked(store);
 		LWLockRelease(store->lock);
 
 		/* The entry's own size is checked first, as it always was. */
@@ -3346,7 +3903,7 @@ pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
 	LWLockAcquire(store->lock, LW_SHARED);
 	growth = Max(pgraft_kv_ops_growth_locked(store, txn->success, txn->nsuccess),
 				 pgraft_kv_ops_growth_locked(store, txn->failure, txn->nfailure));
-	total = store->total_bytes;
+	total = pgraft_kv_size_locked(store);
 	LWLockRelease(store->lock);
 
 	if (payload_len <= (size_t) pgraft_guc_max_request_bytes)
@@ -3365,6 +3922,54 @@ pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
 
 	elog(DEBUG1, "pgraft_kv: transaction queued for Raft replication");
 	return 0;
+}
+
+void
+pgraft_kv_make_client_id(char *buf)
+{
+	static uint64 call_counter = 0;
+
+	snprintf(buf, PGRAFT_KV_CLIENT_ID_LEN, "pg_%d_c%llx_" UINT64_FORMAT,
+			 MyProcPid, (unsigned long long) MyStartTimestamp, ++call_counter);
+}
+
+/*
+ * Queue the grant or the revoke of a lease for the background worker.
+ *
+ * Whether the lease exists is not looked at here: only the entry's place in
+ * the log decides that, and it is the same for every node.
+ */
+void
+pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
+					  const char *client_id)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	bool		grant = (cmd_type == COMMAND_LEASE_GRANT);
+	char	   *payload;
+	char	   *what;
+	size_t		payload_len = 0;
+
+	pgraft_kv_check_leader();
+	(void) pgraft_kv_attach();
+	what = psprintf("lease " INT64_FORMAT, lease_id);
+
+	payload = pgraft_json_create_lease_entry(grant, lease_id, ttl, client_id,
+											 &payload_len);
+	if (payload == NULL)
+		elog(ERROR, "pgraft_kv: failed to build the raft entry for %s", what);
+
+	if (grant)
+	{
+		int64_t		total;
+
+		LWLockAcquire(store->lock, LW_SHARED);
+		total = pgraft_kv_size_locked(store);
+		LWLockRelease(store->lock);
+		pgraft_kv_check_quota(total, sizeof(pgraft_kv_file_lease), "a lease");
+	}
+
+	pgraft_kv_queue_payload((COMMAND_TYPE) cmd_type, "", payload, payload_len,
+							client_id, what);
 }
 
 /* Whether a compare holds.  Caller holds the store lock. */
@@ -3400,6 +4005,8 @@ pgraft_kv_compare_holds(pgraft_kv_store_t *store, const pgraft_kv_compare_t *cmp
 				have = entry->create_revision;
 			else if (cmp->target == PGRAFT_KV_TARGET_MOD)
 				have = entry->mod_revision;
+			else if (cmp->target == PGRAFT_KV_TARGET_LEASE)
+				have = entry->lease_id;
 			else
 				return false;
 		}
@@ -3466,6 +4073,9 @@ pgraft_kv_txn_keys_ok(const pgraft_kv_txn_t *txn)
  * change the store all carry the same new revision; a transaction that
  * changes nothing leaves the revision alone.
  *
+ * A put with a lease that does not exist, in the branch taken, refuses the
+ * whole transaction with PGRAFT_KV_NO_LEASE.
+ *
  * Nothing here depends on this node's settings, or the nodes would end up
  * with different stores.
  */
@@ -3523,6 +4133,16 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	if (!succeeded)
 		ranges += txn->nsuccess;
 
+	for (i = 0; i < nops; i++)
+	{
+		if (ops[i].type == PGRAFT_KV_PUT && ops[i].lease_id != 0 &&
+			pgraft_kv_lease_find(&store->leases, ops[i].lease_id) == NULL)
+		{
+			LWLockRelease(store->lock);
+			return PGRAFT_KV_NO_LEASE;
+		}
+	}
+
 	/* Allocate before changing anything, so a failure changes nothing. */
 	for (i = 0; i < nops; i++)
 	{
@@ -3536,7 +4156,10 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 		if (newdp[i] == InvalidDsaPointer)
 			have_memory = false;
 		else
+		{
+			pgraft_kv_entry_at(newdp[i])->lease_id = ops[i].lease_id;
 			nputs++;
+		}
 	}
 	if (have_memory && nputs > 0 &&
 		!pgraft_kv_resize_index(store, store->num_entries + nputs))
@@ -3767,7 +4390,7 @@ pgraft_kv_take_payload(dsa_pointer payload, size_t len)
 int
 pgraft_kv_put_local(const char *key, const char *value, int64_t raft_index)
 {
-	return pgraft_kv_put(key, value, raft_index); /* Skip replication flag */
+	return pgraft_kv_put(key, value, 0, raft_index); /* Skip replication flag */
 }
 
 int

@@ -590,8 +590,8 @@ pgraft_apply_queue_attach(pgraft_worker_state_t *state)
  * Put one slot in the ring.  See pgraft_core.h for the kinds of slot.
  */
 static int
-pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
-						  size_t data_len, char *payload)
+pgraft_enqueue_apply_slot(int kind, uint64 raft_index, uint64 raft_term,
+						  const char *data, size_t data_len, char *payload)
 {
 	pgraft_worker_state_t *state = apply_queue_state;
 	pgraft_apply_entry_t *entry;
@@ -636,6 +636,7 @@ pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
 
 	entry = &state->apply_queue[write_pos % MAX_APPLY_ENTRIES];
 	entry->raft_index = raft_index;
+	entry->raft_term = raft_term;
 	entry->kind = kind;
 	entry->payload = payload;
 	entry->data_len = data_len;
@@ -664,9 +665,9 @@ pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
 }
 
 int
-pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
+pgraft_enqueue_apply_entry(uint64 raft_index, uint64 raft_term, const char *data, size_t data_len)
 {
-	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_ENTRY, raft_index,
+	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_ENTRY, raft_index, raft_term,
 									 data, data_len, NULL);
 }
 
@@ -676,9 +677,9 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
  * consumer owns it, otherwise the caller still does.
  */
 int
-pgraft_enqueue_large_apply_entry(uint64 raft_index, char *payload, size_t len)
+pgraft_enqueue_large_apply_entry(uint64 raft_index, uint64 raft_term, char *payload, size_t len)
 {
-	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_ENTRY, raft_index,
+	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_ENTRY, raft_index, raft_term,
 									 NULL, len, payload);
 }
 
@@ -691,7 +692,7 @@ int
 pgraft_enqueue_snapshot_restore(uint64 raft_index, char *snapshot, size_t len)
 {
 	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_SNAPSHOT_RESTORE,
-									 raft_index, NULL, len, snapshot);
+									 raft_index, 0, NULL, len, snapshot);
 }
 
 /*
@@ -702,7 +703,7 @@ int
 pgraft_enqueue_snapshot_take(uint64 raft_index)
 {
 	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_SNAPSHOT_TAKE,
-									 raft_index, NULL, 0, NULL);
+									 raft_index, 0, NULL, 0, NULL);
 }
 
 /*
@@ -712,7 +713,7 @@ int
 pgraft_enqueue_position(uint64 raft_index)
 {
 	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_POSITION,
-									 raft_index, NULL, 0, NULL);
+									 raft_index, 0, NULL, 0, NULL);
 }
 
 /*

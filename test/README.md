@@ -48,6 +48,13 @@ and TLS for the peer transport: mutual certificate authentication, refusal of a 
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.
 
+`lease_test.go` covers leases: with a clock the test sets, when a lease
+expires, keepalives that are late, unconfirmed or sent to a node that no
+longer leads, the full time under a new leader, and that nothing expires
+without a majority; and, on a raft cluster inside the test process whose
+nodes have clocks years apart, a change of leader, the loss of the majority,
+and that clients that compete for a key never hold it at the same time.
+
 `client_test.go` covers the client port: its settings, start, stop with
 connections and streams open, a second start on the same address, TLS,
 refusal of clients without a valid certificate, password or token, the
@@ -89,6 +96,9 @@ checks:
   `pgraft.write_timeout`
 - transactions: every compare, revisions, the limit of 128 operations,
   and what is said about a document that is not valid
+- leases: keys attached, moved and detached, compares, revoke, a lease that
+  outlasts its time to live while it is kept alive and then expires, and
+  the deletes a watch reports
 - what the status functions and views report on a healthy node, and that
   those that report the same fact agree
 - the legacy log of `pgraft.log_append()`
@@ -186,6 +196,10 @@ the learner checks, and checks:
   compaction, by hand and automatic, leaves the same history on every
   node; and a node restored from a snapshot serves a watch from before it,
   also after a restart and a crash
+- leases: one outlives a change of the timing settings, a failover, a
+  restart of all nodes and a snapshot; an expired one takes its keys from
+  every node in one revision, and after a failover not before its full time
+  to live has passed
 
 It needs no running server, the `openssl` command for the TLS
 certificates and `curl` for the client port. The comment at the top of the script lists
@@ -212,6 +226,7 @@ running server.
 | `013_peer_port.pl` | strangers on the peer port are turned away without disturbing raft |
 | `020_crash.pl` | crashes of the leader, of all nodes and of the background worker while writes arrive; a torn or damaged raft log file |
 | `021_cas_linearity.pl` | clients incrementing one counter with `pgraft.kv_put_if()` while leadership moves lose no increment |
+| `022_leases.pl` | two clients competing for a key with leases while its leader is cut off; keepalives at an old leader, and at one that leads again while a lost write is outstanding; a planned change of leader; and no node hearing another |
 | `030_membership_load.pl` | a learner added, promoted and a voter removed, and all nodes restarted in turn, while writes arrive |
 | `031_membership_restart.pl` | membership changes made after the last snapshot survive a restart of all nodes |
 | `032_force_new_cluster.pl` | leadership is not transferred to a learner; `pgraft.force_new_cluster` is refused while a member answers and on a learner, and recovers a voter |

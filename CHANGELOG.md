@@ -13,6 +13,19 @@ maintained on the `V2_STABLE` branch.
 
 ### Added
 
+- Leases on the key/value store. `pgraft.lease_grant(ttl)` grants one,
+  `pgraft.lease_keepalive(lease_id)` starts its time to live again and
+  `pgraft.lease_revoke(lease_id)` ends it. `pgraft.kv_put(key, value,
+  lease_id)` and the puts of `pgraft.kv_txn()` attach a key to a lease,
+  and a transaction can compare the lease of a key. When a lease expires
+  or is revoked its keys are deleted on every node, as one revision. The
+  leader measures the time with its own monotonic clock and removes an
+  expired lease with a raft entry; a new leader gives every lease its full
+  time to live again, and without a majority nothing expires.
+  `pgraft.lease_time_to_live(lease_id)` and `pgraft.lease_list()` show the
+  leases, which are saved with the store and part of snapshots. While a
+  write waits for its outcome, the background worker now goes on applying
+  committed entries (#87).
 - Watches on the key/value store. Every node keeps a history of the
   recent changes, the same on all of them.
   `pgraft.kv_watch(key, after_revision)`, `pgraft.kv_watch_range()` and

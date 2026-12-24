@@ -36,6 +36,12 @@ SELECT pgraft.kv_put_if(NULL, 'v', 0) IS NULL AS kv_put_if_key,
        pgraft.kv_txn(NULL) IS NULL AS kv_txn,
        pgraft.kv_get_entry(NULL) IS NULL AS kv_get_entry;
 
+SELECT pgraft.lease_grant(NULL) IS NULL AS lease_grant,
+       pgraft.lease_grant(60, NULL) IS NULL AS lease_grant_id,
+       pgraft.lease_keepalive(NULL) IS NULL AS lease_keepalive,
+       pgraft.lease_revoke(NULL) IS NULL AS lease_revoke,
+       pgraft.kv_put('k', 'v', NULL) IS NULL AS kv_put_lease;
+
 SELECT (SELECT count(*) FROM pgraft.kv_range(NULL, 'b')) AS kv_range,
        (SELECT count(*) FROM pgraft.kv_get_prefix(NULL)) AS kv_get_prefix,
        pgraft.kv_count_range('a', NULL) IS NULL AS kv_count_range,

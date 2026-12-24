@@ -68,6 +68,7 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean)` | `PUBLIC` |
 | `pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean)` | `PUBLIC` |
 | `pgraft.kv_history()` | `PUBLIC` |
+| `pgraft.lease_list()` | `PUBLIC` |
 | `pgraft.init()` | superuser, or granted roles |
 | `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
 | `pgraft.remove_node(integer)` | superuser, or granted roles |
@@ -80,6 +81,7 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.log_apply(bigint)` | superuser, or granted roles |
 | `pgraft.log_sync_with_leader()` | superuser, or granted roles |
 | `pgraft.kv_put(text, text)` | superuser, or granted roles |
+| `pgraft.kv_put(text, text, bigint)` | superuser, or granted roles |
 | `pgraft.kv_delete(text)` | superuser, or granted roles |
 | `pgraft.kv_put_if(text, text, bigint)` | superuser, or granted roles |
 | `pgraft.kv_delete_if(text, bigint)` | superuser, or granted roles |
@@ -90,6 +92,10 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_compact()` | superuser, or granted roles |
 | `pgraft.kv_compact(bigint)` | superuser, or granted roles |
 | `pgraft.kv_reset()` | superuser, or granted roles |
+| `pgraft.lease_grant(bigint, bigint)` | superuser, or granted roles |
+| `pgraft.lease_keepalive(bigint)` | superuser, or granted roles |
+| `pgraft.lease_revoke(bigint)` | superuser, or granted roles |
+| `pgraft.lease_time_to_live(bigint)` | superuser, or granted roles |
 | `pgraft.stats_reset()` | superuser, or granted roles |
 
 **Views.** `SELECT` is granted to `PUBLIC` on every view. The views
@@ -534,7 +540,7 @@ SELECT pgraft.log_sync_with_leader();
 
 ## Key-Value Store Functions
 
-### `pgraft.kv_put(key text, value text)`
+### `pgraft.kv_put(key text, value text [, lease_id bigint])`
 Store a key-value pair (Raft-replicated).
 
 ```sql
@@ -552,6 +558,11 @@ the key, in a raft entry of `pgraft.max_request_bytes`, and the store may
 grow to `pgraft.quota_backend_bytes`; a write beyond either limit raises an
 error and changes nothing. See
 [Limits](../operations/limits.md#keyvalue-store).
+
+With `lease_id` the key is attached to that [lease](#leases) and is deleted
+when the lease ends. If there is no such lease the result is `false`, with a
+warning, and nothing is changed. A put without a lease, or with `0`, detaches
+the key from the lease it had.
 
 !!! note "Leader Only"
     Must be called on the leader node.
@@ -881,11 +892,11 @@ left out:
     | Member   | Value |
     |----------|-------|
     | `key`    | The key |
-    | `target` | What to compare: `"value"`, `"version"`, `"create_revision"` or `"mod_revision"` |
+    | `target` | What to compare: `"value"`, `"version"`, `"create_revision"`, `"mod_revision"` or `"lease"`, the ID of the lease the key is attached to |
     | `cmp`    | `"="`, `"!="`, `"<"` or `">"`. `"<"` holds when the key's is less than `value` |
     | `value`  | A string for target `"value"`, compared byte by byte; a whole number for the others |
 
-    A key that does not exist has version and revisions 0, so
+    A key that does not exist has version, revisions and lease 0, so
     `{"key": "k", "target": "create_revision", "cmp": "=", "value": 0}`
     holds exactly when `k` does not exist. No compare of the value of a key
     that does not exist holds, `"!="` included.
@@ -895,7 +906,7 @@ left out:
 
     | Operation | Members | Effect |
     |-----------|---------|--------|
-    | `{"op": "put", "key": ..., "value": ...}` | `value` is a string | Stores the value |
+    | `{"op": "put", "key": ..., "value": ...}` | `value` is a string; `lease`, the ID of a lease, may be left out | Stores the value, and attaches the key to the lease |
     | `{"op": "delete", "key": ...}` | A range of keys, below | Deletes the key or the range, if there is anything to delete |
     | `{"op": "range", "key": ...}` | A range of keys, `limit`, `keys_only`, `count_only` | Reads the key or the range |
 
@@ -936,7 +947,7 @@ not taken for an empty list.
 |-------------|-------------|
 | `succeeded` | Whether every compare held, that is which branch was applied |
 | `revision`  | Store revision after the transaction. It is one more than before if the transaction changed anything, and unchanged otherwise. Every key the transaction wrote has it as its `mod_revision` |
-| `responses` | One element for each operation of the branch applied, in order. A put reports `{"op": "put"}`, a delete `{"op": "delete", "deleted": n}` with the number of keys deleted, and a range `{"op": "range", "count": n, "more": false, "kvs": [...]}` with the keys it read, in byte order. `count` is the number of keys in the range whatever the limit, and `more` whether the limit left some out |
+| `responses` | One element for each operation of the branch applied, in order. A put reports `{"op": "put"}`, a delete `{"op": "delete", "deleted": n}` with the number of keys deleted, and a range `{"op": "range", "count": n, "more": false, "kvs": [...]}` with the keys it read, in byte order. `count` is the number of keys in the range whatever the limit, and `more` whether the limit left some out. A key that is attached to a lease has a member `lease` with its ID |
 
 The whole transaction is one raft entry and is applied in one step. Every
 node takes the same branch at the same point of the log, no other write
@@ -947,7 +958,8 @@ fully or not at all.
 The result is `NULL`, with a warning, when the outcome was not confirmed
 within `pgraft.write_timeout`; the transaction may still take effect. See
 [Waiting for a commit](#waiting-for-a-commit). A transaction that is not
-valid, or that could not be proposed, raises an error and changes nothing.
+valid, that could not be proposed, or that puts a key with a lease that does
+not exist, raises an error and changes nothing.
 
 A transaction takes at most 128 compares and 128 operations in each
 branch. Its raft entry is bounded by `pgraft.max_request_bytes`, and the
@@ -1003,7 +1015,7 @@ SELECT * FROM pgraft.kv_get_stats();
 | gets               | bigint  | Gets served                             |
 | active_entries     | integer | Same as `num_entries`                   |
 | deleted_entries    | integer | Always 0; deleted keys leave nothing    |
-| total_bytes        | bigint  | Size of the store: keys, values and 64 bytes for each key; bounded by `pgraft.quota_backend_bytes` |
+| total_bytes        | bigint  | Size of the store: keys, values, 64 bytes for each key and 24 for each lease; bounded by `pgraft.quota_backend_bytes` |
 
 ---
 
@@ -1215,6 +1227,151 @@ a PostgreSQL standby.
 
 ---
 
+## Leases
+
+A lease is a time to live that keys can be attached to. A client that holds
+something, such as a leader key, keeps its lease alive. If the client fails,
+the lease expires and its keys are deleted on every node, so that another
+client can take over. Leases work as in etcd.
+
+```sql
+SELECT pgraft.lease_grant(30);                        -- 5577006791947779410
+SELECT pgraft.kv_txn('{
+    "compare": [{"key": "leader", "target": "create_revision", "cmp": "=", "value": 0}],
+    "success": [{"op": "put", "key": "leader", "value": "node1",
+                 "lease": 5577006791947779410}]
+}');
+SELECT pgraft.lease_keepalive(5577006791947779410);   -- 30, every ten seconds
+SELECT pgraft.lease_revoke(5577006791947779410);      -- when done
+```
+
+**What a client may rely on.** A lease lasts at least its time to live from
+the moment the client *sent* its last keepalive that succeeded, or the grant.
+Count from there, not from when the answer came, and stop using what the lease
+protects when that time is over. A keepalive that fails with an error promises
+nothing; try again, on the current leader.
+
+**How time is kept.** Only the leader measures it, with a clock that runs on
+when the system's time is set, and no node compares its clock with
+another's. When a lease has run out, the leader removes it with a raft entry,
+so every node deletes the keys at the same place in the log, in one revision,
+which a [watch](#watches) reports like any other delete.
+
+- A new leader gives every lease its full time to live again, counted from
+  its election, and one election timeout on top. After a failover a lease
+  therefore lasts longer than its time to live, never less.
+- While there is no majority no lease expires, and none can be kept alive.
+  Once there is a leader again, the full time to live counts from its
+  election.
+- An old leader that does not know yet that it has been replaced can neither
+  answer a keepalive nor expire a lease, since both need a majority.
+
+The leases, the time to live each was granted and the keys attached to them
+are saved with the store and are part of snapshots. What is left of the time is
+not: a restart is a change of leader.
+
+A lease ends a little later than its time to live, because the leader looks
+for expired leases ten times a second and the entry has to be committed.
+
+### `pgraft.lease_grant(ttl bigint [, lease_id bigint])`
+Grant a lease for `ttl` seconds.
+
+```sql
+SELECT pgraft.lease_grant(30);
+SELECT pgraft.lease_grant(30, 1234);
+```
+
+**Returns:** `bigint` - the ID of the lease. Without `lease_id`, or with `0`,
+a random one is chosen.
+
+It is an error if a lease with that ID exists, if `ttl` is not between 1 and
+9000000000, or if the grant was not confirmed within `pgraft.write_timeout`.
+In the last case the lease may still be granted later, and expires if nobody
+keeps it alive.
+
+A `ttl` below one and a half times `pgraft.election_timeout` is raised to
+that, with a notice: a shorter lease could not be kept alive over a change of
+leader. Keep a lease alive about three times in its time to live.
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
+### `pgraft.lease_keepalive(lease_id bigint)`
+Start the lease's time to live again.
+
+```sql
+SELECT pgraft.lease_keepalive(1234);
+```
+
+**Returns:** `bigint` - the time to live in seconds, or `0` if there is no
+such lease: it has expired or was revoked, and its keys are gone.
+
+A keepalive writes nothing to the log. The leader asks a majority of the
+voting members whether it still leads, and keepalives and
+[consistent reads](#consistent-reads) that arrive together share one round of
+messages. If that takes longer than `pgraft.write_timeout`, or the leader
+changes meanwhile, the function raises an error.
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
+### `pgraft.lease_revoke(lease_id bigint)`
+End a lease and delete the keys attached to it (Raft-replicated).
+
+```sql
+SELECT pgraft.lease_revoke(1234);
+```
+
+**Returns:** `true` when the lease is gone from the leader, `false`, with a
+warning, if there was none, or `NULL` when the outcome was not confirmed
+within `pgraft.write_timeout`. See
+[Waiting for a commit](#waiting-for-a-commit).
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
+### `pgraft.lease_time_to_live(lease_id bigint)`
+Describe a lease. Only roles it is granted to can call it, because it shows
+keys.
+
+```sql
+SELECT * FROM pgraft.lease_time_to_live(1234);
+```
+
+**Returns:** one row, all `NULL` if this node has no such lease.
+
+| Column        | Type   | Description |
+|---------------|--------|-------------|
+| granted_ttl   | bigint | Time to live in seconds, as granted |
+| remaining_ttl | bigint | Whole seconds left; `NULL` on a node that is not the leader |
+| keys          | text[] | Keys attached to the lease, in byte order |
+
+`remaining_ttl` is what the leader believes, without asking the others. Use
+`pgraft.lease_keepalive()` to be sure of a lease.
+
+---
+
+### `pgraft.lease_list()`
+List the leases this node has.
+
+```sql
+SELECT * FROM pgraft.lease_list();
+```
+
+| Column      | Type   | Description |
+|-------------|--------|-------------|
+| lease_id    | bigint | ID of the lease |
+| granted_ttl | bigint | Time to live in seconds, as granted |
+| keys        | bigint | Number of keys attached to it |
+
+---
+
 ## Consistent Reads
 
 A read of the key/value store returns what the node it runs on has
@@ -1272,15 +1429,16 @@ HINT:  A read that is not consistent returns what this node has applied, which m
 
 `pgraft.kv_put()`, `pgraft.kv_delete()`, `pgraft.kv_put_if()`,
 `pgraft.kv_delete_if()`, `pgraft.kv_delete_prefix()`, `pgraft.kv_txn()`,
-`pgraft.kv_compact(revision)`, `pgraft.add_node()` and
-`pgraft.remove_node()` hand their change to the
+`pgraft.kv_compact(revision)`, `pgraft.lease_grant()`,
+`pgraft.lease_revoke()`, `pgraft.add_node()` and `pgraft.remove_node()` hand their change to the
 background worker and wait until it has been committed and applied on the
 leader. The wait is the same for all of them:
 
 - **Timeout.** `pgraft.write_timeout` is the longest the function waits,
   in milliseconds. The default is `10000`, any role can change it, and `0`
   waits without limit. When it expires the function returns `NULL` with a
-  warning that names the command's client ID.
+  warning that names the command's client ID. `pgraft.lease_grant()`
+  raises an error instead.
 - **Cancel.** `pg_cancel_backend()`, `statement_timeout`, Ctrl-C in `psql`
   and `pg_terminate_backend()` end the wait at once with the usual error.
   The `CONTEXT` line of the error names the client ID.
@@ -1387,7 +1545,7 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | Column        | Type    | Description |
 |---------------|---------|-------------|
 | command_id    | bigint  | Unique id of the command |
-| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, `kv_txn` (also for `kv_put_if`, `kv_delete_if` and `kv_delete_prefix`), ... |
+| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, `kv_txn` (also for `kv_put_if`, `kv_delete_if` and `kv_delete_prefix`), `lease_grant`, `lease_revoke`, ... |
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
 | node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied; `NULL` before that if none was named) |
@@ -1595,6 +1753,7 @@ SELECT pgraft.get_applied_index();
 | Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
 | Separate log         | `pgraft.log_*` functions                                               |
 | Key-Value Store      | `pgraft.kv_*` functions                                                |
+| Leases               | `pgraft.lease_*` functions                                             |
 | Diagnostics          | `pgraft.get_command_status`, `pgraft.get_queue_status`, `pgraft.get_stats` |
 
 ---

@@ -77,6 +77,15 @@ static pgraft_go_client_next_func pgraft_go_client_next_ptr = NULL;
 typedef void (*pgraft_go_client_complete_func) (unsigned long long id, int status,
 												const char *data, unsigned long len);
 static pgraft_go_client_complete_func pgraft_go_client_complete_ptr = NULL;
+typedef void (*pgraft_go_lease_mark_func) (void);
+typedef void (*pgraft_go_lease_granted_func) (const pgraft_go_lease *lease);
+typedef void (*pgraft_go_lease_removed_func) (long long lease_id, unsigned long long grant_index);
+typedef void (*pgraft_go_lease_load_func) (const pgraft_go_lease *leases, unsigned long nleases);
+static pgraft_go_lease_mark_func pgraft_go_lease_changing_ptr = NULL;
+static pgraft_go_lease_mark_func pgraft_go_lease_changed_ptr = NULL;
+static pgraft_go_lease_granted_func pgraft_go_lease_granted_ptr = NULL;
+static pgraft_go_lease_removed_func pgraft_go_lease_removed_ptr = NULL;
+static pgraft_go_lease_load_func pgraft_go_lease_load_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -117,6 +126,11 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_client_start_ptr = NULL;
 	pgraft_go_client_next_ptr = NULL;
 	pgraft_go_client_complete_ptr = NULL;
+	pgraft_go_lease_changing_ptr = NULL;
+	pgraft_go_lease_changed_ptr = NULL;
+	pgraft_go_lease_granted_ptr = NULL;
+	pgraft_go_lease_removed_ptr = NULL;
+	pgraft_go_lease_load_ptr = NULL;
 }
 
 /*
@@ -917,6 +931,79 @@ pgraft_go_client_complete(uint64 id, int status, const char *data, size_t len)
 {
 	pgraft_go_client_complete_ptr((unsigned long long) id, status, data,
 								  (unsigned long) len);
+}
+
+/*
+ * The worker tells the Go layer, which keeps the time of every lease, about
+ * the leases in the store.  Raises an ERROR if the library does not have
+ * these functions: the worker cannot go on without them.
+ */
+static void
+pgraft_go_resolve_leases(void)
+{
+	if (pgraft_go_lease_load_ptr != NULL)
+		return;
+	if (!pgraft_go_is_loaded())
+		elog(ERROR, "pgraft: go library not loaded");
+
+	pgraft_go_lease_changing_ptr = (pgraft_go_lease_mark_func)
+		dlsym(go_lib_handle, "pgraft_go_lease_changing");
+	pgraft_go_lease_changed_ptr = (pgraft_go_lease_mark_func)
+		dlsym(go_lib_handle, "pgraft_go_lease_changed");
+	pgraft_go_lease_granted_ptr = (pgraft_go_lease_granted_func)
+		dlsym(go_lib_handle, "pgraft_go_lease_granted");
+	pgraft_go_lease_removed_ptr = (pgraft_go_lease_removed_func)
+		dlsym(go_lib_handle, "pgraft_go_lease_removed");
+	if (pgraft_go_lease_changing_ptr != NULL && pgraft_go_lease_changed_ptr != NULL &&
+		pgraft_go_lease_granted_ptr != NULL && pgraft_go_lease_removed_ptr != NULL)
+		pgraft_go_lease_load_ptr = (pgraft_go_lease_load_func)
+			dlsym(go_lib_handle, "pgraft_go_lease_load");
+	if (pgraft_go_lease_load_ptr == NULL)
+		elog(ERROR, "pgraft: the Go library has no support for leases");
+}
+
+/* The store's leases are about to change; see pgraft_go_lease_changed(). */
+void
+pgraft_go_lease_changing(void)
+{
+	pgraft_go_resolve_leases();
+	pgraft_go_lease_changing_ptr();
+}
+
+/* The change is complete, and every call below that belongs to it was made. */
+void
+pgraft_go_lease_changed(void)
+{
+	pgraft_go_resolve_leases();
+	pgraft_go_lease_changed_ptr();
+}
+
+void
+pgraft_go_lease_granted(int64 lease_id, int64 ttl, uint64 grant_index)
+{
+	pgraft_go_lease lease;
+
+	pgraft_go_resolve_leases();
+	lease.lease_id = lease_id;
+	lease.ttl = ttl;
+	lease.grant_index = grant_index;
+	pgraft_go_lease_granted_ptr(&lease);
+}
+
+/* grant_index 0 stands for whichever lease has the ID. */
+void
+pgraft_go_lease_removed(int64 lease_id, uint64 grant_index)
+{
+	pgraft_go_resolve_leases();
+	pgraft_go_lease_removed_ptr((long long) lease_id, (unsigned long long) grant_index);
+}
+
+/* These are all the leases there are.  The array is copied. */
+void
+pgraft_go_lease_load(const pgraft_go_lease *leases, size_t nleases)
+{
+	pgraft_go_resolve_leases();
+	pgraft_go_lease_load_ptr(leases, (unsigned long) nleases);
 }
 
 int

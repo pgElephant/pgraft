@@ -57,20 +57,19 @@ typedef enum
  * writes that never happened.
  */
 static kv_outcome
-replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value)
+replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value,
+					   int64_t lease_id)
 {
-	static uint64 call_counter = 0;
-	char		client_id[64];
+	char		client_id[PGRAFT_KV_CLIENT_ID_LEN];
 	pgraft_command_t cmd;
 
-	snprintf(client_id, sizeof(client_id), "pg_%d_" UINT64_FORMAT,
-			 MyProcPid, ++call_counter);
+	pgraft_kv_make_client_id(client_id);
 
 	/*
 	 * Raises ERROR if this node is not the leader, the entry is larger than
 	 * pgraft.max_request_bytes, the store is full or the queue is.
 	 */
-	if (pgraft_kv_queue_operation(op_type, key, value, client_id) != 0)
+	if (pgraft_kv_queue_operation(op_type, key, value, lease_id, client_id) != 0)
 		return KV_OUTCOME_FAILED;
 
 	switch (pgraft_wait_for_command(client_id, pgraft_wait_event_kv_apply(),
@@ -112,6 +111,7 @@ consistent_read_if_asked(FunctionCallInfo fcinfo, int argno)
 /*
  * PUT operation - store a key/value pair
  * Usage: SELECT pgraft.kv_put('mykey', 'myvalue');
+ *        SELECT pgraft.kv_put('mykey', 'myvalue', lease_id);
  */
 Datum
 pgraft_kv_put_sql(PG_FUNCTION_ARGS)
@@ -120,7 +120,16 @@ pgraft_kv_put_sql(PG_FUNCTION_ARGS)
 	text *value_text;
 	char *key;
 	char *value;
+	int64 lease_id = 0;
 	kv_outcome outcome;
+	
+	/* The lease to attach the key to; 0 is none, as without the argument */
+	if (PG_NARGS() > 2 && !PG_ARGISNULL(2))
+		lease_id = PG_GETARG_INT64(2);
+	if (lease_id < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: lease ID must not be negative")));
 	
 	/* Handle NULL values properly - check before getting arguments */
 	if (PG_ARGISNULL(0)) {
@@ -160,7 +169,7 @@ pgraft_kv_put_sql(PG_FUNCTION_ARGS)
 	}
 	
 	/* Replicate the operation */
-	outcome = replicate_kv_operation(PGRAFT_KV_PUT, key, value);
+	outcome = replicate_kv_operation(PGRAFT_KV_PUT, key, value, lease_id);
 	
 	pfree(key);
 	pfree(value);
@@ -257,7 +266,7 @@ pgraft_kv_delete_sql(PG_FUNCTION_ARGS)
 	}
 	
 	/* Replicate the operation */
-	outcome = replicate_kv_operation(PGRAFT_KV_DELETE, key, NULL);
+	outcome = replicate_kv_operation(PGRAFT_KV_DELETE, key, NULL, 0);
 	
 	pfree(key);
 	
@@ -443,7 +452,6 @@ static kv_outcome
 replicate_kv_txn(const pgraft_kv_txn_t *txn, bool *succeeded, int64_t *revision,
 				 char **response)
 {
-	static uint64 call_counter = 0;
 	char		client_id[PGRAFT_KV_CLIENT_ID_LEN];
 	pgraft_command_t cmd;
 	char	   *invalid;
@@ -454,8 +462,7 @@ replicate_kv_txn(const pgraft_kv_txn_t *txn, bool *succeeded, int64_t *revision,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("pgraft_kv: invalid transaction: %s", invalid)));
 
-	snprintf(client_id, sizeof(client_id), "pg_%d_c%llx_" UINT64_FORMAT,
-			 MyProcPid, (unsigned long long) MyStartTimestamp, ++call_counter);
+	pgraft_kv_make_client_id(client_id);
 
 	/* Raises ERROR; see replicate_kv_operation(). */
 	(void) pgraft_kv_queue_txn(txn, client_id);

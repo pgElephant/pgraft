@@ -1,0 +1,342 @@
+--
+-- Leases: granting, keys attached to them, keepalive, revoke and expiry.
+-- Revisions are shown relative to where the test starts.
+--
+-- A write needs a leader; the node elects itself shortly after it starts.
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.is_leader();
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT pgraft.is_leader() THEN
+        RAISE EXCEPTION 'the node did not become leader';
+    END IF;
+END
+$$;
+SELECT pgraft.kv_revision() AS rev0 \gset
+SELECT total_bytes AS bytes0 FROM pgraft.kv_get_stats() \gset
+-- An ID may be given or left to pgraft.  Granting is no revision, but takes
+-- room in the store.
+SELECT pgraft.lease_grant(600, 101) AS lease;
+ lease 
+-------
+   101
+(1 row)
+
+SELECT pgraft.kv_revision() - :rev0 AS revision, total_bytes - :bytes0 AS bytes
+  FROM pgraft.kv_get_stats();
+ revision | bytes 
+----------+-------
+        0 |    24
+(1 row)
+
+SELECT pgraft.lease_grant(600, 101);
+ERROR:  pgraft_kv: lease not granted: lease 101 already exists
+SELECT pgraft.lease_grant(600) AS chosen \gset
+SELECT :chosen > 0 AS positive, :chosen <> 101 AS different;
+ positive | different 
+----------+-----------
+ t        | t
+(1 row)
+
+-- Shorter than one and a half election timeouts is not granted.
+SELECT pgraft.lease_grant(1, 102) AS lease;
+NOTICE:  pgraft_kv: time to live raised from 1 to 2 seconds
+DETAIL:  The shortest is one and a half times pgraft.election_timeout.
+ lease 
+-------
+   102
+(1 row)
+
+SELECT pgraft.lease_revoke(102) AS revoke;
+ revoke 
+--------
+ t
+(1 row)
+
+-- Keys attached to a lease.
+SELECT pgraft.kv_put('regress_lease/' || k, 'v', 101) AS put
+  FROM unnest(ARRAY['b', 'a', 'c']) AS k;
+ put 
+-----
+ t
+ t
+ t
+(3 rows)
+
+SELECT granted_ttl, remaining_ttl BETWEEN 500 AND 600 AS remaining, keys
+  FROM pgraft.lease_time_to_live(101);
+ granted_ttl | remaining |                       keys                        
+-------------+-----------+---------------------------------------------------
+         600 | t         | {regress_lease/a,regress_lease/b,regress_lease/c}
+(1 row)
+
+SELECT * FROM pgraft.lease_list() WHERE lease_id = 101;
+ lease_id | granted_ttl | keys 
+----------+-------------+------
+      101 |         600 |    3
+(1 row)
+
+-- A put replaces the lease, too: with another one, or with none.
+SELECT pgraft.kv_put('regress_lease/a', 'v2', :chosen) AS other,
+       pgraft.kv_put('regress_lease/b', 'v2') AS none,
+       pgraft.kv_put('regress_lease/c', 'v2', 0) AS zero;
+ other | none | zero 
+-------+------+------
+ t     | t    | t
+(1 row)
+
+SELECT lease_id = 101 AS first, keys FROM pgraft.lease_list()
+ WHERE lease_id IN (101, :chosen) ORDER BY 1 DESC;
+ first | keys 
+-------+------
+ t     |    0
+ f     |    1
+(2 rows)
+
+-- A lease that does not exist, or no longer does, fails the put.
+SELECT pgraft.kv_put('regress_lease/a', 'v3', 999) AS put;
+WARNING:  pgraft_kv: operation on key "regress_lease/a" failed: lease 999 does not exist
+ put 
+-----
+ f
+(1 row)
+
+SELECT value, version, pgraft.kv_revision() - :rev0 AS revision
+  FROM pgraft.kv_get_entry('regress_lease/a');
+ value | version | revision 
+-------+---------+----------
+ v2    |       2 |        6
+(1 row)
+
+-- Transactions attach keys, compare the lease of a key and show it.  A key
+-- without a lease, or that does not exist, compares as 0.
+SELECT r->'succeeded' AS succeeded, r #> '{responses,2,kvs,0,lease}' AS lease,
+       r #> '{responses,3,kvs,0}' ? 'lease' AS has_lease,
+       (r->>'revision')::bigint - :rev0 AS revision
+  FROM pgraft.kv_txn('{
+    "compare": [{"key": "regress_lease/b", "target": "lease", "cmp": "=", "value": 0},
+                {"key": "regress_lease/none", "target": "lease", "cmp": "=", "value": 0},
+                {"key": "regress_lease/a", "target": "lease", "cmp": ">", "value": 0}],
+    "success": [{"op": "put", "key": "regress_lease/b", "value": "v3", "lease": 101},
+                {"op": "put", "key": "regress_lease/d", "value": "v", "lease": 101},
+                {"op": "range", "key": "regress_lease/b"},
+                {"op": "range", "key": "regress_lease/c"}]}') AS r;
+ succeeded | lease | has_lease | revision 
+-----------+-------+-----------+----------
+ true      | 101   | f         |        7
+(1 row)
+
+SELECT pgraft.kv_txn('{"compare": [{"key": "regress_lease/b", "target": "lease", "cmp": "=", "value": 101}]}')
+       -> 'succeeded' AS holds;
+ holds 
+-------
+ true
+(1 row)
+
+-- One put that names a missing lease fails all of the transaction.
+SELECT pgraft.kv_txn('{"success": [
+    {"op": "put", "key": "regress_lease/c", "value": "lost"},
+    {"op": "put", "key": "regress_lease/e", "value": "lost", "lease": 999}]}');
+ERROR:  pgraft_kv: the transaction failed: a put names a lease that does not exist
+SELECT pgraft.kv_get('regress_lease/c') AS c, pgraft.kv_exists('regress_lease/e') AS e,
+       pgraft.kv_revision() - :rev0 AS revision;
+ c  | e | revision 
+----+---+----------
+ v2 | f |        7
+(1 row)
+
+SELECT pgraft.kv_txn('{"success": [{"op": "put", "key": "k", "value": "v", "lease": -1}]}');
+ERROR:  pgraft_kv: invalid transaction: "success" element 1 has a "lease" that is not a lease ID
+SELECT pgraft.kv_txn('{"success": [{"op": "range", "key": "k", "lease": 1}]}');
+ERROR:  pgraft_kv: invalid transaction: "success" element 1 has a "lease", which only a put takes
+-- Deleting a key takes it off its lease.
+SELECT pgraft.kv_delete('regress_lease/d') AS delete;
+ delete 
+--------
+ t
+(1 row)
+
+SELECT keys FROM pgraft.lease_time_to_live(101);
+       keys        
+-------------------
+ {regress_lease/b}
+(1 row)
+
+-- Revoking deletes the attached keys in one revision, and only those.
+SELECT pgraft.kv_put('regress_lease/f', 'v', 101) AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.lease_revoke(101) AS revoke;
+ revoke 
+--------
+ t
+(1 row)
+
+SELECT key, version FROM pgraft.kv_get_prefix('regress_lease/');
+       key       | version 
+-----------------+---------
+ regress_lease/a |       2
+ regress_lease/c |       2
+(2 rows)
+
+SELECT pgraft.kv_revision() - :rev0 AS revision;
+ revision 
+----------
+       10
+(1 row)
+
+-- A watch sees the deletes as events of that revision.
+SELECT revision - :rev0 AS revision, type, key, value, prev_value
+  FROM pgraft.kv_watch_prefix('regress_lease/', :rev0 + 9);
+ revision |  type  |       key       | value | prev_value 
+----------+--------+-----------------+-------+------------
+       10 | delete | regress_lease/b |       | v3
+       10 | delete | regress_lease/f |       | v
+(2 rows)
+
+-- What is said about a lease that is not there.
+SELECT pgraft.lease_revoke(101) AS revoke;
+WARNING:  pgraft_kv: lease not revoked: lease 101 does not exist
+ revoke 
+--------
+ f
+(1 row)
+
+SELECT pgraft.lease_keepalive(101) AS keepalive;
+ keepalive 
+-----------
+         0
+(1 row)
+
+SELECT granted_ttl IS NULL AS granted, remaining_ttl IS NULL AS remaining, keys IS NULL AS keys
+  FROM pgraft.lease_time_to_live(101);
+ granted | remaining | keys 
+---------+-----------+------
+ t       | t         | t
+(1 row)
+
+-- The ID can be used again.  A lease without keys ends without a revision.
+SELECT pgraft.lease_grant(600, 101) AS lease;
+ lease 
+-------
+   101
+(1 row)
+
+-- Its keys are not those of the lease that had the ID before, which the
+-- history still knows.
+SELECT keys FROM pgraft.lease_time_to_live(101);
+ keys 
+------
+ {}
+(1 row)
+
+SELECT pgraft.lease_keepalive(101) AS keepalive;
+ keepalive 
+-----------
+       600
+(1 row)
+
+SELECT pgraft.lease_revoke(101) AS revoke, pgraft.lease_revoke(:chosen) AS chosen;
+ revoke | chosen 
+--------+--------
+ t      | t
+(1 row)
+
+SELECT pgraft.kv_revision() - :rev0 AS revision, pgraft.kv_exists('regress_lease/a') AS a;
+ revision | a 
+----------+---
+       11 | f
+(1 row)
+
+-- A lease lasts for as long as it is kept alive, here twice its time to live,
+-- and then expires, but not before its time to live is over.
+SELECT pgraft.lease_grant(4, 103) AS lease;
+ lease 
+-------
+   103
+(1 row)
+
+SELECT pgraft.kv_put('regress_lease/short', 'v', 103) AS put;
+ put 
+-----
+ t
+(1 row)
+
+DO $$
+DECLARE
+    sent timestamptz;
+    lasted interval;
+BEGIN
+    FOR i IN 1..8 LOOP
+        PERFORM pg_sleep(1);
+        sent := clock_timestamp();
+        IF pgraft.lease_keepalive(103) <> 4 OR NOT pgraft.kv_exists('regress_lease/short') THEN
+            RAISE EXCEPTION 'the lease expired although it was kept alive';
+        END IF;
+    END LOOP;
+    FOR i IN 1..600 LOOP
+        EXIT WHEN NOT pgraft.kv_exists('regress_lease/short');
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+    lasted := clock_timestamp() - sent;
+    IF pgraft.kv_exists('regress_lease/short') THEN
+        RAISE EXCEPTION 'the lease did not expire';
+    END IF;
+    IF lasted < interval '4 seconds' THEN
+        RAISE EXCEPTION 'the lease lasted only %', lasted;
+    END IF;
+END
+$$;
+SELECT count(*) AS leases FROM pgraft.lease_list() WHERE lease_id = 103;
+ leases 
+--------
+      0
+(1 row)
+
+SELECT pgraft.lease_keepalive(103) AS keepalive, pgraft.kv_revision() - :rev0 AS revision;
+ keepalive | revision 
+-----------+----------
+         0 |       13
+(1 row)
+
+SELECT revision - :rev0 AS revision, type, key FROM pgraft.kv_watch('regress_lease/short', :rev0 + 11);
+ revision |  type  |         key         
+----------+--------+---------------------
+       12 | put    | regress_lease/short
+       13 | delete | regress_lease/short
+(2 rows)
+
+-- Arguments out of range.
+SELECT pgraft.lease_grant(0);
+ERROR:  pgraft_kv: time to live must be between 1 and 9000000000 seconds
+SELECT pgraft.lease_grant(9000000001);
+ERROR:  pgraft_kv: time to live must be between 1 and 9000000000 seconds
+SELECT pgraft.lease_grant(60, -1);
+ERROR:  pgraft_kv: lease ID must not be negative
+HINT:  Use 0, or leave it out, to have one chosen.
+SELECT pgraft.lease_keepalive(0);
+ERROR:  pgraft_kv: lease ID must be positive
+SELECT pgraft.lease_revoke(0);
+ERROR:  pgraft_kv: lease ID must be positive
+SELECT * FROM pgraft.lease_time_to_live(-1);
+ERROR:  pgraft_kv: lease ID must be positive
+SELECT pgraft.kv_put('regress_lease/a', 'v', -1);
+ERROR:  pgraft_kv: lease ID must not be negative
+-- Nothing is left behind.
+SELECT pgraft.kv_delete('regress_lease/c') AS delete;
+ delete 
+--------
+ t
+(1 row)
+
+SELECT total_bytes - :bytes0 AS bytes FROM pgraft.kv_get_stats();
+ bytes 
+-------
+     0
+(1 row)
+

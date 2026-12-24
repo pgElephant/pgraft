@@ -623,6 +623,83 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_watch_range(text, text, bigint, bigint, inte
 GRANT EXECUTE ON FUNCTION pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_history() TO PUBLIC;
 
+-- ============================================================================
+-- LEASES
+-- ============================================================================
+-- A lease is granted for a time to live, in seconds.  Unless it is kept
+-- alive, it expires when that is over, and the keys attached to it are
+-- deleted on every node.  Granting, keeping alive and revoking a lease work
+-- on the leader only.
+
+-- LEASE GRANT operation - returns the ID of the lease, chosen at random if
+-- lease_id is 0.  A time to live below one and a half election timeouts is
+-- raised to that.  Raises an ERROR if the lease was not granted.
+CREATE OR REPLACE FUNCTION pgraft.lease_grant(ttl bigint, lease_id bigint DEFAULT 0)
+RETURNS bigint
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_lease_grant_sql';
+
+-- LEASE KEEPALIVE operation - start the lease's time to live again.  Returns
+-- the time to live, or 0 if the lease does not exist or has expired.  Raises
+-- an ERROR if a majority of the voting members did not confirm it.
+CREATE OR REPLACE FUNCTION pgraft.lease_keepalive(lease_id bigint)
+RETURNS bigint
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_lease_keepalive_sql';
+
+-- LEASE REVOKE operation - end the lease and delete the keys attached to it.
+-- Returns false, with a WARNING, if there is no such lease, and NULL if the
+-- outcome was not confirmed within pgraft.write_timeout.
+CREATE OR REPLACE FUNCTION pgraft.lease_revoke(lease_id bigint)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_lease_revoke_sql';
+
+-- LEASE TIME TO LIVE operation - the time to live a lease was granted, the
+-- whole seconds left of it and the keys attached to it.  remaining_ttl is
+-- NULL on a node that is not the leader; everything is NULL if this node has
+-- no such lease.
+CREATE OR REPLACE FUNCTION pgraft.lease_time_to_live(
+    lease_id bigint,
+    OUT granted_ttl bigint,
+    OUT remaining_ttl bigint,
+    OUT keys text[])
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_lease_time_to_live_sql';
+
+-- LEASE LIST operation - the leases this node has, with the number of keys
+-- attached to each.
+CREATE OR REPLACE FUNCTION pgraft.lease_list(
+    OUT lease_id bigint,
+    OUT granted_ttl bigint,
+    OUT keys bigint)
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_lease_list_sql';
+
+-- PUT operation with a lease - store a key/value pair and attach the key to
+-- a lease.  With 0 the key is attached to none, as with kv_put(key, value).
+-- Returns false, with a WARNING, if there is no such lease.
+CREATE OR REPLACE FUNCTION pgraft.kv_put(key text, value text, lease_id bigint)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_put_sql';
+
+REVOKE ALL ON FUNCTION pgraft.lease_grant(bigint, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.lease_keepalive(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.lease_revoke(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_put(text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.lease_time_to_live(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.lease_list() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.lease_list() TO PUBLIC;
+
 -- ---------------------------------------------------------------------------
 -- Removed functions
 --

@@ -36,9 +36,9 @@
  * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.
  */
 PGDLLEXPORT int
-pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len)
+pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, unsigned long long raft_term, const char *data, unsigned long data_len)
 {
-	return pgraft_enqueue_apply_entry((uint64) raft_index, data, (size_t) data_len);
+	return pgraft_enqueue_apply_entry((uint64) raft_index, (uint64) raft_term, data, (size_t) data_len);
 }
 
 /*
@@ -50,9 +50,9 @@ pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data
  * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.
  */
 PGDLLEXPORT int
-pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, char *data, unsigned long data_len)
+pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, unsigned long long raft_term, char *data, unsigned long data_len)
 {
-	return pgraft_enqueue_large_apply_entry((uint64) raft_index, data, (size_t) data_len);
+	return pgraft_enqueue_large_apply_entry((uint64) raft_index, (uint64) raft_term, data, (size_t) data_len);
 }
 
 /*

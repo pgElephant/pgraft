@@ -98,6 +98,11 @@
 #                        the same history everywhere, and a watch from before
 #                        it fails; and a node restored from a snapshot serves
 #                        a watch from before it, also after a crash
+#  22. leases           a lease outlives a change of the timing settings, a
+#                        failover, a restart of all nodes and a snapshot; an
+#                        expired one takes its keys from every node in one
+#                        revision, which a watch reports, and after a
+#                        failover not before its full time to live has passed
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.  The TLS and client port steps need the openssl command,
@@ -2626,6 +2631,142 @@ wait_for 30 "the history to stay short" history_is_short "$leader" \
     && pass "the history stays within its limit" \
     || fail "the history outgrew its limit: $(history_digest "$leader")"
 history_same "after an automatic compaction" 1 2 3
+
+# ---------------------------------------------------------------------------
+log "22. leases"
+
+# lease_grant ID TTL KEY...: grant a lease on the leader and attach the keys.
+lease_grant() {
+    local id=$1 ttl=$2 key r
+    shift 2
+    r=$(q "$leader" "SELECT pgraft.lease_grant($ttl, $id)")
+    [ "$r" = "$id" ] || { fail "lease_grant($ttl, $id) returned '$r'"; return 1; }
+    for key in "$@"; do
+        r=$(q "$leader" "SELECT pgraft.kv_put('$key', 'v', $id)")
+        [ "$r" = "t" ] || { fail "kv_put('$key') with lease $id returned '$r'"; return 1; }
+    done
+}
+# lease_kept ID TTL: whether a keepalive on whichever node leads returns TTL.
+# shellcheck disable=SC2329  # called through wait_for
+lease_kept() {
+    local on
+    on=$(agreed_node 1 2 3) &&
+    [ "$(q "$on" "SELECT pgraft.lease_keepalive($1)" 2>/dev/null)" = "$2" ]
+}
+# lease_digest NODE: the node's leases with their times to live and keys.
+lease_digest() {
+    q "$1" "SELECT string_agg(concat_ws(':', l.lease_id, l.granted_ttl, l.grant_keys), ' ')
+            FROM (SELECT l.lease_id, l.granted_ttl, t.keys::text AS grant_keys
+                    FROM pgraft.lease_list() AS l,
+                         pgraft.lease_time_to_live(l.lease_id) AS t
+                   ORDER BY l.lease_id) AS l"
+}
+# shellcheck disable=SC2329  # called through wait_for
+lease_digest_is() { [ "$(lease_digest "$1")" = "$2" ]; }
+# leases_same WHAT NODE...: the nodes have the leader's leases.
+leases_same() {
+    local what=$1 digest n
+    shift
+    digest=$(lease_digest "$leader")
+    for n in "$@"; do
+        wait_for 60 "node$n to match the leader's leases" lease_digest_is "$n" "$digest" \
+            && pass "node$n has the leader's leases $what" \
+            || fail "node$n: $(lease_digest "$n"), leader: $digest ($what)"
+    done
+}
+# shellcheck disable=SC2329  # called through wait_for
+key_gone() { [ "$(q "$1" "SELECT pgraft.kv_exists('$2')")" = "f" ]; }
+
+leader=$(wait_node_leader 90 1 2 3) || fail "no leader agreed by all three nodes"
+lease_grant 9001 600 lease/long1 lease/long2
+
+# New timing replaces the raft node, with the leases still counting.
+for n in 1 2 3; do
+    set_timing "$n" 1000 100
+done
+wait_for 90 "a keepalive with the new timing" lease_kept 9001 600 \
+    && pass "a lease outlives a change of the timing" \
+    || fail "no keepalive after a change of the timing"
+
+leader=$(wait_node_leader 60 1 2 3) || fail "no leader agreed by all three nodes"
+t0=$(date +%s)
+lease_grant 9002 4 lease/short1 lease/short2
+from=$(q "$leader" "SELECT pgraft.kv_revision()")
+wait_for 60 "the lease to expire" key_gone "$leader" lease/short1
+took=$(( $(date +%s) - t0 ))
+[ "$took" -ge 4 ] && pass "a lease of 4s expired after ${took}s" \
+                  || fail "a lease of 4s expired after ${took}s"
+# shellcheck disable=SC2046  # one word per node
+kv_same_everywhere "after an expiry" $(others "$leader")
+for n in 1 2 3; do
+    r=$(q "$n" "SELECT string_agg(concat(revision - $from, ' ', type, ' ', key), ', ')
+                FROM pgraft.kv_watch_prefix('lease/', $from)")
+    [ "$r" = "1 delete lease/short1, 1 delete lease/short2" ] \
+        && pass "a watch on node$n reports the expiry as one revision" \
+        || fail "a watch on node$n returned '$r' for the expiry"
+done
+
+# The time to live counts from the election, so it is over no sooner than that
+# long after the old leader was stopped.
+lease_grant 9003 8 lease/failover
+sleep 4
+old=$leader
+t0=$(date +%s)
+stop_node "$old"
+# shellcheck disable=SC2046  # one word per node
+if leader=$(wait_node_leader 60 $(others "$old")); then
+    wait_for 60 "the lease to expire under the new leader" key_gone "$leader" lease/failover
+    took=$(( $(date +%s) - t0 ))
+    if key_gone "$leader" lease/failover && [ "$took" -ge 8 ]; then
+        pass "a lease of 8s expired ${took}s after the failover"
+    else
+        fail "a lease of 8s: ${took}s after the failover its key is '$(q "$leader" "SELECT pgraft.kv_get('lease/failover')")'"
+    fi
+    r=$(q "$leader" "SELECT pgraft.lease_keepalive(9001)")
+    [ "$r" = 600 ] && pass "the new leader keeps a lease of the old one alive" \
+                   || fail "a keepalive on the new leader returned '$r'"
+else
+    fail "no new leader after the failover"
+fi
+start_node "$old"
+leader=$(wait_node_leader 60 1 2 3) || fail "no leader agreed by all three nodes"
+# shellcheck disable=SC2046  # one word per node
+kv_same_everywhere "after the failover" $(others "$leader")
+leases_same "after the failover" 1 2 3
+
+for n in 1 2 3; do stop_node "$n"; done
+for n in 1 2 3; do start_node "$n"; done
+wait_for 90 "a keepalive after the restart" lease_kept 9001 600 \
+    && pass "a lease outlives a restart of all nodes" \
+    || fail "no keepalive after a restart of all nodes"
+leader=$(wait_node_leader 60 1 2 3) || fail "no leader agreed by all three nodes"
+r=$(lease_digest "$leader")
+[ "$r" = "9001:600:{lease/long1,lease/long2}" ] \
+    && pass "with its keys" || fail "the leases after the restart are '$r'"
+
+# A node restored from a snapshot has the leases that came and went meanwhile.
+lagger=$(others "$leader" | cut -d' ' -f1)
+stop_node "$lagger"
+restore_mark=$(log_lines "$lagger")
+r=$(q "$leader" "SELECT pgraft.lease_revoke(9001)")
+[ "$r" = "t" ] && pass "lease_revoke(9001) returned true" || fail "lease_revoke(9001) returned '$r'"
+lease_grant 9004 600 lease/snap1 lease/snap2
+writers=()
+for w in 0 1 2 3 4 5; do
+    q "$leader" "SELECT count(*) FROM generate_series(1, 60) i
+                 WHERE pgraft.kv_put('lease_filler/$w', 'v' || i)" >/dev/null &
+    writers+=("$!")
+done
+wait "${writers[@]}"
+start_node "$lagger"
+kv_same_everywhere "from a snapshot with leases" "$lagger"
+logged_since "$lagger" "$restore_mark" "restored the store from raft snapshot" \
+    && pass "node$lagger was restored from a snapshot" \
+    || fail "node$lagger was not restored from a snapshot"
+leases_same "from a snapshot" "$lagger"
+"$bindir/pg_ctl" -D "$(datadir "$lagger")" -m immediate -w stop >/dev/null
+start_node "$lagger"
+leases_same "after a snapshot and a crash" "$lagger"
 
 # ---------------------------------------------------------------------------
 log "shutting down"

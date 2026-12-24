@@ -148,7 +148,7 @@ SELECT n, pg_temp.complaint(txn::jsonb) AS complaint
     (13, '{"success": [{"op": "put", "key": "k"}]}'),
     (14, '{"success": [{"op": "put", "key": "k", "value": 1}]}'),
     (15, '{"success": [{"op": "delete", "key": "k", "value": "v"}]}'),
-    (16, '{"success": [{"op": "put", "key": "k", "value": "v", "lease": 1}]}'),
+    (16, '{"success": [{"op": "put", "key": "k", "value": "v", "ttl": 1}]}'),
     (17, '{"failure": [{"op": "range", "key": "k"}, {"op": "PUT", "key": "k"}]}'),
     (18, '{"failure": [{"op": "put", "key": "k", "value": "v"}, {"op": "delete", "key": "k"}]}'),
     (19, '{"compare": [[]]}'),

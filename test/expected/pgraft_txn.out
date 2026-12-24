@@ -253,7 +253,7 @@ SELECT n, pg_temp.complaint(txn::jsonb) AS complaint
     (13, '{"success": [{"op": "put", "key": "k"}]}'),
     (14, '{"success": [{"op": "put", "key": "k", "value": 1}]}'),
     (15, '{"success": [{"op": "delete", "key": "k", "value": "v"}]}'),
-    (16, '{"success": [{"op": "put", "key": "k", "value": "v", "lease": 1}]}'),
+    (16, '{"success": [{"op": "put", "key": "k", "value": "v", "ttl": 1}]}'),
     (17, '{"failure": [{"op": "range", "key": "k"}, {"op": "PUT", "key": "k"}]}'),
     (18, '{"failure": [{"op": "put", "key": "k", "value": "v"}, {"op": "delete", "key": "k"}]}'),
     (19, '{"compare": [[]]}'),
@@ -269,8 +269,8 @@ SELECT n, pg_temp.complaint(txn::jsonb) AS complaint
     (29, '{"compare": [{"key": "k", "target": "version", "cmp": "=", "value": 1, "range_end": "z"}]}'),
     (30, '{"compare": [{"key": "", "target": "version", "cmp": "=", "value": 1}]}')) AS d(n, txn)
  ORDER BY n;
- n  |                                           complaint                                           
-----+-----------------------------------------------------------------------------------------------
+ n  |                                               complaint                                                
+----+--------------------------------------------------------------------------------------------------------
   1 | a transaction must be a JSON object
   2 | a transaction must be a JSON object
   3 | a transaction must be a JSON object
@@ -286,12 +286,12 @@ SELECT n, pg_temp.complaint(txn::jsonb) AS complaint
  13 | "success" element 1 is a put with no "value", or one that is not a string
  14 | "success" element 1 is a put with no "value", or one that is not a string
  15 | "success" element 1 has a "value", which only a put takes
- 16 | "success" element 1 has an unknown member "lease"
+ 16 | "success" element 1 has an unknown member "ttl"
  17 | "failure" element 2 has an unknown "op" "PUT"; it is "put", "delete" or "range"
  18 | key "k" is written more than once in the "failure" branch
  19 | "compare" element 1 is not an object
  20 | "compare" element 1 has no "key", or one that is not a string
- 21 | "compare" element 1 needs a "target": "value", "version", "create_revision" or "mod_revision"
+ 21 | "compare" element 1 needs a "target": "value", "version", "create_revision", "mod_revision" or "lease"
  22 | "compare" element 1 needs a "cmp": "=", "!=", "<" or ">"
  23 | "compare" element 1 needs a "cmp": "=", "!=", "<" or ">"
  24 | "compare" element 1 has no "value"

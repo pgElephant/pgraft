@@ -58,6 +58,7 @@ SELECT object
  function pgraft.kv_list_keys()
  function pgraft.kv_list_keys(boolean)
  function pgraft.kv_put(text,text)
+ function pgraft.kv_put(text,text,bigint)
  function pgraft.kv_put_if(text,text,bigint)
  function pgraft.kv_put_local(text,text)
  function pgraft.kv_range(text,text,bigint,boolean,text,bigint,boolean)
@@ -68,6 +69,11 @@ SELECT object
  function pgraft.kv_watch(text,bigint,bigint,integer,boolean)
  function pgraft.kv_watch_prefix(text,bigint,bigint,integer,boolean)
  function pgraft.kv_watch_range(text,text,bigint,bigint,integer,boolean)
+ function pgraft.lease_grant(bigint,bigint)
+ function pgraft.lease_keepalive(bigint)
+ function pgraft.lease_list()
+ function pgraft.lease_revoke(bigint)
+ function pgraft.lease_time_to_live(bigint)
  function pgraft.log_append(bigint,text)
  function pgraft.log_apply(bigint)
  function pgraft.log_commit(bigint)
@@ -97,7 +103,7 @@ SELECT object
  view pgraft.peer_stats
  view pgraft.stats
  view pgraft.worker_status
-(76 rows)
+(82 rows)
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside

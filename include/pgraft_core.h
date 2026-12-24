@@ -31,6 +31,8 @@ typedef enum
 	COMMAND_KV_DELETE = 9,
 	COMMAND_TRANSFER_LEADERSHIP = 10,
 	COMMAND_KV_TXN = 11,		/* conditional write or transaction */
+	COMMAND_LEASE_GRANT = 12,
+	COMMAND_LEASE_REVOKE = 13,
 	COMMAND_ADD_LEARNER = 20,
 	COMMAND_PROMOTE_LEARNER = 21,
 	COMMAND_KV_COMPACT = 30		/* compaction of the store's history */
@@ -39,7 +41,8 @@ typedef enum
 /* Commands that carry a raft entry for the key/value store */
 #define PGRAFT_IS_KV_COMMAND_TYPE(type) \
 	((type) == COMMAND_KV_PUT || (type) == COMMAND_KV_DELETE || \
-	 (type) == COMMAND_KV_TXN || (type) == COMMAND_KV_COMPACT)
+	 (type) == COMMAND_KV_TXN || (type) == COMMAND_KV_COMPACT || \
+	 (type) == COMMAND_LEASE_GRANT || (type) == COMMAND_LEASE_REVOKE)
 
 /* Commands that change the membership and carry the member in node_id */
 #define PGRAFT_IS_MEMBERSHIP_COMMAND(type) \
@@ -132,6 +135,7 @@ typedef struct
 typedef struct
 {
 	uint64		raft_index;			/* Raft log index */
+	uint64		raft_term;			/* Term of the entry (ENTRY only) */
 	int			kind;				/* PGRAFT_APPLY_KIND_* */
 	char	   *payload;			/* malloc'd data too large for data[] */
 	char		data[4096];			/* Entry data */
@@ -353,8 +357,8 @@ pgraft_wait_result pgraft_wait_for_command(const char *client_id,
 #define PGRAFT_ENQUEUE_TOO_LARGE	(-1)	/* payload can never fit */
 
 /* Apply queue functions (for Raft log replication) */
-int			pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);
-int			pgraft_enqueue_large_apply_entry(uint64 raft_index, char *payload, size_t len);
+int			pgraft_enqueue_apply_entry(uint64 raft_index, uint64 raft_term, const char *data, size_t data_len);
+int			pgraft_enqueue_large_apply_entry(uint64 raft_index, uint64 raft_term, char *payload, size_t len);
 int			pgraft_enqueue_snapshot_restore(uint64 raft_index, char *snapshot, size_t len);
 int			pgraft_enqueue_snapshot_take(uint64 raft_index);
 int			pgraft_enqueue_position(uint64 raft_index);

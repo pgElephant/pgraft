@@ -277,6 +277,19 @@ the server log for `pgraft:` messages to find the cause.
   the result. The whole transaction is one raft entry, so it must fit in
   `pgraft.max_request_bytes`, and the store must have room for the puts
   of either branch.
+- The time to live of a lease is between one and a half times
+  `pgraft.election_timeout` and 9000000000 seconds. A lease takes 24 bytes
+  of `pgraft.quota_backend_bytes`. There is no limit on the number of
+  leases or of keys attached to one, but writes wait while the keys of a
+  lease that ends are deleted.
+- Only the leader keeps leases alive and expires them, and it needs a
+  majority for both. After a change of leader every lease has its full time
+  to live again, so a lease whose client has failed can outlive it by that
+  much. A client must not rely on a lease for longer than its time to live
+  after it sent the last successful keepalive.
+- The leader's clock for leases stops while its machine is suspended. A
+  leader that wakes up asks the others before it expires or renews
+  anything.
 - Changes are kept for the last `pgraft.history_revisions` revisions
   (10000 by default), or fewer if they take more than
   `pgraft.history_max_bytes` (64 MB by default). A watch or a read at an

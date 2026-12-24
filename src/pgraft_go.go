@@ -25,7 +25,7 @@ package main
 // Callback into the pgraft C extension to enqueue a committed Raft entry for
 // application by the background worker. Defined in pgraft_go_callbacks.c and
 // resolved from the globally-loaded pgraft extension at dlopen time.
-extern int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
+extern int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, unsigned long long raft_term, const char *data, unsigned long data_len);
 
 // Largest entry that may be proposed (pgraft.max_request_bytes); larger
 // proposals are refused.
@@ -40,7 +40,7 @@ extern unsigned long pgraft_log_keep_entries_from_go(void);
 // pgraft_apply_inline_payload_from_go() bytes itself.  A larger one is handed
 // over as a malloc'd, NUL-terminated copy that the worker frees.
 extern unsigned long pgraft_apply_inline_payload_from_go(void);
-extern int pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
+extern int pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, unsigned long long raft_term, char *data, unsigned long data_len);
 
 // Read back the highest Raft index the C layer has already applied locally, so
 // raft can be configured with Applied and skip redelivering that history.
@@ -1298,6 +1298,8 @@ func pgraft_go_start() C.int {
 	runGoroutine(func() { messageReceiver() })
 	runGoroutine(func() { connectionMonitor() })
 	runGoroutine(func() { readIndexes.run(node, ctx, stop, readsRequested, readsServed) })
+	runGoroutine(func() { leases.run(ctx, proposeLeaseExpiry) })
+	runGoroutine(func() { serveLeaseRequests(ctx) })
 
 	atomic.StoreInt32(&running, 1)
 	logInfo("raft started: Ready processing and ticking every %v", currentRaftTiming().tick)
@@ -3144,6 +3146,7 @@ func replaceRaftNode(t raftTiming) error {
 	raftConfig.HeartbeatTick = t.heartbeatTick
 	setRaftTimingInForce(t)
 	readyStats.restarted()
+	leases.observe(0, 0)
 
 	// The new node knows no leader until it hears from one.
 	clusterStateMu.Lock()
@@ -3495,6 +3498,13 @@ func processReady(rd raft.Ready) {
 	status = raftNode.Status() // Get updated status after Advance
 	debugLog("post-advance raft status: state=%s, term=%d, lead=%d",
 		status.RaftState.String(), status.Term, status.Lead)
+
+	// A leader keeps the time of the leases, from when it began to lead.
+	if status.RaftState == raft.StateLeader {
+		leases.observe(status.Term, currentRaftTiming().electionTimeout())
+	} else {
+		leases.observe(0, 0)
+	}
 
 	// Update clusterState.LeaderID and CurrentTerm based on the current Raft status.
 	clusterStateMu.Lock()
@@ -4376,10 +4386,10 @@ func enqueueForApply(entry raftpb.Entry) bool {
 		var rc C.int
 		if large != nil {
 			rc = C.pgraft_enqueue_large_for_apply_from_go(C.ulonglong(entry.Index),
-				(*C.char)(large), C.ulong(len(entry.Data)))
+				C.ulonglong(entry.Term), (*C.char)(large), C.ulong(len(entry.Data)))
 		} else {
 			rc = C.pgraft_enqueue_for_apply_from_go(C.ulonglong(entry.Index),
-				(*C.char)(unsafe.Pointer(&entry.Data[0])), C.ulong(len(entry.Data)))
+				C.ulonglong(entry.Term), (*C.char)(unsafe.Pointer(&entry.Data[0])), C.ulong(len(entry.Data)))
 		}
 
 		switch int(rc) {

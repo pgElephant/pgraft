@@ -17,6 +17,7 @@
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_json.h"
 #include "../include/pgraft_kv.h"
+#include "../include/pgraft_go.h"
 
 #include "executor/spi.h"
 #include "utils/snapmgr.h"
@@ -41,7 +42,7 @@
  * Called on BOTH leader and followers after Raft commits
  */
 int
-pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
+pgraft_apply_entry_to_postgres(uint64 raft_index, uint64 raft_term, const char *data, size_t len)
 {
 	PgRaftLogEntry *entry;
 	int			ret;
@@ -70,7 +71,7 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	/* Check if this is a KV operation (JSON format) */
 	if (data[0] == '{')
 	{
-		ret = pgraft_apply_kv_operation(raft_index, data, len);
+		ret = pgraft_apply_kv_operation(raft_index, raft_term, data, len);
 		if (ret != PGRAFT_APPLY_RETRY)
 		{
 			/* Applied, or rejected on every node alike: move past it. */
@@ -438,6 +439,93 @@ pgraft_apply_post_txn_result(const char *client_id,
 }
 
 /*
+ * Apply an entry that grants, revokes or expires leases, and tell the Go
+ * layer, which keeps the time of every lease in case this node leads.
+ *
+ * Returns a PGRAFT_KV_* code, and for an entry refused on every node alike
+ * the reason in *reject_reason.
+ */
+static int
+pgraft_apply_lease_entry(uint64 raft_index, uint64 raft_term,
+						 const char *type, const char *json_data,
+						 const char **reject_reason)
+{
+	pgraft_lease_entry_t entry;
+	pgraft_kv_lease_ref_t revoked;
+	int			rc;
+	int			i;
+
+	if (pgraft_json_parse_lease_entry(json_data, type, &entry) != 0)
+	{
+		*reject_reason = "malformed lease entry";
+		return PGRAFT_KV_REJECTED;
+	}
+
+	if (strcmp(type, "lease_expire") == 0)
+	{
+		/*
+		 * Only the leader that found the leases expired may expire them.  Its
+		 * proposal can end up in the log of a later term, passed on to the
+		 * next leader, which gave every lease its full time again and may
+		 * have answered a keepalive since.  Every node sees the same two
+		 * terms, so all of them ignore the entry or none does.
+		 */
+		if ((uint64) entry.term != raft_term)
+		{
+			elog(LOG, "pgraft: ignoring raft entry " UINT64_FORMAT ", which expires leases of term " INT64_FORMAT " in term " UINT64_FORMAT,
+				 raft_index, entry.term, raft_term);
+			return pgraft_kv_advance_applied_index((int64_t) raft_index);
+		}
+	}
+	else if (strcmp(type, "lease_revoke") == 0)
+	{
+		revoked.lease_id = entry.lease_id;
+		revoked.grant_index = 0;
+		entry.leases = &revoked;
+		entry.nleases = 1;
+	}
+
+	/*
+	 * Between these two calls the Go layer makes no statement about a lease,
+	 * so it never answers from a state the store has already left.  If the
+	 * entry has to be tried again, that lasts until it has been applied.
+	 */
+	pgraft_go_lease_changing();
+	if (strcmp(type, "lease_grant") == 0)
+	{
+		rc = pgraft_kv_lease_grant(entry.lease_id, entry.ttl, (int64_t) raft_index);
+		if (rc == PGRAFT_KV_OK)
+			pgraft_go_lease_granted(entry.lease_id, entry.ttl, raft_index);
+		else if (rc == PGRAFT_KV_LEASE_EXISTS)
+			*reject_reason = psprintf("lease " INT64_FORMAT " already exists",
+									  entry.lease_id);
+		else if (rc == PGRAFT_KV_REJECTED)
+			*reject_reason = "invalid lease ID or time to live";
+	}
+	else
+	{
+		rc = pgraft_kv_lease_revoke(entry.leases, entry.nleases, (int64_t) raft_index);
+		if (rc == PGRAFT_KV_OK || rc == PGRAFT_KV_NO_LEASE)
+		{
+			for (i = 0; i < entry.nleases; i++)
+				pgraft_go_lease_removed(entry.leases[i].lease_id,
+										(uint64) entry.leases[i].grant_index);
+		}
+
+		/* A lease that has expired may well have been revoked before. */
+		if (rc == PGRAFT_KV_NO_LEASE && strcmp(type, "lease_expire") == 0)
+			rc = PGRAFT_KV_OK;
+	}
+	if (rc != PGRAFT_KV_NO_MEMORY)
+		pgraft_go_lease_changed();
+
+	if (rc == PGRAFT_KV_NO_LEASE)
+		*reject_reason = psprintf("lease " INT64_FORMAT " does not exist",
+								  entry.lease_id);
+	return rc;
+}
+
+/*
  * Apply KV operation from JSON data
  *
  * Returns PGRAFT_APPLY_OK, PGRAFT_APPLY_REJECTED (the entry is invalid in a
@@ -446,13 +534,14 @@ pgraft_apply_post_txn_result(const char *client_id,
  * before applying anything later).
  */
 int
-pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
+pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_data, size_t len)
 {
 	char *key = NULL;
 	char *value = NULL;
 	char *client_id = NULL;
 	char *type = NULL;
 	const char *reject_reason = NULL;
+	int64_t lease_id = 0;
 	int op_type = -1;
 	int kv_result = PGRAFT_KV_OK;
 	int result = PGRAFT_APPLY_OK;
@@ -495,6 +584,17 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 			if (kv_result == PGRAFT_KV_OK && ours)
 				pgraft_apply_post_txn_result(client_id, &txn_result);
 		}
+		if (kv_result == PGRAFT_KV_NO_LEASE)
+			reject_reason = "a put names a lease that does not exist";
+		goto finish;
+	}
+
+	if (type != NULL && (strcmp(type, "lease_grant") == 0 ||
+						 strcmp(type, "lease_revoke") == 0 ||
+						 strcmp(type, "lease_expire") == 0))
+	{
+		kv_result = pgraft_apply_lease_entry(raft_index, raft_term, type,
+											 json_data, &reject_reason);
 		goto finish;
 	}
 
@@ -518,7 +618,7 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 	}
 
 	/* Parse JSON to extract operation details using json-c */
-	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value) != 0) {
+	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value, &lease_id) != 0) {
 		reject_reason = "malformed key/value entry";
 		result = PGRAFT_APPLY_REJECTED;
 		goto done;
@@ -531,7 +631,9 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 				result = PGRAFT_APPLY_REJECTED;
 				break;
 			}
-			kv_result = pgraft_kv_put_local(key, value, (int64_t) raft_index);
+			kv_result = pgraft_kv_put(key, value, lease_id, (int64_t) raft_index);
+			if (kv_result == PGRAFT_KV_NO_LEASE)
+				reject_reason = psprintf("lease " INT64_FORMAT " does not exist", lease_id);
 			break;
 		case PGRAFT_KV_DELETE:
 			if (!key) {
@@ -558,6 +660,22 @@ finish:
 	{
 		if (kv_result == PGRAFT_KV_OK)
 			elog(DEBUG1, "pgraft: applied KV entry " UINT64_FORMAT, raft_index);
+		else if (kv_result == PGRAFT_KV_NO_LEASE ||
+				 kv_result == PGRAFT_KV_LEASE_EXISTS)
+		{
+			/*
+			 * An answer to the client rather than a bad entry: a lease may
+			 * well expire while a put that names it is under way.  The entry
+			 * did nothing, on every node alike.
+			 */
+			elog(DEBUG1, "pgraft: raft entry " UINT64_FORMAT " changed nothing: %s",
+				 raft_index, reject_reason);
+			if (pgraft_kv_advance_applied_index((int64_t) raft_index) != PGRAFT_KV_OK)
+				result = PGRAFT_APPLY_RETRY;
+			else if (client_id)
+				pgraft_mark_command_rejected(client_id, reject_reason);
+			goto done;
+		}
 		else if (kv_result == PGRAFT_KV_REJECTED)
 		{
 			/* The key is empty or too long, on every node alike. */

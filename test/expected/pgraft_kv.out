@@ -380,8 +380,8 @@ ERROR:  pgraft_kv: invalid transaction: a transaction must be a JSON object
 SELECT pgraft.kv_txn('{"success": [{"op": "put", "key": "regress_rev/x", "value": "1"},
                                    {"op": "delete", "key": "regress_rev/x"}]}');
 ERROR:  pgraft_kv: invalid transaction: key "regress_rev/x" is written more than once in the "success" branch
-SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "lease", "cmp": "=", "value": 1}]}');
-ERROR:  pgraft_kv: invalid transaction: "compare" element 1 needs a "target": "value", "version", "create_revision" or "mod_revision"
+SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "ttl", "cmp": "=", "value": 1}]}');
+ERROR:  pgraft_kv: invalid transaction: "compare" element 1 needs a "target": "value", "version", "create_revision", "mod_revision" or "lease"
 SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "version", "cmp": "=", "value": "1"}]}');
 ERROR:  pgraft_kv: invalid transaction: "compare" element 1 compares a version, so its "value" must be a whole number
 SELECT pgraft.kv_txn('{"failure": [{"op": "put", "key": "", "value": "v"}]}');

@@ -330,7 +330,7 @@ pgraft_parse_kv_json_entry(const char *data, size_t len)
  * pgraft.max_request_bytes.
  */
 char *
-pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id, size_t *json_len)
+pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, int64_t lease_id, const char *client_id, size_t *json_len)
 {
 	json_object *json_obj;
 	json_object *type_obj;
@@ -385,6 +385,8 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
 			return NULL;
 		}
 		json_object_object_add(json_obj, "value", value_obj);
+		if (lease_id != 0)
+			json_object_object_add(json_obj, "lease", json_object_new_int64(lease_id));
 	}
 	
 	/* Set timestamp */
@@ -424,16 +426,19 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
  * Parse KV operation from JSON using json-c library
  */
 int
-pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, char **key, char **value)
+pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, char **key, char **value, int64_t *lease_id)
 {
 	json_object *json_obj;
 	json_object *type_obj;
 	json_object *key_obj;
 	json_object *value_obj;
+	json_object *lease_obj;
 	const char *type_str;
 	const char *key_str;
 	const char *value_str;
 	
+	*lease_id = 0;
+
 	/* Parse JSON */
 	json_obj = json_tokener_parse(json_data);
 	if (!json_obj) {
@@ -483,6 +488,17 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
 			json_object_put(json_obj);
 			return -1;
 		}
+
+		/* The lease to attach the key to, if any */
+		if (json_object_object_get_ex(json_obj, "lease", &lease_obj)) {
+			if (!json_object_is_type(lease_obj, json_type_int) ||
+				json_object_get_int64(lease_obj) < 0) {
+				json_object_put(json_obj);
+				elog(WARNING, "pgraft_json: 'lease' field is not a lease ID");
+				return -1;
+			}
+			*lease_id = json_object_get_int64(lease_obj);
+		}
 		*value = pstrdup(value_str);
 	} else if (strcmp(type_str, "kv_delete") == 0) {
 		*op_type = PGRAFT_KV_DELETE;
@@ -520,7 +536,7 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
  * The raft entry adds "type": "kv_txn", "timestamp" and "client_id".
  */
 static const char *const kv_txn_targets[] = {
-	NULL, "value", "version", "create_revision", "mod_revision"
+	NULL, "value", "version", "create_revision", "mod_revision", "lease"
 };
 static const char *const kv_txn_cmps[] = {
 	NULL, "=", "!=", "<", ">"
@@ -695,13 +711,14 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 {
 	static const char *const allowed[] = {
 		"op", "key", "value", "range_end", "prefix", "from_key",
-		"limit", "keys_only", "count_only", NULL
+		"limit", "keys_only", "count_only", "lease", NULL
 	};
 	int			i;
 
 	for (i = 0; i < n; i++)
 	{
 		json_object *obj = json_object_array_get_idx(arr, i);
+		json_object *lease;
 		const char *unknown;
 		char	   *opname;
 		char	   *err;
@@ -740,6 +757,18 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 			return psprintf("\"%s\" element %d has a \"value\", which only a put takes",
 							branch, i + 1);
 
+		if (json_object_object_get_ex(obj, "lease", &lease))
+		{
+			if (ops[i].type != PGRAFT_KV_PUT)
+				return psprintf("\"%s\" element %d has a \"lease\", which only a put takes",
+								branch, i + 1);
+			if (!json_object_is_type(lease, json_type_int) ||
+				json_object_get_int64(lease) < 0)
+				return psprintf("\"%s\" element %d has a \"lease\" that is not a lease ID",
+								branch, i + 1);
+			ops[i].lease_id = json_object_get_int64(lease);
+		}
+
 		err = kv_txn_parse_span(obj, branch, i + 1, &ops[i]);
 		if (err != NULL)
 			return err;
@@ -774,9 +803,9 @@ kv_txn_parse_compares(json_object *arr, int n, pgraft_kv_compare_t *compares)
 							i + 1);
 
 		name = kv_txn_string_member(obj, "target");
-		compares[i].target = name ? kv_txn_lookup(kv_txn_targets, 4, name) : 0;
+		compares[i].target = name ? kv_txn_lookup(kv_txn_targets, 5, name) : 0;
 		if (compares[i].target == 0)
-			return psprintf("\"compare\" element %d needs a \"target\": \"value\", \"version\", \"create_revision\" or \"mod_revision\"",
+			return psprintf("\"compare\" element %d needs a \"target\": \"value\", \"version\", \"create_revision\", \"mod_revision\" or \"lease\"",
 							i + 1);
 
 		name = kv_txn_string_member(obj, "cmp");
@@ -884,6 +913,9 @@ kv_txn_ops_to_json(const pgraft_kv_txn_op_t *ops, int n)
 		if (ops[i].type == PGRAFT_KV_PUT)
 			json_object_object_add(obj, "value",
 								   json_object_new_string(ops[i].value));
+		if (ops[i].lease_id != 0)
+			json_object_object_add(obj, "lease",
+								   json_object_new_int64(ops[i].lease_id));
 
 		if (ops[i].span == PGRAFT_KV_SPAN_RANGE)
 			json_object_object_add(obj, "range_end",
@@ -1049,6 +1081,9 @@ pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res)
 									   json_object_new_int64(item->mod_revision));
 				json_object_object_add(kv, "version",
 									   json_object_new_int64(item->version));
+				if (item->lease_id != 0)
+					json_object_object_add(kv, "lease",
+										   json_object_new_int64(item->lease_id));
 				json_object_array_add(kvs, kv);
 			}
 			json_object_object_add(obj, "kvs", kvs);
@@ -1163,6 +1198,104 @@ pgraft_json_create_kv_compaction(int64_t revision, const char *client_id,
 						   json_object_new_string(client_id ? client_id : ""));
 
 	return kv_txn_json_to_string(root, json_len);
+}
+
+/*
+ * Build the raft entry that grants or revokes a lease.
+ */
+char *
+pgraft_json_create_lease_entry(bool grant, int64_t lease_id, int64_t ttl,
+							   const char *client_id, size_t *json_len)
+{
+	json_object *root;
+	char	   *result;
+
+	root = json_object_new_object();
+	if (!root)
+		return NULL;
+
+	json_object_object_add(root, "type",
+						   json_object_new_string(grant ? "lease_grant" : "lease_revoke"));
+	json_object_object_add(root, "lease_id", json_object_new_int64(lease_id));
+	if (grant)
+		json_object_object_add(root, "ttl", json_object_new_int64(ttl));
+	json_object_object_add(root, "timestamp",
+						   json_object_new_int64(GetCurrentTimestamp()));
+	json_object_object_add(root, "client_id",
+						   json_object_new_string(client_id ? client_id : ""));
+
+	result = kv_txn_json_to_string(root, json_len);
+	if (result == NULL)
+		elog(WARNING, "pgraft_json: out of memory for a lease entry");
+	return result;
+}
+
+/* Get a whole-number member.  Returns false if it is missing or not one. */
+static bool
+json_int64_member(json_object *obj, const char *field, int64_t *result)
+{
+	json_object *val;
+
+	if (!json_object_object_get_ex(obj, field, &val) ||
+		!json_object_is_type(val, json_type_int))
+		return false;
+	*result = json_object_get_int64(val);
+	return true;
+}
+
+/*
+ * Parse a raft entry about leases, whose type member is type.  The entry that
+ * expires leases is built by the leader's Go layer (see src/lease.go) as
+ * {"type": "lease_expire", "term": T, "leases": [[id, grant_index], ...]}.
+ */
+int
+pgraft_json_parse_lease_entry(const char *json_data, const char *type,
+							  pgraft_lease_entry_t *entry)
+{
+	json_object *root;
+	json_object *arr;
+	bool		ok = false;
+	int			i;
+
+	memset(entry, 0, sizeof(*entry));
+	root = json_tokener_parse(json_data);
+	if (root == NULL)
+		return -1;
+
+	if (strcmp(type, "lease_grant") == 0)
+		ok = json_int64_member(root, "lease_id", &entry->lease_id) &&
+			json_int64_member(root, "ttl", &entry->ttl);
+	else if (strcmp(type, "lease_revoke") == 0)
+		ok = json_int64_member(root, "lease_id", &entry->lease_id);
+	else if (json_int64_member(root, "term", &entry->term) &&
+			 json_object_object_get_ex(root, "leases", &arr) &&
+			 json_object_is_type(arr, json_type_array))
+	{
+		entry->nleases = (int) json_object_array_length(arr);
+		entry->leases = palloc0(Max(entry->nleases, 1) * sizeof(pgraft_kv_lease_ref_t));
+		ok = true;
+		for (i = 0; ok && i < entry->nleases; i++)
+		{
+			json_object *pair = json_object_array_get_idx(arr, i);
+
+			if (pair == NULL || !json_object_is_type(pair, json_type_array) ||
+				json_object_array_length(pair) != 2)
+			{
+				ok = false;
+				break;
+			}
+			entry->leases[i].lease_id =
+				json_object_get_int64(json_object_array_get_idx(pair, 0));
+			entry->leases[i].grant_index =
+				json_object_get_int64(json_object_array_get_idx(pair, 1));
+
+			/* An expiry always names the grant it is about. */
+			ok = entry->leases[i].lease_id > 0 && entry->leases[i].grant_index > 0;
+		}
+	}
+
+	json_object_put(root);
+	return ok ? 0 : -1;
 }
 
 /*

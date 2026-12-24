@@ -164,6 +164,9 @@ The three timing settings must go together:
   `tick_interval`.
 - `election_timeout` is at least ten times `heartbeat_interval`.
 
+The shortest time to live of a [lease](sql-functions.md#leases) is one and a
+half times `election_timeout`. Leases granted before a change keep theirs.
+
 A server whose settings break either rule does not start raft, and the
 server log says which rule is broken.
 
@@ -295,7 +298,8 @@ its session or transaction, and `0` waits without limit, also for a write
 that is lost in a change of leader. See
 [Waiting for a commit](sql-functions.md#waiting-for-a-commit).
 
-It also bounds the wait of a read with `consistent => true`, which raises
+It also bounds the wait of a read with `consistent => true`, of
+`pgraft.lease_grant()` and of `pgraft.lease_keepalive()`, which raise
 an error when it expires. See
 [Consistent reads](sql-functions.md#consistent-reads).
 

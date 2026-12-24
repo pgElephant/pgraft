@@ -1370,6 +1370,10 @@ pgraft_command_type_name(COMMAND_TYPE type)
 			return "kv_txn";
 		case COMMAND_KV_COMPACT:
 			return "kv_compact";
+		case COMMAND_LEASE_GRANT:
+			return "lease_grant";
+		case COMMAND_LEASE_REVOKE:
+			return "lease_revoke";
 		case COMMAND_TRANSFER_LEADERSHIP:
 			return "transfer_leadership";
 	}

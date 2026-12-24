@@ -49,6 +49,7 @@
 #include "../include/pgraft_stats.h"
 #include "../include/pgraft_read.h"
 #include "../include/pgraft_client.h"
+#include "../include/pgraft_lease.h"
 
 /* Function declarations */
 /* Forward declarations */
@@ -125,6 +126,9 @@ pgraft_shmem_request_hook(void)
 
 	/* Request shared memory for consistent reads */
 	RequestAddinShmemSpace(pgraft_read_shmem_size());
+
+	/* Request shared memory for lease keepalives */
+	RequestAddinShmemSpace(pgraft_lease_shmem_size());
 	
 	/* LWLocks for the key/value store and the shared-memory log */
 	RequestNamedLWLockTranche("pgraft_kv", 3);
@@ -172,6 +176,7 @@ pgraft_shmem_startup_hook(void)
 	pgraft_worker_init_shared_memory();
 	pgraft_stats_init_shared_memory();
 	pgraft_read_init_shared_memory();
+	pgraft_lease_init_shared_memory();
 
 	LWLockRelease(AddinShmemInitLock);
 
@@ -311,6 +316,10 @@ pgraft_worker_on_exit(int code, Datum arg)
  * Sessions must learn in the meantime that this node has lost the leadership,
  * so the state they read is refreshed all along.  Later commands wait, which
  * keeps the writes in order.
+ *
+ * Committed entries are applied all along, too.  This node may lead again
+ * before the wait is over, and it can confirm neither a consistent read nor
+ * the keepalive of a lease while its store falls behind the log.
  */
 static int
 pgraft_worker_append_wait(void)
@@ -322,6 +331,7 @@ pgraft_worker_append_wait(void)
 		CHECK_FOR_INTERRUPTS();
 		pgraft_update_shared_memory_from_go();
 		pgraft_stats_collect();
+		pgraft_worker_apply_committed();
 	}
 	return result;
 }
@@ -550,10 +560,14 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 		case COMMAND_KV_DELETE:
 		case COMMAND_KV_TXN:
 		case COMMAND_KV_COMPACT:
+		case COMMAND_LEASE_GRANT:
+		case COMMAND_LEASE_REVOKE:
 			{
 				const char *opname = (cmd->type == COMMAND_KV_PUT) ? "PUT" :
 					(cmd->type == COMMAND_KV_DELETE) ? "DELETE" :
-					(cmd->type == COMMAND_KV_TXN) ? "TXN" : "COMPACT";
+					(cmd->type == COMMAND_KV_TXN) ? "TXN" :
+					(cmd->type == COMMAND_KV_COMPACT) ? "COMPACT" :
+					(cmd->type == COMMAND_LEASE_GRANT) ? "LEASE GRANT" : "LEASE REVOKE";
 				char	   *payload;
 
 				elog(DEBUG1, "pgraft: processing KV %s for key=%s", opname, cmd->kv_key);
@@ -588,7 +602,13 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 				}
 				if (payload != NULL)
 					pfree(payload);
-				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+
+				/*
+				 * COMPLETED was recorded when raft took the entry, which may
+				 * have been applied since.
+				 */
+				if (cmd->status != COMMAND_STATUS_COMPLETED)
+					pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			}
 			break;
 			
@@ -652,10 +672,13 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 			 * the state it holds would leave this node diverged for good.  It
 			 * is retried, with a WARNING each time, so the problem is visible.
 			 */
+			pgraft_go_lease_changing();
 			rc = pgraft_kv_restore_snapshot((int64_t) slot->raft_index,
 											slot->payload, slot->data_len);
 			if (rc != PGRAFT_KV_OK)
 				return PGRAFT_APPLY_RETRY;
+			pgraft_lease_load();
+			pgraft_go_lease_changed();
 			free(slot->payload);
 			slot->payload = NULL;
 			pgraft_record_applied_index(slot->raft_index);
@@ -698,7 +721,7 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 				rc = PGRAFT_APPLY_SKIPPED;
 			}
 			else
-				rc = pgraft_apply_entry_to_postgres(slot->raft_index,
+				rc = pgraft_apply_entry_to_postgres(slot->raft_index, slot->raft_term,
 													slot->payload ? slot->payload : slot->data,
 													slot->data_len);
 
@@ -1245,6 +1268,10 @@ pgraft_main(Datum main_arg)
 	}
 	elog(LOG, "pgraft: background worker raft initialization successful");
 	pgraft_worker_remember_settings();
+
+	/* Give the Go layer the leases of the saved store, before raft runs. */
+	pgraft_lease_requests_attach();
+	pgraft_lease_load();
 	
 	/* Start the Go Raft goroutines */
 	elog(LOG, "pgraft: background worker starting Go Raft goroutines");

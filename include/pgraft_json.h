@@ -25,10 +25,29 @@ int pgraft_parse_nodes_progress_json(const char *nodes_json, int32_t *node_ids,
 PgRaftLogEntry *pgraft_parse_kv_json_entry(const char *data, size_t len);
 
 /* Create KV operation JSON using json-c library */
-char *pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id, size_t *json_len);
+char *pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, int64_t lease_id, const char *client_id, size_t *json_len);
 
 /* Parse KV operation from JSON using json-c library */
-int pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, char **key, char **value);
+int pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, char **key, char **value, int64_t *lease_id);
+
+/*
+ * Leases: build the raft entry of a grant or a revoke, and parse one of a
+ * grant, a revoke or an expiry, whose type the caller has looked at.  The
+ * parser returns 0, or -1 for a malformed entry.
+ */
+typedef struct pgraft_lease_entry
+{
+	int64_t		lease_id;		/* grant and revoke */
+	int64_t		ttl;			/* grant */
+	int64_t		term;			/* expiry: the term of the leader that decided */
+	pgraft_kv_lease_ref_t *leases;	/* expiry */
+	int			nleases;
+} pgraft_lease_entry_t;
+
+char *pgraft_json_create_lease_entry(bool grant, int64_t lease_id, int64_t ttl,
+									 const char *client_id, size_t *json_len);
+int pgraft_json_parse_lease_entry(const char *json_data, const char *type,
+								  pgraft_lease_entry_t *entry);
 
 /*
  * Transactions: parse one from a client's document or from a raft entry,

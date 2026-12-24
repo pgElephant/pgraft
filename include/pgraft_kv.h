@@ -44,7 +44,9 @@ typedef enum pgraft_kv_op_type
  * deleted and written again starts over.  Every node applies the same
  * entries in the same order, so all three are the same on every node.
  *
- * lease_id is reserved for expiring keys and is 0.
+ * lease_id is the lease the key is attached to, or 0.  The entries attached
+ * to one lease are linked through lease_prev and lease_next, which are not
+ * part of an image.
  */
 typedef struct pgraft_kv_entry
 {
@@ -54,7 +56,9 @@ typedef struct pgraft_kv_entry
 	int64_t		log_index;		/* Raft index that last wrote this key */
 	int64_t		create_revision;	/* Store revision that created the key */
 	int64_t		mod_revision;	/* Store revision that last changed it */
-	int64_t		lease_id;		/* Reserved; 0 */
+	int64_t		lease_id;		/* Lease the key is attached to, or 0 */
+	dsa_pointer lease_prev;		/* Other entries attached to that lease, */
+	dsa_pointer lease_next;		/* unless this one is superseded */
 	int64_t		event_seq;		/* Its event in the history, or 0 */
 	uint32		key_len;
 	uint32		value_len;
@@ -64,6 +68,49 @@ typedef struct pgraft_kv_entry
 
 #define PGRAFT_KV_ENTRY_KEY(e)		((e)->data)
 #define PGRAFT_KV_ENTRY_VALUE(e)	((e)->data + (e)->key_len + 1)
+
+/*
+ * A lease, with etcd's meaning: keys attached to it are deleted when it is
+ * revoked or when it expires.
+ *
+ * The store knows which leases exist, how long they were granted for and
+ * which keys they hold; all of that is changed only by raft entries and is
+ * the same on every node.  How much of a lease is left is known only to the
+ * leader, which keeps the time in the Go layer (src/lease.go) and decides
+ * when a lease has expired.
+ *
+ * grant_index is the raft index of the entry that granted the lease.  It
+ * tells the lease apart from an earlier one with the same ID.
+ */
+typedef struct pgraft_kv_lease
+{
+	int64_t		lease_id;		/* Positive */
+	int64_t		ttl;			/* Seconds it was granted for */
+	int64_t		grant_index;	/* Raft index that granted it */
+	int64_t		num_keys;		/* Keys attached to it */
+	dsa_pointer keys;			/* First of them; see lease_next above */
+} pgraft_kv_lease_t;
+
+/* The leases of a store: an array in the store's memory area, in ID order */
+typedef struct pgraft_kv_lease_table
+{
+	dsa_pointer leases;			/* pgraft_kv_lease_t[capacity] */
+	int64_t		capacity;
+	int64_t		num_leases;
+} pgraft_kv_lease_table_t;
+
+/* Longest time to live, in seconds, as in etcd */
+#define PGRAFT_KV_MAX_LEASE_TTL		INT64CONST(9000000000)
+
+/*
+ * Names one lease in an entry that ends leases.  A grant_index of 0 stands
+ * for whichever lease has the ID.
+ */
+typedef struct pgraft_kv_lease_ref
+{
+	int64_t		lease_id;
+	int64_t		grant_index;
+} pgraft_kv_lease_ref_t;
 
 /* Revision of a store that has never been written to, as in etcd */
 #define PGRAFT_KV_FIRST_REVISION	1
@@ -158,6 +205,8 @@ typedef struct pgraft_kv_store
 	int64_t		last_applied_index;	/* Last Raft log index applied to store */
 	int64_t		revision;			/* Store revision; see pgraft_kv_entry */
 	pgraft_kv_history_t history;	/* Recent changes */
+
+	pgraft_kv_lease_table_t leases;
 
 	/* Statistics */
 	int64_t		puts;				/* Number of PUT operations */
@@ -346,7 +395,8 @@ typedef enum pgraft_kv_cmp_target
 	PGRAFT_KV_TARGET_VALUE = 1,
 	PGRAFT_KV_TARGET_VERSION = 2,
 	PGRAFT_KV_TARGET_CREATE = 3,
-	PGRAFT_KV_TARGET_MOD = 4
+	PGRAFT_KV_TARGET_MOD = 4,
+	PGRAFT_KV_TARGET_LEASE = 5	/* ID of the key's lease, 0 for none */
 } pgraft_kv_cmp_target_t;
 
 typedef enum pgraft_kv_cmp_op
@@ -385,6 +435,7 @@ typedef struct pgraft_kv_txn_op
 	int			type;
 	char	   *key;
 	char	   *value;			/* PGRAFT_KV_PUT only */
+	int64_t		lease_id;		/* PGRAFT_KV_PUT only; 0 for no lease */
 	int			span;			/* pgraft_kv_span_t */
 	char	   *range_end;		/* PGRAFT_KV_SPAN_RANGE only */
 
@@ -448,6 +499,13 @@ typedef struct pgraft_kv_txn_result
  */
 #define PGRAFT_ERRCODE_COMPACTED	MAKE_SQLSTATE('P','R','0','0','1')
 
+/*
+ * An entry names a lease that does not exist, or grants one that does.  Like
+ * REJECTED these are the same on every node, and nothing was changed.
+ */
+#define PGRAFT_KV_NO_LEASE			(-7)
+#define PGRAFT_KV_LEASE_EXISTS		(-8)
+
 /* Key/Value store functions */
 void		pgraft_kv_init_shared_memory(void);
 pgraft_kv_store_t *pgraft_kv_get_store(void);
@@ -465,7 +523,8 @@ void		pgraft_kv_startup(void);
  * which is saved to disk before the function returns; replicated changes are
  * saved by pgraft_kv_checkpoint().
  */
-int			pgraft_kv_put(const char *key, const char *value, int64_t log_index);
+int			pgraft_kv_put(const char *key, const char *value, int64_t lease_id,
+						  int64_t log_index);
 char	   *pgraft_kv_get(const char *key, int64_t *version);
 int			pgraft_kv_delete(const char *key, int64_t log_index);
 bool		pgraft_kv_exists(const char *key);
@@ -595,7 +654,46 @@ void		pgraft_kv_check_local_write_allowed(const char *funcname);
  * an ERROR if this node is not the leader, the entry is too large, the store
  * is at pgraft.quota_backend_bytes or the queue is full.
  */
-int			pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id);
+int			pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, int64_t lease_id, const char *client_id);
+
+/* Raise the ERROR for a write on this node unless it is the leader. */
+void		pgraft_kv_check_leader(void);
+
+/*
+ * Fill buf, of PGRAFT_KV_CLIENT_ID_LEN bytes, with a client ID no other call
+ * uses, on this node or another.  Every node sees the client ID of every
+ * entry, so one that selects an outcome must not match an entry of a backend
+ * elsewhere.
+ */
+void		pgraft_kv_make_client_id(char *buf);
+
+/*
+ * Leases.
+ *
+ * pgraft_kv_lease_grant() and pgraft_kv_lease_revoke() apply committed
+ * entries.  Revoking deletes the keys of each lease named, as one revision
+ * per lease that has any, and skips a lease that no longer exists; it returns
+ * PGRAFT_KV_OK, or PGRAFT_KV_NO_LEASE if none of them did.  Either way it
+ * advances the applied index.
+ *
+ * pgraft_kv_lease_lookup() copies a lease's description into *lease and, if
+ * keys is not NULL, its keys in key order into a palloc'd array of
+ * lease->num_keys strings.  Returns whether the lease exists.
+ *
+ * pgraft_kv_lease_list() returns a palloc'd array of all leases in ID order.
+ *
+ * pgraft_kv_queue_lease() queues a grant (COMMAND_LEASE_GRANT) or a revoke
+ * (COMMAND_LEASE_REVOKE) like pgraft_kv_queue_operation(), raising the same
+ * errors.
+ */
+int			pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl, int64_t log_index);
+int			pgraft_kv_lease_revoke(const pgraft_kv_lease_ref_t *refs, int nrefs,
+								   int64_t log_index);
+bool		pgraft_kv_lease_lookup(int64_t lease_id, pgraft_kv_lease_t *lease,
+								   char ***keys);
+pgraft_kv_lease_t *pgraft_kv_lease_list(int64_t *num_leases);
+void		pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
+								  const char *client_id);
 
 /*
  * Transactions.
@@ -610,8 +708,8 @@ int			pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, co
  * pgraft_kv_txn_apply() applies a committed transaction and fills *result,
  * whose contents are palloc'd.  Unless want_items is set its reads are
  * skipped, and the result is marked incomplete if it has any.
- * Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED for a transaction every node
- * refuses alike, or PGRAFT_KV_NO_MEMORY, in which case nothing was changed.
+ * Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED or PGRAFT_KV_NO_LEASE for a
+ * transaction every node refuses alike, or PGRAFT_KV_NO_MEMORY, in which case nothing was changed.
  */
 char	   *pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn);
 int			pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id);

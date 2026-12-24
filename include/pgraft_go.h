@@ -4,6 +4,7 @@
 #include "postgres.h"
 
 #include "pgraft_client_go.h"
+#include "pgraft_lease_go.h"
 
 /* Cluster member structure - parsed from initial_cluster */
 typedef struct pgraft_go_cluster_member {
@@ -148,6 +149,16 @@ extern int pgraft_go_apply_settings(int tick_interval, int election_timeout,
 extern int pgraft_go_client_start(int *wake_fd, char *reason, size_t reason_size);
 extern bool pgraft_go_client_next(uint64 applied, pgraft_client_request *req);
 extern void pgraft_go_client_complete(uint64 id, int status, const char *data, size_t len);
+
+/*
+ * The leases in the store, for the Go layer to keep their time (see
+ * lease.go).  Only the worker calls these.
+ */
+extern void pgraft_go_lease_changing(void);
+extern void pgraft_go_lease_changed(void);
+extern void pgraft_go_lease_granted(int64 lease_id, int64 ttl, uint64 grant_index);
+extern void pgraft_go_lease_removed(int64 lease_id, uint64 grant_index);
+extern void pgraft_go_lease_load(const pgraft_go_lease *leases, size_t nleases);
 
 extern void cleanup_pgraft(void);
 

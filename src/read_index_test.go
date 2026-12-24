@@ -338,6 +338,11 @@ type readCluster struct {
 
 	mu       sync.Mutex
 	isolated map[uint64]bool
+
+	// For tests that need more than read indexes: called from a node's Ready
+	// loop for its status after each Ready, and for each committed entry.
+	onStatus func(id uint64, st raft.Status)
+	onEntry  func(id uint64, e raftpb.Entry)
 }
 
 type readClusterNode struct {
@@ -351,12 +356,19 @@ type readClusterNode struct {
 }
 
 func newReadCluster(t *testing.T) *readCluster {
+	return newReadClusterWith(t, nil, nil)
+}
+
+func newReadClusterWith(t *testing.T, onStatus func(uint64, raft.Status),
+	onEntry func(uint64, raftpb.Entry)) *readCluster {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &readCluster{
 		t:        t,
 		ctx:      ctx,
 		nodes:    make(map[uint64]*readClusterNode),
 		isolated: make(map[uint64]bool),
+		onStatus: onStatus,
+		onEntry:  onEntry,
 	}
 
 	for id := uint64(1); id <= 4; id++ {
@@ -452,7 +464,15 @@ func (c *readCluster) drive(n *readClusterNode) {
 				n.applied[string(e.Data)] = e.Index
 			}
 			n.mu.Unlock()
+			if c.onEntry != nil {
+				for _, e := range rd.CommittedEntries {
+					c.onEntry(n.id, e)
+				}
+			}
 			n.node.Advance()
+			if c.onStatus != nil {
+				c.onStatus(n.id, n.node.Status())
+			}
 		}
 	}
 }

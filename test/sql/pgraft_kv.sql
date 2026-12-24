@@ -203,7 +203,7 @@ SELECT pgraft.kv_txn('[]');
 SELECT pgraft.kv_txn('{"success": [{"op": "put", "key": "regress_rev/x", "value": "1"},
                                    {"op": "delete", "key": "regress_rev/x"}]}');
 
-SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "lease", "cmp": "=", "value": 1}]}');
+SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "ttl", "cmp": "=", "value": 1}]}');
 
 SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "version", "cmp": "=", "value": "1"}]}');
 

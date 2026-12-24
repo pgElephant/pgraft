@@ -43,11 +43,12 @@ SELECT public_function
  pgraft.kv_watch(text,bigint,bigint,integer,boolean)
  pgraft.kv_watch_prefix(text,bigint,bigint,integer,boolean)
  pgraft.kv_watch_range(text,text,bigint,bigint,integer,boolean)
+ pgraft.lease_list()
  pgraft.log_get_entry(bigint)
  pgraft.log_get_replication_status()
  pgraft.log_get_stats()
  pgraft.member_id(text)
-(37 rows)
+(38 rows)
 
 -- The consistent reads are as public as the plain ones.
 SELECT count(*) AS consistent_reads,
@@ -99,6 +100,16 @@ SELECT pgraft.kv_delete_prefix('k');
 ERROR:  permission denied for function kv_delete_prefix
 SELECT pgraft.kv_compact(1);
 ERROR:  permission denied for function kv_compact
+SELECT pgraft.kv_put('k', 'v', 1);
+ERROR:  permission denied for function kv_put
+SELECT pgraft.lease_grant(60);
+ERROR:  permission denied for function lease_grant
+SELECT pgraft.lease_keepalive(1);
+ERROR:  permission denied for function lease_keepalive
+SELECT pgraft.lease_revoke(1);
+ERROR:  permission denied for function lease_revoke
+SELECT * FROM pgraft.lease_time_to_live(1);
+ERROR:  permission denied for function lease_time_to_live
 SELECT pgraft.kv_reset();
 ERROR:  permission denied for function kv_reset
 SELECT pgraft.add_node(4, '127.0.0.1', 7004);

@@ -152,6 +152,7 @@ object depends on it, so a Go change also recompiles the C sources.
 | `pgraft_log.c` | Log replication functions |
 | `pgraft_kv.c` | Key-value store implementation |
 | `pgraft_kv_sql.c` | KV SQL interface |
+| `pgraft_lease.c` | Lease SQL functions, and requests to the Go layer |
 | `pgraft_util.c` | Utility functions |
 | `pgraft_go.c` | CGO wrapper for Go library |
 | `pgraft_client.c` | Serves requests from the client port in the worker |
@@ -171,6 +172,8 @@ object depends on it, so a Go change also recompiles the C sources.
 ### Go Implementation
 
 - `src/pgraft_go.go` - Raft and the peer transport
+- `src/lease.go` - Time to live of the leases on the leader
+- `src/lease_export.go` - Connects it to raft and the worker
 - `src/client_config.go` - Settings, TLS and authentication of the client port
 - `src/client_server.go` - HTTP server: endpoints, limits, streams, shutdown
 - `src/client_queue.go` - Queue from HTTP requests to the background worker

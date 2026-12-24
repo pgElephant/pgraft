@@ -62,7 +62,7 @@ typedef struct PgRaftKVEntry
 #define PGRAFT_APPLY_SKIPPED	2	/* the store already reflects the entry */
 #define PGRAFT_APPLY_RETRY		(-1)
 
-extern int	pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len);
+extern int	pgraft_apply_entry_to_postgres(uint64 raft_index, uint64 raft_term, const char *data, size_t len);
 
 /*
  * Parse Raft log entry from serialized data
@@ -95,22 +95,23 @@ extern void pgraft_apply_init(void);
 extern void pgraft_apply_shutdown(void);
 
 /*
- * Apply KV operation from JSON data
+ * Apply KV operation from JSON data.  raft_term is the term the entry itself
+ * was appended to the log in, which every node sees alike.
  */
-extern int pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len);
+extern int pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_data, size_t len);
 
 /*
  * Callback from Go layer to enqueue entry for application
  * This is called by the Go Raft implementation when an entry is committed
  */
-extern PGDLLEXPORT int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
+extern PGDLLEXPORT int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, unsigned long long raft_term, const char *data, unsigned long data_len);
 
 /*
  * Callbacks from the Go layer: queue a committed entry too large for a slot
  * of the apply queue, ask how large an entry a slot carries itself, and ask
  * for the largest entry that may be proposed (pgraft.max_request_bytes).
  */
-extern PGDLLEXPORT int pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
+extern PGDLLEXPORT int pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, unsigned long long raft_term, char *data, unsigned long data_len);
 extern PGDLLEXPORT unsigned long pgraft_apply_inline_payload_from_go(void);
 extern PGDLLEXPORT unsigned long pgraft_apply_max_payload_from_go(void);
 extern PGDLLEXPORT int pgraft_log_level_from_go(void);

@@ -247,6 +247,11 @@ SELECT * FROM pgraft.kv_watch_prefix('app/', 42);                  -- any node
 -- Write only if the key is unchanged since it was read (0: must not exist)
 SELECT * FROM pgraft.kv_get_entry('app/config');                   -- any node
 SELECT * FROM pgraft.kv_put_if('app/lock', 'me', 0);               -- leader only
+
+-- Keys that go away when their client stops keeping the lease alive
+SELECT pgraft.lease_grant(30, 1234);                               -- leader only
+SELECT pgraft.kv_put('app/owner', 'me', 1234);                     -- leader only
+SELECT pgraft.lease_keepalive(1234);                               -- leader only
 ```
 
 ### Dynamic membership
