@@ -125,6 +125,12 @@ file.
   `pgraft.remove_node()` and add it back as a new member. If so many
   nodes lost their state that no majority is left to remove them, see
   [Recovering from the Loss of a Majority](index.md#recovering-from-the-loss-of-a-majority).
+- A record at the end of the raft log that a crash left incomplete is cut
+  off when the node starts, with a warning; it was never acknowledged. If
+  the log is damaged anywhere else, raft does not start and the server log
+  gives the file and the offset. Such a node has lost state: unless the
+  file can be restored as it was, remove the node and add it back as a new
+  member, as above.
 - It must be owned by, and writable only by, the operating system user
   that runs PostgreSQL (mode 700). The Debian and RPM packages create
   `/var/lib/pgraft` that way.

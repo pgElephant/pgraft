@@ -640,6 +640,51 @@ type walRecord struct {
 	payload []byte
 }
 
+// findWALRecord looks for a valid record that starts at offset from or later,
+// and returns its offset, or -1 if there is none.  The checksum is computed
+// only where the length and the type make sense.  Data that is made to look
+// like records could still make that expensive, so the bytes checked are
+// limited to a multiple of the data searched; an error is returned beyond
+// that.
+func findWALRecord(data []byte, from int) (int, error) {
+	budget := 16*(len(data)-from) + 1<<20
+	for off := from; off+walHeaderSize < len(data); off++ {
+		typ := data[off+walHeaderSize]
+		if typ != walHardState && typ != walEntry && typ != walSnapshot {
+			continue
+		}
+		length := int(binary.BigEndian.Uint32(data[off : off+4]))
+		if length == 0 || length > walMaxRecordSize ||
+			length > len(data)-off-walHeaderSize {
+			continue
+		}
+		if budget -= length; budget < 0 {
+			return -1, errors.New("cannot tell whether valid records follow")
+		}
+		body := data[off+walHeaderSize : off+walHeaderSize+length]
+		if crc32.Checksum(body, walCRCTable) == binary.BigEndian.Uint32(data[off+4:off+8]) {
+			return off, nil
+		}
+	}
+	return -1, nil
+}
+
+// checkTornTail returns an error unless what starts at offset off can be a
+// record that a crash left incomplete, and so be cut off.  Nothing can have
+// been written after such a record.  If a valid one follows, the record is
+// damaged instead, and cutting it off would drop entries that this node has
+// acknowledged.
+func checkTornTail(data []byte, off int) error {
+	next, err := findWALRecord(data, off+1)
+	if err != nil {
+		return err
+	}
+	if next >= 0 {
+		return fmt.Errorf("a valid record follows at offset %d", next)
+	}
+	return nil
+}
+
 // readWAL splits the contents of a log file into records.  It returns the
 // records and the length of the valid prefix; if that is shorter than data,
 // the rest is a torn final record that the caller must cut off.  A damaged
@@ -662,7 +707,12 @@ func readWAL(data []byte) ([]walRecord, int64, error) {
 			return nil, 0, fmt.Errorf("invalid record length 0 at offset %d", off)
 		}
 		if walHeaderSize+length > rest {
-			return records, int64(off), nil // runs past the end
+			// Torn, or a damaged length.
+			if err := checkTornTail(data, off); err != nil {
+				return nil, 0, fmt.Errorf("invalid record length %d at offset %d, "+
+					"past the end of the file: %w", length, off, err)
+			}
+			return records, int64(off), nil
 		}
 		if length > walMaxRecordSize {
 			return nil, 0, fmt.Errorf("invalid record length %d at offset %d", length, off)
@@ -670,10 +720,14 @@ func readWAL(data []byte) ([]walRecord, int64, error) {
 
 		body := data[off+walHeaderSize : off+walHeaderSize+length]
 		if crc32.Checksum(body, walCRCTable) != crc {
-			if off+walHeaderSize+length == len(data) {
-				return records, int64(off), nil // torn final record
+			if off+walHeaderSize+length < len(data) {
+				return nil, 0, fmt.Errorf("checksum mismatch in record at offset %d", off)
 			}
-			return nil, 0, fmt.Errorf("checksum mismatch in record at offset %d", off)
+			// The final record, unless its length is damaged.
+			if err := checkTornTail(data, off); err != nil {
+				return nil, 0, fmt.Errorf("checksum mismatch in record at offset %d: %w", off, err)
+			}
+			return records, int64(off), nil
 		}
 
 		records = append(records, walRecord{typ: body[0], payload: body[1:]})

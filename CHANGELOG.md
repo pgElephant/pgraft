@@ -226,6 +226,11 @@ maintained on the `V2_STABLE` branch.
   change made while an earlier one is still waiting to be committed now
   fails at once and says so, where it used to wait until its timeout
   (#100).
+- A damaged record length in the raft log is reported, and raft does not
+  start. A length that ran past the end of the file was taken for a record
+  that a crash had left incomplete, so everything from there on was cut
+  off without an error, including entries the node had acknowledged. An
+  incomplete record, which nothing valid follows, is still cut off (#103).
 - A write returns `false` only if it cannot take effect any more. When the
   leader lost the majority while a write waited, `pgraft.kv_put()` and
   `pgraft.kv_delete()` returned `false`, and conditional writes and
