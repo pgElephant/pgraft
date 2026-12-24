@@ -581,16 +581,18 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 
 			/*
 			 * An entry the store has already applied must not be applied
-			 * again; that happens only to entries a restored snapshot already
-			 * covers.  Applying entries in order means everything at or below
-			 * the store's applied index is done with.
+			 * again.  That happens to entries a restored snapshot covers, and
+			 * to those raft delivers again after a restart to get at a
+			 * configuration change among them.  Applying entries in order
+			 * means everything at or below the store's applied index is done
+			 * with, so there is nothing to save either.
 			 */
 			if ((int64_t) slot->raft_index <= pgraft_kv_get_last_applied_index())
 			{
 				elog(DEBUG1, "pgraft: skipping raft entry " UINT64_FORMAT
 					 ", already reflected in the key/value store",
 					 slot->raft_index);
-				rc = PGRAFT_APPLY_OK;
+				rc = PGRAFT_APPLY_SKIPPED;
 			}
 			else
 				rc = pgraft_apply_entry_to_postgres(slot->raft_index,
@@ -664,7 +666,8 @@ pgraft_worker_apply_committed(void)
 		{
 			if (rc == PGRAFT_APPLY_REJECTED)
 				pg_atomic_fetch_add_u64(&state->apply_rejected_total, 1);
-			else if (pending.kind == PGRAFT_APPLY_KIND_ENTRY)
+			else if (rc == PGRAFT_APPLY_OK &&
+					 pending.kind == PGRAFT_APPLY_KIND_ENTRY)
 				pgraft_stats_count_applied(pending.enqueued_at);
 			pg_atomic_write_u64(&state->apply_retry_index, 0);
 			pg_atomic_write_u64(&state->apply_retry_attempts, 0);

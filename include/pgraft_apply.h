@@ -59,6 +59,7 @@ typedef struct PgRaftKVEntry
  */
 #define PGRAFT_APPLY_OK			0
 #define PGRAFT_APPLY_REJECTED	1
+#define PGRAFT_APPLY_SKIPPED	2	/* the store already reflects the entry */
 #define PGRAFT_APPLY_RETRY		(-1)
 
 extern int	pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len);

@@ -236,3 +236,20 @@ func TestCollectPeerStats(t *testing.T) {
 		t.Fatalf("a follower reported %d peers", len(peers))
 	}
 }
+
+// Entries raft delivers again after a restart were counted when they were
+// first committed.
+func TestObserverReplayNotCounted(t *testing.T) {
+	var o readyObserver
+	o.start(raftpb.HardState{Term: 1, Commit: 7})
+	o.counted = 5
+	base := readStats()
+	now := time.Now()
+
+	o.observe(raft.Ready{CommittedEntries: entries(3, 4)}, 1, now)
+	o.observe(raft.Ready{CommittedEntries: entries(5, 6, 7)}, 1, now)
+	o.observe(raft.Ready{CommittedEntries: entries(8)}, 1, now)
+	if got := readStats().since(base); got.committed != 3 {
+		t.Fatalf("committed=%d, want 3", got.committed)
+	}
+}

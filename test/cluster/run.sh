@@ -26,23 +26,25 @@
 #                        has caught up, and counts as a voter afterwards
 #   8. snapshot members  a node that catches up from a snapshot takes over
 #                        the membership the snapshot carries
-#   9. peer auth         a node with the wrong cluster token is rejected
-#  10. commit waits      pgraft.write_timeout bounds the wait of kv_put and
+#   9. membership kept   a follower that restarts knows of a node added or
+#                        removed after its last snapshot
+#  10. peer auth         a node with the wrong cluster token is rejected
+#  11. commit waits      pgraft.write_timeout bounds the wait of kv_put and
 #                        add_node, and a statement timeout or
 #                        pg_cancel_backend() ends it with an error
-#  11. transfer          transfer_leadership moves the leader to a named
+#  12. transfer          transfer_leadership moves the leader to a named
 #                        node or to the most up to date follower, loses no
 #                        acknowledged write, and refuses a target that is
 #                        not a voting member or not reachable
-#  12. disaster recovery two of the three nodes are lost for good, the third
+#  13. disaster recovery two of the three nodes are lost for good, the third
 #                        recovers the cluster alone with
 #                        pgraft.force_new_cluster, and two fresh nodes are
 #                        added back
-#  13. TLS               a node with TLS and the nodes without it say why
+#  14. TLS               a node with TLS and the nodes without it say why
 #                        they cannot connect; with TLS and client certificate
 #                        authentication on all three the cluster works, and a
 #                        peer whose certificate is from another CA is refused
-#  14. data directory    raft does not start, and says what to do, when
+#  15. data directory    raft does not start, and says what to do, when
 #                        pgraft.data_dir is not set, is relative, or is
 #                        inside the PostgreSQL data directory, also through
 #                        a symbolic link or ".."; nothing is written there
@@ -721,7 +723,74 @@ wait_for 15 "three members on node$lagger" members_are "$lagger" 3 \
 leader=$(wait_leader 30 1 2 3) || fail "no leader agreed by nodes 1 2 3"
 
 # ---------------------------------------------------------------------------
-log "9. peer authentication"
+log "9. membership after a restart"
+# A change that follows the last snapshot is only in the log, and the write
+# after it moves the store past it.  The restarted node has to apply the
+# change again.
+restarter=$(others "$leader" | awk '{print $1}')
+count_logged() { grep -c "$2" "$WORKDIR/node$1.log" || true; }
+
+# new_snapshot NODE: write until NODE has just taken a snapshot, so that it
+# does not take another one within the next few entries.
+new_snapshot() {
+    local before i
+    before=$(count_logged "$1" "snapshotted at index")
+    for i in $(seq 1 300); do
+        q "$leader" "SELECT pgraft.kv_put('filler', 'v$i')" >/dev/null
+        [ "$(count_logged "$1" "snapshotted at index")" -gt "$before" ] && return 0
+    done
+    return 1
+}
+
+# restart_keeps_members KEY COUNT: write KEY, restart the follower, and
+# expect it to list COUNT members, as the leader does, after replaying.
+restart_keeps_members() {
+    local replays
+    r=$(q "$leader" "SELECT pgraft.kv_put('$1', 'yes')")
+    [ "$r" = "t" ] && pass "kv_put after the change returned true" \
+                   || fail "kv_put after the change returned '$r'"
+    wait_for 30 "$1 on node$restarter" kv_is "$restarter" "$1" yes \
+        || fail "node$restarter did not apply $1"
+    replays=$(count_logged "$restarter" "replaying the raft log from index")
+    stop_node "$restarter"
+    start_node "$restarter"
+    wait_for 30 "$2 members on node$restarter" members_are "$restarter" "$2" \
+        && pass "node$restarter lists $2 members after a restart" \
+        || fail "node$restarter lists $(q "$restarter" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)") members after a restart, not $2"
+    members_are "$leader" "$2" && pass "the leader lists $2 members too" \
+                               || fail "the leader does not list $2 members"
+    [ "$(count_logged "$restarter" "replaying the raft log from index")" -gt "$replays" ] \
+        && pass "node$restarter applied the change again" \
+        || fail "node$restarter had nothing to replay, so the restart tested nothing"
+    kv_is "$restarter" "$1" yes && pass "node$restarter still holds $1" \
+                                || fail "node$restarter lost $1"
+}
+
+create_node 4
+configure 4 existing "$TOKEN" 1 2 3 4
+new_snapshot "$restarter" || fail "node$restarter took no snapshot"
+r=$(q "$leader" "SELECT pgraft.add_node(4, '127.0.0.1', $(peerport 4))")
+[ "$r" = "t" ] && pass "add_node(4) returned true" \
+               || fail "add_node(4) returned '$r'"
+start_node 4
+q 4 "CREATE EXTENSION pgraft" >/dev/null
+# With one of four nodes down the other three have to be up to date.
+wait_for 120 "node4 to catch up" kv_is 4 snap_9_20 r8 \
+    && pass "node4 caught up" || fail "node4 did not catch up"
+restart_keeps_members restart_add 4
+
+new_snapshot "$restarter" || fail "node$restarter took no snapshot"
+r=$(q "$leader" "SELECT pgraft.remove_node(4)")
+[ "$r" = "t" ] && pass "remove_node(4) returned true" \
+               || fail "remove_node(4) returned '$r'"
+stop_node 4
+restart_keeps_members restart_remove 3
+leader=$(wait_leader 30 1 2 3) || fail "no leader agreed by nodes 1 2 3"
+# The next step starts another node 4 and reads its log.
+mv "$WORKDIR/node4.log" "$WORKDIR/node4-restart.log"
+
+# ---------------------------------------------------------------------------
+log "10. peer authentication"
 # Peers with the lower raft ID dial the higher ones, so the impostor lists
 # itself first: as ID 1 it dials nodes 2 and 3 claiming to be node 1, with
 # the wrong token.
@@ -750,7 +819,7 @@ l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
     && pass "term unchanged" || fail "term changed"
 
 # ---------------------------------------------------------------------------
-log "10. commit waits"
+log "11. commit waits"
 # With the leader's worker stopped, commands are queued but never proposed,
 # so every wait below can only end through the timeout or a cancel.  The
 # other nodes may elect a new leader meanwhile; that is settled at the end.
@@ -855,7 +924,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "11. leadership transfer"
+log "12. leadership transfer"
 old=$leader
 target=$(others "$old" | awk '{print $1}')
 
@@ -939,7 +1008,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "12. disaster recovery"
+log "13. disaster recovery"
 # The survivor is a follower, so the leader is among the nodes that are lost.
 survivor=$(others "$leader" | awk '{print $1}')
 lost1=$(others "$survivor" | awk '{print $1}')
@@ -1033,7 +1102,7 @@ leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader at the en
     || fail "nodes disagree on the leader at the end"
 
 # ---------------------------------------------------------------------------
-log "13. TLS"
+log "14. TLS"
 if ! command -v openssl >/dev/null 2>&1; then
     fail "the openssl command is needed to make the test certificates"
 elif ! make_certs; then
@@ -1129,7 +1198,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "14. data directory"
+log "15. data directory"
 
 # refused_data_dir VALUE PATTERN WHAT: start node 4 with pgraft.data_dir set
 # to VALUE and expect its log to match PATTERN.  PostgreSQL itself starts;

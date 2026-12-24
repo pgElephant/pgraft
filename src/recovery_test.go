@@ -299,3 +299,37 @@ func TestOtherMemberAddresses(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+// The changes the recovery appends are applied on top of a change that the
+// store is already past, not on the snapshot's configuration alone.  Here
+// the survivor became a voter only after the snapshot: without that change,
+// removing the others would leave raft with no voter.
+func TestForceSingleMemberAfterLaterChange(t *testing.T) {
+	ps := mustOpen(t, t.TempDir())
+	defer ps.Close()
+	snap := raftpb.Snapshot{Data: []byte("state"), Metadata: raftpb.SnapshotMetadata{
+		Index: 5, Term: 1,
+		ConfState: raftpb.ConfState{Voters: []uint64{2, 3}, Learners: []uint64{1}},
+	}}
+	ents := testEntries(6, 12, 1)
+	ents[2] = confEntry(t, 8, 1, raftpb.ConfChangeAddNode, 1)
+	if err := ps.SaveReady(snap, ents, raftpb.HardState{Term: 1, Commit: 12}); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, hs, err := forceSingleMember(ps, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(removed, []uint64{2, 3}) || hs.Commit != 14 {
+		t.Fatalf("removed %v, commit %d", removed, hs.Commit)
+	}
+
+	delivered, cs := replayFrom(t, ps, 12)
+	if !reflect.DeepEqual(delivered, []uint64{8, 9, 10, 11, 12, 13, 14}) {
+		t.Errorf("raft delivered %v, want 8 to 14", delivered)
+	}
+	if !reflect.DeepEqual(cs.Voters, []uint64{1}) || len(cs.Learners) != 0 {
+		t.Errorf("configuration is %v, want member 1 alone", cs)
+	}
+}

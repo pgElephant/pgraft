@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 )
 
@@ -346,5 +347,143 @@ func TestDataDirPathMustBeAbsolute(t *testing.T) {
 	}
 	if err := checkDataDirPath(t.TempDir()); err != nil {
 		t.Errorf("an absolute data directory was refused: %v", err)
+	}
+}
+
+// snapshotThenEntries stores a snapshot at index 5 with voters 1, 2 and 3,
+// and the entries 6..12 after it, all committed.  The entries in changes
+// replace the plain ones at their index.
+func snapshotThenEntries(t *testing.T, ps *PersistentStorage, changes ...raftpb.Entry) {
+	t.Helper()
+	snap := raftpb.Snapshot{Data: []byte("state"), Metadata: raftpb.SnapshotMetadata{
+		Index: 5, Term: 1, ConfState: raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+	}}
+	ents := testEntries(6, 12, 1)
+	for _, e := range changes {
+		ents[e.Index-6] = e
+	}
+	if err := ps.SaveReady(snap, ents, raftpb.HardState{Term: 1, Commit: 12}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResumeIndex(t *testing.T) {
+	remove := func(index uint64) raftpb.Entry {
+		return confEntry(t, index, 1, raftpb.ConfChangeRemoveNode, 3)
+	}
+	v2 := raftpb.Entry{Type: raftpb.EntryConfChangeV2, Index: 9, Term: 1}
+
+	for _, c := range []struct {
+		name    string
+		changes []raftpb.Entry
+		applied uint64
+		want    uint64
+	}{
+		{"no change", nil, 12, 12},
+		{"before the store's index", []raftpb.Entry{remove(8)}, 12, 7},
+		{"the first of two", []raftpb.Entry{remove(8), remove(10)}, 12, 7},
+		{"at the store's index", []raftpb.Entry{remove(8)}, 8, 7},
+		{"after the store's index", []raftpb.Entry{remove(8)}, 7, 7},
+		{"right after the snapshot", []raftpb.Entry{remove(6)}, 12, 5},
+		{"version 2", []raftpb.Entry{v2}, 12, 8},
+		{"store at the snapshot", []raftpb.Entry{remove(6)}, 5, 5},
+		{"store before the snapshot", []raftpb.Entry{remove(6)}, 3, 3},
+		{"empty store", []raftpb.Entry{remove(6)}, 0, 0},
+	} {
+		ps := mustOpen(t, t.TempDir())
+		snapshotThenEntries(t, ps, c.changes...)
+		got, err := resumeIndex(ps, 5, c.applied)
+		if err != nil || got != c.want {
+			t.Errorf("%s: got %d, %v, want %d", c.name, got, err, c.want)
+		}
+		ps.Close()
+	}
+
+	// Entries that are gone from the log may have changed the membership.
+	ps := mustOpen(t, t.TempDir())
+	defer ps.Close()
+	snapshotThenEntries(t, ps)
+	if got, err := resumeIndex(ps, 3, 12); err == nil {
+		t.Errorf("resuming at %d although entries 4 and 5 are missing", got)
+	}
+}
+
+// replayFrom restarts raft on ps with the store at applied, as the extension
+// does, and returns the index of every entry raft delivers and the
+// configuration it ends up with.
+func replayFrom(t *testing.T, ps *PersistentStorage, applied uint64) ([]uint64, raftpb.ConfState) {
+	t.Helper()
+	snap, err := ps.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume, err := resumeIndex(ps, snap.Metadata.Index, applied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn, err := raft.NewRawNode(&raft.Config{
+		ID: 1, ElectionTick: 10, HeartbeatTick: 1, Storage: ps, Applied: resume,
+		MaxInflightMsgs: 256, MaxSizePerMsg: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var delivered []uint64
+	cs := snap.Metadata.ConfState
+	for rn.HasReady() {
+		rd := rn.Ready()
+		for _, e := range rd.CommittedEntries {
+			delivered = append(delivered, e.Index)
+			if e.Type == raftpb.EntryConfChange {
+				var cc raftpb.ConfChange
+				if err := cc.Unmarshal(e.Data); err != nil {
+					t.Fatal(err)
+				}
+				cs = *rn.ApplyConfChange(cc)
+			}
+		}
+		rn.Advance(rd)
+	}
+	return delivered, cs
+}
+
+// A member removed and one added after the snapshot are known after a
+// restart, although the store is past both changes.
+func TestReplayRestoresMembership(t *testing.T) {
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	snapshotThenEntries(t, ps,
+		confEntry(t, 8, 1, raftpb.ConfChangeRemoveNode, 3),
+		confEntry(t, 10, 1, raftpb.ConfChangeAddNode, 4))
+	ps.Close()
+
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	delivered, cs := replayFrom(t, ps, 12)
+	if fmt.Sprint(delivered) != "[8 9 10 11 12]" {
+		t.Errorf("raft delivered %v, want 8 to 12", delivered)
+	}
+	if fmt.Sprint(cs.Voters) != "[1 2 4]" {
+		t.Errorf("voters are %v, want [1 2 4]", cs.Voters)
+	}
+}
+
+// No snapshot is taken while the store is ahead of the entries delivered.
+func TestSnapshotDue(t *testing.T) {
+	for _, c := range []struct {
+		applied, last, threshold, replayEnd uint64
+		want                                bool
+	}{
+		{150, 100, 100, 0, false},
+		{200, 100, 100, 0, true},
+		{200, 100, 100, 201, false},
+		{201, 100, 100, 201, true},
+		{200, 100, 0, 0, false},
+	} {
+		if got := snapshotDue(c.applied, c.last, c.threshold, c.replayEnd); got != c.want {
+			t.Errorf("snapshotDue(%d, %d, %d, %d) = %v", c.applied, c.last, c.threshold,
+				c.replayEnd, got)
+		}
 	}
 }

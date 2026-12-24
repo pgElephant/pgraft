@@ -1751,6 +1751,10 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		}
 	}
 
+	// The store holds everything up to here, whatever is delivered again.
+	replayEnd = startApplied
+	readyStats.counted = startApplied
+
 	if startApplied > hardState.Commit {
 		// Never claim to have applied more than is committed: raft panics
 		// if Applied is beyond its commit index.
@@ -1788,6 +1792,21 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 				"own state", startApplied, firstIndex)
 			return -1
 		}
+	}
+
+	// raft starts from the snapshot's configuration, so a configuration
+	// change after the snapshot has to be delivered again even though the
+	// key/value store is already past it.
+	resume, err := resumeIndex(raftStorage, snap.Metadata.Index, startApplied)
+	if err != nil {
+		logError("cannot start raft: %v", err)
+		return -1
+	}
+	if resume < startApplied {
+		logInfo("replaying the raft log from index %d, not %d: it has a configuration "+
+			"change that the snapshot at index %d does not cover",
+			resume+1, startApplied+1, snap.Metadata.Index)
+		startApplied = resume
 	}
 
 	atomic.StoreUint64(&appliedIndex, startApplied)
@@ -1879,6 +1898,36 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	logInfo("Node %d initialized successfully with etcd-style configuration (cluster: %s)", nodeID, clusterID)
 
 	return 0
+}
+
+// resumeIndex returns the index raft is told it has applied, given the index
+// of the stored snapshot and the index the key/value store is at.
+//
+// raft takes its configuration from the snapshot and hands out only entries
+// after the index it resumes at.  If a configuration change lies between the
+// two, raft has to resume just before the first one, or this node would run
+// with a membership that lacks it.  The key/value entries that are handed out
+// again are skipped, because the store is already past their index.
+//
+// The log is never compacted beyond the snapshot, so it holds every entry
+// after it.  If it does not, the membership cannot be known, and that is an
+// error.
+func resumeIndex(st raft.Storage, snapIndex, applied uint64) (uint64, error) {
+	if applied <= snapIndex {
+		return applied, nil
+	}
+	entries, err := st.Entries(snapIndex+1, applied+1, math.MaxUint64)
+	if err != nil {
+		return 0, fmt.Errorf("cannot read the raft log from index %d to %d to look for "+
+			"configuration changes: %v", snapIndex+1, applied, err)
+	}
+	for i := range entries {
+		switch entries[i].Type {
+		case raftpb.EntryConfChange, raftpb.EntryConfChangeV2:
+			return entries[i].Index - 1, nil
+		}
+	}
+	return applied, nil
 }
 
 // startRaftNode starts or restarts the raft node.  raft reports a
@@ -4650,6 +4699,7 @@ type readyObserver struct {
 	lead         uint64               // leader in the last SoftState
 	state        raft.StateType       // role in the last SoftState
 	campaignTerm uint64               // last term this node is known to have voted for itself in
+	counted      uint64               // entries up to here were counted by an earlier run
 	appended     map[uint64]time.Time // leader only: when each uncommitted entry was appended
 }
 
@@ -4698,7 +4748,12 @@ func (o *readyObserver) observe(rd raft.Ready, self uint64, now time.Time) {
 	}
 
 	if n := len(rd.CommittedEntries); n > 0 {
-		statEntriesCommitted.Add(uint64(n))
+		for i := range rd.CommittedEntries {
+			if rd.CommittedEntries[i].Index > o.counted {
+				statEntriesCommitted.Add(uint64(n - i))
+				break
+			}
+		}
 		if len(o.appended) > 0 {
 			for i := range rd.CommittedEntries {
 				index := rd.CommittedEntries[i].Index
@@ -4844,6 +4899,17 @@ const defaultSnapshotThreshold = 10000
 // snapshotLastIndex is the index of the most recent snapshot we created.
 var snapshotLastIndex uint64
 
+// replayEnd is the index the key/value store was at when raft started.  raft
+// may deliver entries up to it again.
+var replayEnd uint64
+
+// snapshotDue says whether a snapshot is to be taken at applied.  While
+// entries up to replayEnd are delivered again the store is ahead of applied,
+// so an image of it would not be the state at that index.
+func snapshotDue(applied, lastSnapshot, threshold, replayEnd uint64) bool {
+	return threshold != 0 && applied >= replayEnd && applied >= lastSnapshot+threshold
+}
+
 // latestConfState is the configuration raft currently holds, captured from the
 // *raftpb.ConfState that ApplyConfChange returns.
 //
@@ -4928,7 +4994,7 @@ func maybeCompactLog() {
 func requestSnapshotIfDue() {
 	applied := atomic.LoadUint64(&appliedIndex)
 
-	if snapshotThreshold == 0 || applied < snapshotLastIndex+snapshotThreshold {
+	if !snapshotDue(applied, snapshotLastIndex, snapshotThreshold, replayEnd) {
 		return
 	}
 
