@@ -398,6 +398,9 @@ Install the new files, restart each server, and run
 
 ### Fixed
 
+- `pgraft.kv_put()` takes every value of up to 1023 bytes that consists of
+  text. One with many quotes, backslashes, slashes or line breaks could
+  be refused although it was short enough (#110).
 - A node that was cut off as leader with a write outstanding, and leads
   again soon after, takes new writes at once. It went on waiting for the
   old write, which another leader had replaced in the meantime, for up to
