@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go last_voter_test.go append_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go last_voter_test.go append_test.go snapshot_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -77,6 +77,8 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - refusal of writes on followers
 - failover and catch-up after a restart
 - catch-up from a snapshot
+- a node added to a cluster without writes, also when the leader changes
+  before the node starts, while every snapshot is older than its addition
 - `remove_node` and `add_node` with a node rejoining as `existing`
 - rejection of a peer with the wrong `pgraft.initial_cluster_token`
 - a key/value write whose store file cannot be written at first

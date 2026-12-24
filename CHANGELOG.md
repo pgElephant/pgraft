@@ -10,6 +10,13 @@ version.
 
 ### Fixed
 
+- A new member catches up when the leader's last snapshot is older than the
+  change that added it. The leader sent it that snapshot, which does not
+  list it, again and again; the member ignored it and held no data until
+  `pgraft.snapshot_count` more entries had been written. When it
+  counted towards the majority, losing one more node stopped the cluster.
+  The leader now takes a new snapshot for such a member at once, whether
+  or not anything is written (#107).
 - Status functions report what they are documented to report (#101):
     - A member is listed once by `pgraft.get_nodes()` after
       `pgraft.add_node()` is repeated.

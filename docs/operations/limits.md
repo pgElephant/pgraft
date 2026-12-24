@@ -85,7 +85,9 @@ file.
 Every `pgraft.snapshot_count` applied entries (default 10000), pgraft
 takes a snapshot and compacts the raft log, keeping the most recent
 1000 entries so that a follower that is slightly behind can catch up
-from the log instead of receiving a full snapshot.
+from the log instead of receiving a full snapshot. The leader also takes
+a snapshot when a new member needs one and the last snapshot is older
+than the change that added it.
 
 ## Timing
 

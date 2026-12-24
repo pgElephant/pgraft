@@ -15,7 +15,9 @@
 #                        from a snapshot
 #   6. membership        remove_node and add_node, with the node rejoining
 #                        with pgraft.initial_cluster_state = 'existing'
-#   7. snapshot members  a node that catches up from a snapshot takes over
+#   7. snapshot members  a new node is sent a snapshot that lists it, also
+#                        after a change of leader and without writes, and a
+#                        node that catches up from a snapshot takes over
 #                        the membership the snapshot carries
 #   8. membership kept   a follower that restarts knows of a node added or
 #                        removed after its last snapshot
@@ -337,6 +339,16 @@ wait_for 30 "three members" members_are "$leader" 3 \
 
 # ---------------------------------------------------------------------------
 log "7. membership from a snapshot"
+# listed_in_snapshot NODE: whether NODE was sent only snapshots that list it.
+listed_in_snapshot() {
+    if grep -q "attempted to restore snapshot but it is not in the ConfState" \
+        "$WORKDIR/node$1.log"; then
+        fail "node$1 was sent a snapshot that does not list it"
+    else
+        pass "node$1 was sent no snapshot that does not list it"
+    fi
+}
+
 # A fourth node joins and every node applies the change.  It is then removed
 # while one node is down for longer than the leader keeps its log, so that
 # node never sees the removal as a log entry: it has to take the membership
@@ -346,15 +358,26 @@ configure 4 existing "$TOKEN" 1 2 3 4
 r=$(q "$leader" "SELECT pgraft.add_node(4, '127.0.0.1', $(peerport 4))")
 [ "$r" = "t" ] && pass "add_node(4) returned true" \
                || fail "add_node(4) returned '$r'"
-start_node 4
 for n in 1 2 3; do
     wait_for 60 "four members on node$n" members_are "$n" 4 \
         && pass "node$n lists four members" || fail "node$n does not list four members"
 done
+# The new node comes up only after an election.  Whichever node leads then has
+# a snapshot from before the change, and nothing is written.
+stop_node "$leader"
+start_node "$leader"
+if leader=$(wait_leader 60 1 2 3); then
+    pass "node$leader leads after an election with four members"
+else
+    fail "no leader agreed by nodes 1 2 3"
+    exit 1
+fi
+start_node 4
 lagger=$(others "$leader" | awk '{print $1}')
 wait_for 120 "node 4 to hold the log" \
     grep -q "Snapshot applied, appliedIndex updated" "$WORKDIR/node4.log" \
     && pass "node4 caught up" || fail "node4 did not catch up"
+listed_in_snapshot 4
 installed=$(grep -c "installed snapshot at index" "$WORKDIR/node$lagger.log" || true)
 stop_node "$lagger"
 r=$(q "$leader" "SELECT pgraft.remove_node(4)")
@@ -379,6 +402,7 @@ r=$(grep -c "installed snapshot at index" "$WORKDIR/node$lagger.log" || true)
 wait_for 15 "three members on node$lagger" members_are "$lagger" 3 \
     && pass "node$lagger took the membership from the snapshot" \
     || fail "node$lagger lists $(q "$lagger" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)") members, not three"
+leader=$(wait_leader 30 1 2 3) || { fail "no leader agreed by nodes 1 2 3"; exit 1; }
 
 # ---------------------------------------------------------------------------
 log "8. membership after a restart"
@@ -438,6 +462,7 @@ q 4 "CREATE EXTENSION pgraft" >/dev/null
 # With one of four nodes down the other three have to be up to date.
 wait_for 120 "node4 to catch up" kv_is 4 snap_9_20 r8 \
     && pass "node4 caught up" || fail "node4 did not catch up"
+listed_in_snapshot 4
 restart_keeps_members restart_add 4
 
 new_snapshot "$restarter" || fail "node$restarter took no snapshot"
