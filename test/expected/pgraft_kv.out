@@ -1,0 +1,256 @@
+--
+-- The key/value functions on one node, and the limits on a key and a value.
+-- That the store holds 1000 keys is tested with a cluster, because filling it
+-- one write at a time takes minutes.
+--
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.is_leader();
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT pgraft.is_leader() THEN
+        RAISE EXCEPTION 'the node did not become leader';
+    END IF;
+END
+$$;
+SELECT num_entries AS keys_before FROM pgraft.kv_get_stats() \gset
+-- Write, read, overwrite, delete.
+SELECT pgraft.kv_get('regress_kv/a') IS NULL AS missing;
+ missing 
+---------
+ t
+(1 row)
+
+SELECT pgraft.kv_exists('regress_kv/a') AS found;
+ found 
+-------
+ f
+(1 row)
+
+SELECT pgraft.kv_put('regress_kv/a', 'one') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/a') AS value;
+ value 
+-------
+ one
+(1 row)
+
+SELECT pgraft.kv_exists('regress_kv/a') AS found;
+ found 
+-------
+ t
+(1 row)
+
+SELECT pgraft.kv_put('regress_kv/a', 'two') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/a') AS value;
+ value 
+-------
+ two
+(1 row)
+
+SELECT pgraft.kv_put('regress_kv/b', '') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/b') = '' AS empty_value;
+ empty_value 
+-------------
+ t
+(1 row)
+
+SELECT key FROM json_array_elements_text(pgraft.kv_list_keys()::json) AS key
+ WHERE key LIKE 'regress\_kv/%' ORDER BY key COLLATE "C";
+     key      
+--------------
+ regress_kv/a
+ regress_kv/b
+(2 rows)
+
+SELECT num_entries - :keys_before AS added FROM pgraft.kv_get_stats();
+ added 
+-------
+     2
+(1 row)
+
+SELECT pgraft.kv_delete('regress_kv/a') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/a') IS NULL AS missing;
+ missing 
+---------
+ t
+(1 row)
+
+SELECT pgraft.kv_exists('regress_kv/a') AS found;
+ found 
+-------
+ f
+(1 row)
+
+-- Deleting a key that is not there succeeds and changes nothing.
+SELECT pgraft.kv_delete('regress_kv/a') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+-- Characters that mean something in SQL, in JSON or in a pattern.
+SELECT pgraft.kv_put('regress_kv/ "q" \ %', E'a "b" ''c'' \\ {"d": [1]}\n\te') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/ "q" \ %') = E'a "b" ''c'' \\ {"d": [1]}\n\te' AS same_value;
+ same_value 
+------------
+ t
+(1 row)
+
+SELECT pgraft.kv_delete('regress_kv/ "q" \ %') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+-- A key of 255 bytes and a value of 1023 are the longest.
+SELECT pgraft.kv_put(rpad('regress_kv/', 255, 'k'), rpad('', 1023, 'v')) AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get(rpad('regress_kv/', 255, 'k')) = rpad('', 1023, 'v') AS same_value;
+ same_value 
+------------
+ t
+(1 row)
+
+SELECT pgraft.kv_put(rpad('regress_kv/', 255, 'k'), rpad('', 1024, 'w')) AS put;
+WARNING:  pgraft_kv: value too long (max 1023 characters, got 1024)
+ put 
+-----
+ f
+(1 row)
+
+SELECT pgraft.kv_get(rpad('regress_kv/', 255, 'k')) = rpad('', 1023, 'v') AS same_value;
+ same_value 
+------------
+ t
+(1 row)
+
+SELECT pgraft.kv_put(rpad('regress_kv/', 256, 'k'), 'x') AS put;
+WARNING:  pgraft_kv: key too long (max 255 characters, got 256)
+ put 
+-----
+ f
+(1 row)
+
+SELECT pgraft.kv_get(rpad('regress_kv/', 256, 'k')) IS NULL AS missing;
+ missing 
+---------
+ t
+(1 row)
+
+SELECT pgraft.kv_delete(rpad('regress_kv/', 256, 'k')) AS deleted;
+WARNING:  pgraft_kv: key too long (max 255 characters, got 256)
+ deleted 
+---------
+ f
+(1 row)
+
+SELECT pgraft.kv_delete(rpad('regress_kv/', 255, 'k')) AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+-- Keys that are refused.
+SELECT pgraft.kv_put('', 'x') AS put;
+WARNING:  pgraft_kv: key cannot be empty
+ put 
+-----
+ f
+(1 row)
+
+SELECT pgraft.kv_get('') IS NULL AS missing;
+WARNING:  pgraft_kv: key cannot be empty
+ missing 
+---------
+ t
+(1 row)
+
+SELECT pgraft.kv_exists('') AS found;
+WARNING:  pgraft_kv: key cannot be empty
+ found 
+-------
+ f
+(1 row)
+
+SELECT pgraft.kv_delete('') AS deleted;
+WARNING:  pgraft_kv: key cannot be empty
+ deleted 
+---------
+ f
+(1 row)
+
+SELECT pgraft.kv_put(E'regress_kv/\t', 'x') AS put;
+WARNING:  pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)
+ put 
+-----
+ f
+(1 row)
+
+SELECT pgraft.kv_put(E'regress_kv/\n', 'x') AS put;
+WARNING:  pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)
+ put 
+-----
+ f
+(1 row)
+
+SELECT pgraft.kv_delete(E'regress_kv/\r') AS deleted;
+WARNING:  pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)
+ deleted 
+---------
+ f
+(1 row)
+
+-- A deleted key does not take up room.
+SELECT pgraft.kv_delete('regress_kv/b') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+SELECT num_entries - :keys_before AS added, deleted_entries
+  FROM pgraft.kv_get_stats();
+ added | deleted_entries 
+-------+-----------------
+     0 |               0
+(1 row)
+
+SELECT pgraft.kv_compact() AS compacted;
+ compacted 
+-----------
+ t
+(1 row)
+
+-- Emptying the store of one node would make it differ from the others.
+SELECT pgraft.kv_reset();
+ERROR:  pgraft.kv_reset() changes only this node's key/value store and cannot be used while raft is running
+HINT:  Use pgraft.kv_put() and pgraft.kv_delete(), which replicate through raft.

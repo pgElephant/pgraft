@@ -50,6 +50,8 @@ checks:
   function, and that `pgraft.cluster_info` works for an ordinary role
 - that every view can be selected
 - that the only voting member cannot be removed, and goes on working
+- the key/value functions: write, read, overwrite, delete and list, the
+  longest key and value, and the keys and values that are refused
 
 ```bash
 test/single-node.sh
@@ -111,6 +113,7 @@ running server.
 | `001_config_errors.pl` | each setting that raft must refuse, and a peer port that is in use: the log says why, PostgreSQL keeps running, and the node carries on once it is corrected |
 | `002_warnings.pl` | the warnings for settings that have no effect, for a reload that changes a setting read only at the start, and for the default token, each of them once |
 | `003_identity.pl` | a node refuses raft state copied from another member or written in another cluster, and a list that changes its own ID; a list that changes the IDs of others gives a warning |
+| `004_full_store.pl` | a store with 1000 keys refuses one more on every node alike, and has room again after a delete |
 | `010_partition.pl` | an isolated leader and an isolated follower, links cut in one direction only, and a slow network |
 | `011_unknown_outcome.pl` | a leader without its majority stops saying it leads within an election timeout, also with a write outstanding; a write that may still be committed is not reported as failed, and one that was replaced is, at once |
 | `012_quorum_loss.pl` | one node of three left: no write is acknowledged, and the cluster goes on with the second node |
