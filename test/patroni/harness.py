@@ -518,6 +518,8 @@ class Clients:
 
     def stop(self):
         self._stop.set()
+        if not any(t.is_alive() for t in self._threads):
+            return  # also if the cluster never came up and none was started
         deadline = time.monotonic() + 5
         for t in self._threads:
             t.join(max(0, deadline - time.monotonic()))
