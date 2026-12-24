@@ -231,6 +231,7 @@ running server.
 | `031_membership_restart.pl` | membership changes made after the last snapshot survive a restart of all nodes |
 | `032_force_new_cluster.pl` | leadership is not transferred to a learner; `pgraft.force_new_cluster` is refused while a member answers and on a learner, and recovers a voter |
 | `033_status.pl` | message counters, the applied index after a restart, a list of more than 16 members, and the commands waiting in the queue |
+| `034_membership_idle.pl` | a learner, after a change of leader, and a voter join a cluster without writes whose snapshots are older than their addition |
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.

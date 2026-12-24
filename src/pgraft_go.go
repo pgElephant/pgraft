@@ -6405,11 +6405,63 @@ func currentConfState() (raftpb.ConfState, bool) {
 var (
 	snapshotRequestIndex uint64
 	snapshotRequestConf  raftpb.ConfState
+	snapshotRequestTime  time.Time
 )
+
+// snapshotRequestTimeout is how long a member that needs a new snapshot waits
+// for the worker's image before another one is asked for.  Without writes the
+// count of applied entries never tells that a request has failed.
+const snapshotRequestTimeout = 30 * time.Second
+
+// snapshotWanted holds the members that raft had a snapshot for, in the Ready
+// being processed, that does not list them.  Used only by the
+// Ready-processing goroutine.  raft tries again at every heartbeat, so what
+// is not acted on after one Ready comes back with a later one.
+var snapshotWanted []uint64
+
+// inConfState says whether member id is in cs, by the rule raft applies to a
+// snapshot it receives.
+func inConfState(cs raftpb.ConfState, id uint64) bool {
+	// A member of LearnersNext is in VotersOutgoing as well.
+	return slices.Contains(cs.Voters, id) || slices.Contains(cs.Learners, id) ||
+		slices.Contains(cs.VotersOutgoing, id)
+}
+
+// memberSnapshotDue says whether a snapshot is to be taken at applied, however
+// few entries have been applied since the last one, because the stored one
+// does not list one of members.
+func memberSnapshotDue(members []uint64, applied uint64) bool {
+	if len(members) == 0 || applied < replayEnd || applied <= snapshotLastIndex {
+		return false
+	}
+	stored, err := raftStorage.Snapshot()
+	if err != nil {
+		logError("cannot read the raft snapshot: %v", err)
+		return false
+	}
+	current, ok := currentConfState()
+	if !ok {
+		return false
+	}
+	asked := snapshotRequestIndex != 0 &&
+		time.Since(snapshotRequestTime) < snapshotRequestTimeout
+
+	for _, id := range members {
+		// A new snapshot does not help a member that is gone by now.
+		if !inConfState(current, id) || inConfState(stored.Metadata.ConfState, id) {
+			continue
+		}
+		if !asked || !inConfState(snapshotRequestConf, id) {
+			return true
+		}
+	}
+	return false
+}
 
 // maybeCompactLog turns a state machine image the worker produced into a
 // snapshot and compacts the log behind it, and asks for a new image once
-// snapshotThreshold entries have been applied since the last snapshot.
+// snapshotThreshold entries have been applied since the last snapshot, or a
+// member needs a snapshot that lists it.
 //
 // Called only from processReady (the single Ready consumer), so it needs no
 // locking of its own beyond what the storage provides.
@@ -6419,19 +6471,22 @@ func maybeCompactLog() {
 }
 
 // requestSnapshotIfDue asks the worker for an image of the state machine at
-// the current applied index, if a snapshot is due.
+// the current applied index, if a snapshot is due or a member needs one.
 func requestSnapshotIfDue() {
 	applied := atomic.LoadUint64(&appliedIndex)
 
 	threshold := atomic.LoadUint64(&snapshotThreshold)
-	if !snapshotDue(applied, snapshotLastIndex, threshold, replayEnd) {
+	forMember := memberSnapshotDue(snapshotWanted, applied)
+	snapshotWanted = nil
+	if !forMember && !snapshotDue(applied, snapshotLastIndex, threshold, replayEnd) {
 		return
 	}
 
 	// One request at a time.  One the worker has not answered by the time
 	// another snapshotThreshold entries have been applied (it could not
-	// allocate the image, say) is given up on, and a new one made.
-	if snapshotRequestIndex != 0 && applied < snapshotRequestIndex+threshold {
+	// allocate the image, say) is given up on, and a new one made.  So is
+	// one that would not list a member that needs a snapshot.
+	if !forMember && snapshotRequestIndex != 0 && applied < snapshotRequestIndex+threshold {
 		return
 	}
 
@@ -6449,6 +6504,11 @@ func requestSnapshotIfDue() {
 	}
 	snapshotRequestIndex = applied
 	snapshotRequestConf = confState
+	snapshotRequestTime = time.Now()
+	if forMember {
+		logInfo("taking a new snapshot at index %d: the one at index %d does not list "+
+			"a member that needs it", applied, snapshotLastIndex)
+	}
 	debugLog("asked for a state machine image at index %d", applied)
 }
 
@@ -6539,7 +6599,20 @@ func requestReconnect(nodeID uint64) {
 // the snapshot finished or failed; nothing else ends that state short of a
 // leadership change.  ReportUnreachable lets raft drop a follower it cannot
 // reach back to probing instead of streaming appends into the void.
+//
+// The stored snapshot may be older than the change that added the member it
+// is for.  A member ignores a snapshot that does not list it, and would be
+// sent the same one again and again, so such a snapshot is not sent: raft is
+// told that it failed, and a new one is taken.
 func deliverMessage(msg raftpb.Message) {
+	if msg.Type == raftpb.MsgSnap && !inConfState(msg.Snapshot.Metadata.ConfState, msg.To) {
+		debugLog("not sending the snapshot at index %d to node %d, which it does not list",
+			msg.Snapshot.Metadata.Index, msg.To)
+		snapshotWanted = append(snapshotWanted, msg.To)
+		raftNode.ReportSnapshot(msg.To, raft.SnapshotFailure)
+		return
+	}
+
 	err := sendMessage(msg)
 
 	if msg.To == raftConfig.ID {

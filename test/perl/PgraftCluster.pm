@@ -729,10 +729,12 @@ sub wait_caught_up
 
 =pod
 
-=item $cluster->add_learner($n), $cluster->promote($n), $cluster->remove($n)
+=item $cluster->add_learner($n), $cluster->add_voter($n)
+
+=item $cluster->promote($n), $cluster->remove($n)
 
 Change the membership on whichever node leads, trying again until it has
-succeeded, and return true if it did.  All three may be repeated.
+succeeded, and return true if it did.  All of them may be repeated.
 
 =item $cluster->members($n)
 
@@ -749,6 +751,13 @@ sub add_learner
 	my ($self, $n) = @_;
 	return $self->_change_members(
 		"pgraft.add_learner($n, '127.0.0.1', " . $self->peer_port($n) . ")");
+}
+
+sub add_voter
+{
+	my ($self, $n) = @_;
+	return $self->_change_members(
+		"pgraft.add_node($n, '127.0.0.1', " . $self->peer_port($n) . ")");
 }
 
 sub promote
