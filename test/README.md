@@ -133,7 +133,8 @@ control file. It then installs the current control file, runs
 `ALTER EXTENSION pgraft UPDATE`, and requires the result to match a fresh
 install object for object, `pg_dump` output included. In another database
 it stops at 2.0, grants a role access to the store, and requires that grant
-to survive the update and those of `PUBLIC` to go. It runs against the same
+to survive the update and those of `PUBLIC` to go. It does the same from 2.1,
+and requires 2.0 and 2.1 to have the same objects. It runs against the same
 server as the regression tests and briefly replaces `pgraft.control`
 in the extension directory. Set `SUDO=sudo` if that directory is not
 writable.

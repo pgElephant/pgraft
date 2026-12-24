@@ -8,8 +8,10 @@ version.
 
 ## [Unreleased]
 
-Development of pgraft 3.0.  `main` carries extension version 3.0; 2.0 is
+Development of pgraft 3.0.  `main` carries extension version 3.0; 2.x is
 maintained on the `V2_STABLE` branch.
+
+This section lists what differs from 2.1.
 
 ### Added
 
@@ -133,8 +135,7 @@ maintained on the `V2_STABLE` branch.
   be committed; `0` waits without limit. `pgraft.add_node()` and
   `pgraft.remove_node()` waited a fixed 30 seconds before. An error that
   ends the wait, such as a cancel request or a statement timeout, names
-  the client ID to look up in `pgraft.command_status`, which now shows
-  the client ID of membership changes as well (#89).
+  the client ID to look up in `pgraft.command_status` (#89).
 - `pgraft.transfer_leadership(node_id)` hands leadership to the named
   voting member, and `pgraft.transfer_leadership()` to the reachable
   follower whose log is the most up to date. Run on the leader before
@@ -207,7 +208,14 @@ maintained on the `V2_STABLE` branch.
 
 ### Changed
 
-- Reading keys and values needs a grant. In 2.0 every role that could
+- **An upgrade from 2.x needs all nodes stopped at the same time.** Nodes of
+  2.x and 3.0 refuse each other's connections and say so in the log. 2.x
+  passes over raft entries it does not know, so its store would silently
+  fall behind in a mixed cluster. A `pgraft.data_dir` that 3.0 has used
+  cannot go back to 2.x. The operations guide has the procedure (#108).
+- A write made before the first leader has given the cluster its ID waits
+  for that, for at most `pgraft.write_timeout` (#108).
+- Reading keys and values needs a grant. In 2.x every role that could
   connect to the database could read the whole store. `pgraft.kv_get()`,
   `pgraft.kv_exists()` and `pgraft.kv_list_keys()` are no longer granted to
   `PUBLIC`, on a new installation and after the update, and neither are the
@@ -258,24 +266,19 @@ maintained on the `V2_STABLE` branch.
 
 - `"clusterID"` in `pgraft.cluster_info` is an ID of the cluster's own, a
   random number that the first leader gives it and that every member
-  reports. It was the value of `pgraft.initial_cluster_token`. The new
+  reports. It was the value of `pgraft.initial_cluster_token`, and is
+  `(hidden)` in 2.1. The new
   function `pgraft.get_cluster_id()` returns it as a `bigint`.
 - `pgraft.initial_cluster_token` can be read only by superusers and roles
-  with the privileges of `pg_read_all_settings`, and pgraft no longer
-  writes it to the server log. The token is what the members authenticate
-  each other with, and any role could read it, so set a new one; the
-  operations guide describes how. `pgraft.cluster_info` fails for
-  ordinary roles until `ALTER EXTENSION pgraft UPDATE` has been run.
+  with the privileges of `pg_read_all_settings`; 2.1 shows `(hidden)` to
+  everyone. `pgraft.cluster_info` fails for ordinary roles until
+  `ALTER EXTENSION pgraft UPDATE` has been run.
 - `pgraft.initial_cluster_token` has no default and must be set. Raft does
-  not start without a token, nor with `etcd-cluster`, the default up to
-  2.0, which everyone knows; the server log says why, and PostgreSQL
-  itself runs. The notes on 2.0 below say that the token is required
-  there, but 2.0 refuses only an empty one, and a cluster that does not
-  set it runs with the default. Such a cluster is open to anyone who can
-  reach a peer port, and has to change its token before the upgrade to
-  3.0; the operations guide has the procedure, which goes node by node.
-- `scripts/pgraft_cluster.py` gives each cluster it creates a random
-  token, and writes the files that hold it readable by their owner only.
+  not start without a token, nor with `etcd-cluster`, the default of 2.x,
+  for which 2.1 only logs a warning; the server log says why, and
+  PostgreSQL itself runs. A cluster that uses it has to change its token
+  before the upgrade to 3.0; the operations guide has the procedure,
+  which goes node by node.
 
 ### Removed
 
@@ -333,6 +336,68 @@ maintained on the `V2_STABLE` branch.
 
 ### Fixed
 
+- A node upgraded from 2.x keeps its key/value store. 3.0 could not read
+  `kv_store.dat` and raft snapshots of 2.x: without a snapshot it replayed
+  the log, and with one it never got its data back. Both are now read and
+  converted. 2.x had no revisions, so the first 3.0 leader gives all keys
+  one common revision with a raft entry, and every member has the same
+  revisions, whatever it read its store from. Each logs the revision, the
+  number of keys and a checksum, to compare. Raft entries of 2.x are
+  applied with the limits of 2.x (#108).
+- `pgraft.get_nodes()` lists up to 64 members; it stopped at 16. A new
+  learner is listed as a learner from the start, and
+  `pgraft.command_status` shows the node and the client ID of leadership
+  transfers (#101).
+- `pgraft.add_node()` and `pgraft.add_learner()` refuse an address that is
+  neither a host name nor an IP address, such as one with a URL scheme or
+  a port (#101).
+- `pgraft.election_timeout`, `pgraft.heartbeat_interval` and
+  `pgraft.snapshot_count` take effect on a reload. They could be changed
+  with a reload before, but were read only when the worker started. The
+  worker gives the running raft node the new values and logs each
+  change. For a new election timeout or heartbeat interval the raft node
+  is replaced inside the worker by one with the same term, vote, log and
+  membership; a leader hands leadership to a follower first, and the new
+  node grants no vote before the old election timeout has passed (#83).
+- `pgraft.tick_interval` sets the length of a raft tick, which was fixed
+  at 100 ms. It can be changed with a reload. The election timeout and
+  the heartbeat interval must be multiples of it, and the election
+  timeout at least ten times the heartbeat interval. Raft does not start
+  with settings that break either rule, and a reload that brings such
+  settings is refused with a warning and leaves the values in force
+  unchanged. The values used to be rounded down to whole ticks, with a
+  warning below five times (#83).
+- `pgraft.worker_restart_delay` sets how long PostgreSQL waits before it
+  restarts the background worker after a failure. The default is 5
+  seconds; it was fixed at 60 (#83).
+
+## [2.1] - 2026-12-24
+
+Security and correctness release. The SQL objects are the same as in 2.0.
+Install the new files, restart each server, and run
+`ALTER EXTENSION pgraft UPDATE` in each database.
+
+### Security
+
+- `pgraft.initial_cluster_token` is no longer shown. It is what the
+  members authenticate each other with, and any role could read it with
+  `SHOW`, in `pg_settings` and as `"clusterID"` in `pgraft.cluster_info`;
+  all three now say `(hidden)`, and the token is no longer written to the
+  server log. This takes effect with the new library and a restart of
+  the server. **Set a new token** with the same restart or afterwards,
+  because the old one may be known; the operations guide describes how.
+- A node whose `pgraft.initial_cluster_token` is the default,
+  `etcd-cluster`, logs a warning at every start. The notes on 2.0 below
+  say that the token is required, but only an empty one is refused, and
+  a cluster that does not set it runs with the default. Everyone knows
+  it, so such a cluster is open to anyone who can reach a peer port.
+  Change it as the operations guide describes; 3.0 does not start raft
+  with it.
+- `scripts/pgraft_cluster.py` gives each cluster it creates a random
+  token, and writes the files that hold it readable by their owner only.
+
+### Fixed
+
 - A node that was cut off as leader with a write outstanding, and leads
   again soon after, takes new writes at once. It went on waiting for the
   old write, which another leader had replaced in the meantime, for up to
@@ -347,23 +412,28 @@ maintained on the `V2_STABLE` branch.
   The leader now takes a new snapshot for such a member at once, whether
   or not anything is written (#107).
 - Status functions report what they are documented to report (#101):
-    - `pgraft.get_nodes()` lists up to 64 members; it stopped at 16.
-    - A member is listed once after `pgraft.add_node()` is repeated, and a
-      new learner is listed as a learner from the start.
+    - A member is listed once by `pgraft.get_nodes()` after
+      `pgraft.add_node()` is repeated.
     - `messages_processed`, `heartbeats_sent` and `elections_triggered` of
       `pgraft.get_cluster_status()` are counted; they were always 0.
     - `pgraft.get_applied_index()` is right after a restart; it was 0
       until the next write.
     - `pgraft.get_queue_status()` lists the commands that are waiting. It
-      listed processed ones.
-    - `pgraft.command_status` shows the node and the client ID of
-      leadership transfers.
-- `pgraft.add_node()` and `pgraft.add_learner()` refuse an address that is
-  neither a host name nor an IP address, such as one with a URL scheme or
-  a port. IPv6 addresses work there, in `pgraft.initial_cluster` and in
-  `pgraft.listen_peer_urls`, where they are written in brackets (#101).
+      listed processed ones, and could show the data of an earlier log
+      command with a later command of another kind.
+- `pgraft.log_append()`, `pgraft.log_commit()` and `pgraft.log_apply()` no
+  longer cut terms and indexes to 32 bits (#101).
+- IPv6 addresses work in `pgraft.add_node()`, `pgraft.initial_cluster` and
+  `pgraft.listen_peer_urls`; in the settings they are written in brackets
+  (#101).
+- The documentation says that every role can read all keys and values
+  unless `USAGE` on the `pgraft` schema is revoked from `PUBLIC`. It said
+  that other roles had no access to the schema. It also no longer
+  recommends `pgraft.log_get_stats()` and
+  `pgraft.log_get_replication_status()`, which describe a separate log, for
+  watching raft replication (#101).
 - `pgraft.remove_node()` refuses to remove the only voting member of the
-  cluster, with an error, whether or not there are learners. The
+  cluster with an error. The
   removal used to be committed, and applying it stopped the background
   worker, then and at every later start. A node whose raft log already
   holds such a removal starts again: it passes over the entry with a
@@ -386,52 +456,46 @@ maintained on the `V2_STABLE` branch.
   incomplete record, which nothing valid follows, is still cut off (#103).
 - A write returns `false` only if it cannot take effect any more. When the
   leader lost the majority while a write waited, `pgraft.kv_put()` and
-  `pgraft.kv_delete()` returned `false`, and conditional writes and
-  transactions failed, after ten seconds, although the write could still be
-  committed. With a longer `pgraft.write_timeout` they now go on waiting and
-  then return `NULL`. A leader that is cut off also stops reporting itself as
-  leader within about one election timeout while a write waits; it used to
-  do so only after the wait (#102).
+  `pgraft.kv_delete()` could return `false` although the write could still
+  be committed; they now return `NULL`, as for any outcome that is not
+  known. A leader that is cut off also stops reporting itself as leader
+  within about one election timeout while a write waits; it used to do so
+  only after the wait (#102).
 - A node that has stopped being the leader no longer passes on writes it
   still receives from other members. The new leader refused them and
   closed the connection between the two nodes (#99).
+- A key/value entry that could not be saved to disk is saved when the
+  worker retries it. The retry skipped the entry as already applied, so
+  the store file stayed behind until the next write, and the client that
+  made the write waited until its timeout (#98).
 - A node that restarts keeps a membership change made since its last
   raft snapshot. If a key/value write had followed the change, the node
   came back with the membership of the snapshot, counted majorities by
   it, and could store it in its next snapshot. Such a change is now
   applied again at startup (#97).
 - A node that catches up from a raft snapshot takes over the membership
-  the snapshot carries, learners included. It kept the membership it had
-  before, so a member removed in the meantime was still listed and
-  connected to, and one added was missing. A member added that way gets
-  the address `pgraft.initial_cluster` gives it on that node (#95).
+  the snapshot carries. It kept the membership it had before, so a member
+  removed in the meantime was still listed and connected to, and one added
+  was missing. A member added that way gets the address
+  `pgraft.initial_cluster` gives it on that node (#95).
+- `pgraft.command_status` shows the client ID of `add_node` and
+  `remove_node` commands, so a membership change can be looked up by the
+  ID that its timeout warning names. The column was filled for key/value
+  commands only (#96).
 - A node refuses to start when the raft state in `pgraft.data_dir`
   belongs to another member or another cluster, as it does after the
-  directory is copied from another node or after the member's name or ID
-  is changed. The data directory records its owner in
+  directory is copied from another node or after `pgraft.initial_cluster`
+  is reordered. The data directory records its owner in
   `pgraft_identity.json`; state from an earlier release is accepted and
   stamped (#88, #78).
 - A member that `pgraft.initial_cluster` places under a different ID than
   the stored membership is reported with a warning (#78).
-- `pgraft.election_timeout`, `pgraft.heartbeat_interval` and
-  `pgraft.snapshot_count` take effect on a reload. They could be changed
-  with a reload before, but were read only when the worker started. The
-  worker gives the running raft node the new values and logs each
-  change. For a new election timeout or heartbeat interval the raft node
-  is replaced inside the worker by one with the same term, vote, log and
-  membership; a leader hands leadership to a follower first, and the new
-  node grants no vote before the old election timeout has passed (#83).
-- `pgraft.tick_interval` sets the length of a raft tick, which was fixed
-  at 100 ms. It can be changed with a reload. The election timeout and
-  the heartbeat interval must be multiples of it, and the election
-  timeout at least ten times the heartbeat interval. Raft does not start
-  with settings that break either rule, and a reload that brings such
-  settings is refused with a warning and leaves the values in force
-  unchanged. The values used to be rounded down to whole ticks, with a
-  warning below five times (#83).
-- `pgraft.worker_restart_delay` sets how long PostgreSQL waits before it
-  restarts the background worker after a failure. The default is 5
-  seconds; it was fixed at 60 (#83).
+- The worker warns when a reload changes `pgraft.election_timeout`,
+  `pgraft.heartbeat_interval` or `pgraft.snapshot_count`, which take
+  effect only after a restart (#83).
+- The worker warns at startup about every setting that is accepted but
+  not used, TLS settings included, when it is set to anything but its
+  default (#84).
 
 ## [2.0] - 2026-12-18
 

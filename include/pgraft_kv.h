@@ -729,7 +729,10 @@ void		pgraft_kv_check_local_write_allowed(const char *funcname);
  */
 int			pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, int64_t lease_id, const char *client_id);
 
-/* Raise the ERROR for a write on this node unless it is the leader. */
+/*
+ * Raise the ERROR for a write on this node unless it is the leader.  Waits, for
+ * at most pgraft.write_timeout, for the cluster to have its ID.
+ */
 void		pgraft_kv_check_leader(void);
 
 /*
@@ -873,9 +876,21 @@ int			pgraft_kv_advance_applied_index(int64_t log_index);
  * makes it up when the cluster has none and passes it on as a raft entry,
  * and it is part of kv_store.dat and of snapshots.  Every node takes the ID
  * of the last such entry, at log_index, so all of them end up with the same.
+ *
+ * The first such entry also ends the part of the raft log that 2.x may have
+ * written.  No write of this release is proposed before it, so a store
+ * without an ID applies puts and deletes with the limits of 2.x, as every
+ * node did that applied them before its upgrade, and nothing else (see
+ * pgraft_kv_v1.h).  At that entry all nodes therefore have the same keys and
+ * values, whether they read them from a store or a snapshot of 2.x, taken at
+ * whatever index, or from the log.  Their revisions differ, because 2.x had
+ * none and each node has counted only what it replayed.  With settle set,
+ * which the leader decides and the entry says, every node sets them anew at
+ * that entry, from log_index alone.
  */
 int64_t		pgraft_kv_get_cluster_id(void);
-int			pgraft_kv_set_cluster_id(int64_t cluster_id, int64_t log_index);
+int			pgraft_kv_set_cluster_id(int64_t cluster_id, bool settle,
+									 int64_t log_index);
 
 /*
  * Raft snapshots of the store.  The image has the same layout as

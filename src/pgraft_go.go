@@ -142,6 +142,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -5975,10 +5976,21 @@ func refusePeer(conn net.Conn, notice []byte) {
 // replayed, and the dialer also checks that it reached the node it meant to.
 // Once a connection is authenticated, every message on it must come from
 // the authenticated peer and be addressed to this node.
+//
+// The magic is followed by a version, which is that of everything the nodes
+// share: the messages, the raft entries and the snapshots.  Releases 2.x have
+// version 1.  They would drop the entries they do not know and could not load
+// a snapshot of this release, so their stores would silently fall behind.
+// Neither side therefore accepts the other.  To raft that is a node that
+// cannot be reached, which costs availability at worst.
 const (
-	peerMagic     = "PGRF"
-	peerProtoVer  = 1
-	peerNonceSize = 16
+	peerMagic      = "PGRF"
+	peerProtoVer   = 2
+	peerProtoVer2x = 1
+	peerNonceSize  = 16
+
+	peerUpgradeHint = "it cannot be in one cluster with this release. " +
+		"Stop it, install this release there and start it again"
 )
 
 var (
@@ -6028,7 +6040,11 @@ func dialHandshake(conn net.Conn, peer uint64) error {
 	}
 
 	reply := make([]byte, peerNonceSize+sha256.Size)
-	if _, err := io.ReadFull(conn, reply); err != nil {
+	if n, err := io.ReadFull(conn, reply); err != nil {
+		if n == 0 && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)) {
+			return fmt.Errorf("node %d closed the connection during the handshake; "+
+				"its log says why. If it runs pgraft 2.x, %s", peer, peerUpgradeHint)
+		}
 		return err
 	}
 	if string(reply[:len(peerTLSRequired)]) == peerTLSRequired {
@@ -6058,10 +6074,17 @@ func acceptHandshake(conn net.Conn) (uint64, error) {
 		return 0, errors.New("the peer started a TLS handshake, but this node does not use TLS " +
 			"(pgraft.cert_file and pgraft.key_file are not set here)")
 	}
-	if string(hello[:len(peerMagic)]) != peerMagic || hello[len(peerMagic)] != peerProtoVer {
-		return 0, errors.New("not a pgraft peer, or an incompatible version")
+	if string(hello[:len(peerMagic)]) != peerMagic {
+		return 0, errors.New("not a pgraft peer")
 	}
 	peer := binary.BigEndian.Uint64(hello[len(peerMagic)+1:])
+	switch version := hello[len(peerMagic)]; {
+	case version == peerProtoVer2x:
+		return 0, fmt.Errorf("the peer, which says it is node %d, runs pgraft 2.x: %s", peer, peerUpgradeHint)
+	case version != peerProtoVer:
+		return 0, fmt.Errorf("the peer, which says it is node %d, speaks version %d of the peer protocol "+
+			"and this node version %d: run the same release of pgraft on every node", peer, version, peerProtoVer)
+	}
 	theirNonce := hello[len(peerMagic)+1+8:]
 	if peer == 0 || peer == self {
 		return 0, fmt.Errorf("invalid node ID %d", peer)

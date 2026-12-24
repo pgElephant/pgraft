@@ -18,6 +18,7 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
+#include "storage/latch.h"
 #include "../include/pgraft_go.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -28,6 +29,7 @@
 #include "mb/pg_wchar.h"
 
 #include "../include/pgraft_kv.h"
+#include "../include/pgraft_kv_v1.h"
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_json.h"
 
@@ -79,6 +81,9 @@ static dsa_area *kv_area = NULL;
 #define PGRAFT_KV_SAVE_MIN_MS		1000
 #define PGRAFT_KV_SAVE_FACTOR		20
 #define PGRAFT_KV_SAVE_RETRY_MS		5000
+
+/* How often a write looks for the cluster ID it has to wait for */
+#define PGRAFT_KV_ID_POLL_MS		10
 
 /* Smallest index array, in entries */
 #define PGRAFT_KV_INDEX_MIN			1024
@@ -1188,11 +1193,52 @@ pgraft_kv_get_cluster_id(void)
 }
 
 /*
- * Take over the cluster ID that the raft entry at log_index carries.
+ * Give a store that comes from 2.x its revisions: it becomes what one write
+ * of all its keys, at log_index, would have made.  The result depends only on
+ * the keys and values and on log_index.  Caller holds the store lock
+ * exclusively.  Nothing here can fail.
+ *
+ * Revisions given out so far started at 1 and grew by at most one with each
+ * entry before log_index, so the new one is beyond them.  A client that has
+ * seen one of them is told that it is compacted.
+ */
+static void
+pgraft_kv_settle_locked(pgraft_kv_store_t *store, int64_t log_index)
+{
+	pg_crc32c	crc;
+	int64_t		i;
+
+	INIT_CRC32C(crc);
+	for (i = 0; i < store->num_entries; i++)
+	{
+		pgraft_kv_entry_t *entry = pgraft_kv_entry_at(pgraft_kv_index(store)[i]);
+
+		entry->version = 1;
+		entry->create_revision = log_index;
+		entry->mod_revision = log_index;
+		entry->log_index = log_index;
+		COMP_CRC32C(crc, entry->data,
+					(size_t) entry->key_len + entry->value_len + 2);
+	}
+	FIN_CRC32C(crc);
+
+	pgraft_kv_history_clear(&store->history);
+	pgraft_kv_set_revision_locked(store, log_index);
+	store->history.compact_revision = log_index + 1;
+
+	ereport(LOG,
+			(errmsg("pgraft: the key/value store of the earlier release has been taken over at revision " INT64_FORMAT ": " INT64_FORMAT " keys, checksum %08X",
+					log_index, store->num_entries, crc),
+			 errdetail("Every member that applies this raft entry logs the same revision, number of keys and checksum.")));
+}
+
+/*
+ * Take over the cluster ID that the raft entry at log_index carries, and with
+ * settle set, if this is the first one, give the store its revisions.
  * Returns PGRAFT_KV_OK, or PGRAFT_KV_REJECTED for a value that is not an ID.
  */
 int
-pgraft_kv_set_cluster_id(int64_t cluster_id, int64_t log_index)
+pgraft_kv_set_cluster_id(int64_t cluster_id, bool settle, int64_t log_index)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 
@@ -1202,9 +1248,12 @@ pgraft_kv_set_cluster_id(int64_t cluster_id, int64_t log_index)
 	(void) pgraft_kv_attach();
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	if (settle && pg_atomic_read_u64(&store->cluster_id) == 0)
+		pgraft_kv_settle_locked(store, log_index);
 	pg_atomic_write_u64(&store->cluster_id, (uint64) cluster_id);
 	pgraft_kv_advance_applied_locked(store, log_index);
 	LWLockRelease(store->lock);
+	ConditionVariableBroadcast(&store->revision_cv);
 
 	return PGRAFT_KV_OK;
 }
@@ -3130,6 +3179,100 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 }
 
 /*
+ * Bring an image into the current layout.  One that is in it already, or in
+ * none that is known, is left alone; pgraft_kv_parse_image() checks it.  One
+ * from 2.x is checked and built anew, and *image and *len are set to the new
+ * one, which is also returned in *converted for the caller to free().
+ *
+ * The converted store has no history and is at the first revision, with all
+ * its keys.  That lasts until the leader's first entry; see
+ * pgraft_kv_set_cluster_id().
+ */
+static int
+pgraft_kv_convert_image(const char **image, size_t *len, char **converted,
+						const char *what)
+{
+	pgraft_kv_v1_header old;
+	pgraft_kv_v1_entry *entries;
+	pgraft_kv_file_header hdr;
+	size_t		body_len;
+	char	   *buf;
+	char	   *p;
+	int			n;
+	int			i;
+	int			rc;
+	pg_crc32c	crc;
+
+	*converted = NULL;
+	if (!pgraft_kv_v1_is_image(*image, *len, PGRAFT_KV_FILE_MAGIC))
+		return PGRAFT_KV_OK;
+
+	rc = pgraft_kv_v1_parse(*image, *len, what, &old, &entries, &n);
+	if (rc != PGRAFT_KV_OK)
+		return rc;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic = PGRAFT_KV_FILE_MAGIC;
+	hdr.version = PGRAFT_KV_FILE_VERSION;
+	hdr.header_size = sizeof(pgraft_kv_file_header);
+	hdr.entry_header_size = sizeof(pgraft_kv_file_entry);
+	hdr.num_entries = n;
+	for (i = 0; i < n; i++)
+		hdr.total_bytes += PGRAFT_KV_ENTRY_BYTES(strlen(entries[i].key),
+												 strlen(entries[i].value));
+	/* 2.x counted reads among the operations. */
+	hdr.total_operations = old.total_operations - old.gets;
+	hdr.last_applied_index = old.last_applied_index;
+	hdr.puts = old.puts;
+	hdr.deletes = old.deletes;
+	hdr.gets = old.gets;
+	hdr.revision = PGRAFT_KV_FIRST_REVISION;
+
+	body_len = sizeof(hdr) + (size_t) hdr.total_bytes;
+	buf = malloc(body_len + sizeof(crc));
+	if (buf == NULL)
+	{
+		free(entries);
+		return PGRAFT_KV_NO_MEMORY;
+	}
+
+	memcpy(buf, &hdr, sizeof(hdr));
+	p = buf + sizeof(hdr);
+	for (i = 0; i < n; i++)
+	{
+		pgraft_kv_file_entry fe;
+
+		memset(&fe, 0, sizeof(fe));
+		fe.version = entries[i].version;
+		fe.created_at = entries[i].created_at;
+		fe.updated_at = entries[i].updated_at;
+		fe.log_index = entries[i].log_index;
+		fe.create_revision = PGRAFT_KV_FIRST_REVISION;
+		fe.mod_revision = PGRAFT_KV_FIRST_REVISION;
+		fe.key_len = (uint32) strlen(entries[i].key);
+		fe.value_len = (uint32) strlen(entries[i].value);
+		memcpy(p, &fe, sizeof(fe));
+		p += sizeof(fe);
+		memcpy(p, entries[i].key, fe.key_len);
+		p += fe.key_len;
+		memcpy(p, entries[i].value, fe.value_len);
+		p += fe.value_len;
+	}
+	free(entries);
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, buf, body_len);
+	FIN_CRC32C(crc);
+	memcpy(p, &crc, sizeof(crc));
+
+	elog(LOG, "pgraft_kv: %s was written by pgraft 2.x; converted %d entries",
+		 what, n);
+	*image = *converted = buf;
+	*len = body_len + sizeof(crc);
+	return PGRAFT_KV_OK;
+}
+
+/*
  * Check an image of the store from end to end and return its header in *hdr.
  * On failure, a WARNING naming "what" is emitted and false returned.
  *
@@ -3503,6 +3646,8 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 	int64_t		capacity;
 	pgraft_kv_lease_table_t leases;
 	char	   *image;
+	const char *current;
+	char	   *converted;
 	char		what[MAXPGPATH + 2];
 	size_t		nread = 0;
 	int			fd;
@@ -3561,15 +3706,17 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 	}
 
 	snprintf(what, sizeof(what), "\"%s\"", path);
-	if (!pgraft_kv_parse_image(image, nread, what, &hdr))
-	{
-		free(image);
-		return PGRAFT_KV_REJECTED;
-	}
+	current = image;
+	rc = pgraft_kv_convert_image(&current, &nread, &converted, what);
+	if (rc == PGRAFT_KV_OK &&
+		!pgraft_kv_parse_image(current, nread, what, &hdr))
+		rc = PGRAFT_KV_REJECTED;
 
-	rc = pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity, &leases);
 	if (rc == PGRAFT_KV_OK)
-		pgraft_kv_build_history(image, &hdr, index_dp, &history);
+		rc = pgraft_kv_build_from_image(current, &hdr, &index_dp, &capacity, &leases);
+	if (rc == PGRAFT_KV_OK)
+		pgraft_kv_build_history(current, &hdr, index_dp, &history);
+	free(converted);
 	free(image);
 	if (rc != PGRAFT_KV_OK)
 		return rc;
@@ -3645,7 +3792,9 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 	int64_t		capacity;
 	pgraft_kv_lease_table_t leases;
 	char		what[64];
+	char	   *converted;
 	int64_t		current;
+	int			rc;
 
 	if (!store || !image)
 		return PGRAFT_KV_REJECTED;
@@ -3653,11 +3802,18 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 	(void) pgraft_kv_attach();
 
 	snprintf(what, sizeof(what), "raft snapshot at index " INT64_FORMAT, log_index);
+	rc = pgraft_kv_convert_image(&image, &len, &converted, what);
+	if (rc != PGRAFT_KV_OK)
+		return rc;
 	if (!pgraft_kv_parse_image(image, len, what, &hdr))
+	{
+		free(converted);
 		return PGRAFT_KV_REJECTED;
+	}
 
 	if (hdr.last_applied_index != log_index)
 	{
+		free(converted);
 		elog(WARNING, "pgraft_kv: %s records applied index " INT64_FORMAT,
 			 what, (int64) hdr.last_applied_index);
 		return PGRAFT_KV_REJECTED;
@@ -3665,6 +3821,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 
 	if (pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity, &leases) != PGRAFT_KV_OK)
 	{
+		free(converted);
 		ereport(WARNING,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("pgraft_kv: out of shared memory restoring %s (" INT64_FORMAT " entries, " INT64_FORMAT " bytes)",
@@ -3673,6 +3830,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 		return PGRAFT_KV_NO_MEMORY;
 	}
 	pgraft_kv_build_history(image, &hdr, index_dp, &history);
+	free(converted);
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 	current = store->last_applied_index;
@@ -3779,11 +3937,14 @@ pgraft_kv_reset(void)
 	store->total_bytes = 0;
 	store->total_operations = 0;
 	store->last_applied_index = 0;
+
 	/*
 	 * Back to the start, so that replaying the log gives the same revisions.
-	 * The cluster ID stays: the node is still in the same cluster.
+	 * That includes the cluster ID, whose first entry can set them; it comes
+	 * back with the log or the snapshot.
 	 */
 	store->revision = PGRAFT_KV_FIRST_REVISION;
+	pg_atomic_write_u64(&store->cluster_id, 0);
 	store->puts = 0;
 	store->deletes = 0;
 	pg_atomic_write_u64(&store->gets, 0);
@@ -3862,8 +4023,8 @@ pgraft_kv_txn_growth_locked(pgraft_kv_store_t *store, const pgraft_kv_txn_t *txn
  * comparing node_id with leader_id directly treated a node whose raft had not
  * started (both -1) as the leader.
  */
-void
-pgraft_kv_check_leader(void)
+static void
+pgraft_kv_require_leader(void)
 {
 	if (!pgraft_core_is_leader())
 	{
@@ -3906,6 +4067,39 @@ pgraft_kv_txn_has_room(const pgraft_kv_txn_t *txn)
 	LWLockRelease(store->lock);
 
 	return growth <= 0 || total + growth <= pgraft_kv_quota();
+}
+
+/*
+ * Raise an error unless this node is the leader and the cluster has its ID.
+ *
+ * The entry with the ID comes before every write; see
+ * pgraft_kv_set_cluster_id().  The first leader of a cluster, a new one or
+ * one upgraded from 2.x, proposes it as soon as it leads, so wait for it.
+ */
+void
+pgraft_kv_check_leader(void)
+{
+	TimestampTz deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+													   pgraft_write_timeout);
+
+	pgraft_kv_require_leader();
+	while (pgraft_kv_get_cluster_id() == 0)
+	{
+		if (pgraft_write_timeout > 0 && GetCurrentTimestamp() >= deadline)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("pgraft_kv: the cluster does not accept writes yet"),
+					 errdetail("The first entry of the leader, which gives the cluster its ID, has not been committed within %d ms (pgraft.write_timeout). The write was not made.",
+							   pgraft_write_timeout),
+					 errhint("Check that a majority of the members runs, all of them with the same release of pgraft.")));
+
+		CHECK_FOR_INTERRUPTS();
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 PGRAFT_KV_ID_POLL_MS, pgraft_wait_event_kv_apply());
+		ResetLatch(MyLatch);
+		pgraft_kv_require_leader();
+	}
 }
 
 /*

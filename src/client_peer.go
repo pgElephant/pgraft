@@ -304,8 +304,9 @@ func (d *memberDirectory) lacking(conf raftpb.ConfState, self uint64) []uint64 {
 var refusedForMembers logLimiter
 
 // checkMembersSupport refuses a client's write while some member could not
-// apply it.  A build from before the client port skips such an entry, and its
-// store would no longer be the same as the others'.
+// apply it.  A member that skips an entry no longer has the same store as the
+// others.  Releases 2.x would, but the peer handshake keeps them out; this is
+// for members that connect and lack a kind of entry added since.
 func checkMembersSupport(d *memberDirectory, conf raftpb.ConfState, self uint64) error {
 	ids := d.lacking(conf, self)
 	if len(ids) == 0 {

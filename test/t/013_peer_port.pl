@@ -48,7 +48,7 @@ ok($cluster->wait_logged($leader, qr/rejecting peer connection/, $position),
 $position = $cluster->log_position($leader);
 my ($member) = $cluster->others($leader);
 my $impostor = connect_to_leader();
-syswrite $impostor, pack('a4 C Q>', 'PGRF', 1, $member) . 'n' x 16;
+syswrite $impostor, pack('a4 C Q>', 'PGRF', 2, $member) . 'n' x 16;
 syswrite $impostor, 'm' x 64;
 ok(closed_by_node($impostor), 'a client without the cluster token is turned away');
 ok($cluster->wait_logged($leader, qr/rejecting peer connection/, $position),

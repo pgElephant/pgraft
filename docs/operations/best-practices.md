@@ -192,26 +192,58 @@ a path inside the data directory has to have that directory moved while
 its server is stopped for the upgrade; see
 [Behaviour and Limits](limits.md#raft-state-and-pgraftdata_dir).
 
-**Rolling upgrade procedure:**
+**Upgrading from 2.x to 3.0**
 
-1. **Upgrade followers first:**
+All nodes have to be stopped at the same time. A node of 2.x and a node of
+3.0 refuse each other's connections, because 2.x would drop the raft
+entries it does not know and its key/value store would silently fall
+behind. PostgreSQL itself, and streaming replication, do not depend on
+this; only pgraft is without a leader in the meantime.
+
+1. Check the token and `pgraft.data_dir` as above, and that every node
+   reports the same leader.
+2. Stop PostgreSQL on every node:
 ```bash
-# On follower node:
-pg_ctl stop -D /data/node2
-# Install new pgraft version
-make clean && make && make install
-pg_ctl start -D /data/node2
+pg_ctl stop -D /data/node1    # and on every other node
+```
+3. Back up `pgraft.data_dir` of every node. The backups are the only way
+   back to 2.x.
+4. Install 3.0 on every node, and remove the settings that 3.0 no longer has.
+   Leave `pgraft.data_dir` as it is, or move it as a whole.
+5. Start PostgreSQL on every node:
+```bash
+pg_ctl start -D /data/node1   # and on every other node
+```
+6. When `pgraft.get_leader()` returns a leader, run
+   `ALTER EXTENSION pgraft UPDATE` in each database, on the server that
+   accepts writes.
+7. Compare the nodes. Each one that took over its own data logs a line like
+   this, and the revision, the number of keys and the checksum have to be the
+   same:
+```
+pgraft: the key/value store of the earlier release has been taken over at revision 5217: 340 keys, checksum 5D0C41E2
 ```
 
-2. **Then upgrade leader:**
-```bash
-# On leader, wait for followers to be healthy
-# Then hand leadership over and upgrade the old leader last
-psql -c "SELECT pgraft.transfer_leadership();"
-pg_ctl stop -D /data/node1
-# Install new version
-pg_ctl start -D /data/node1
-```
+A different checksum means that the stores already differed under 2.x. The
+upgrade does not repair that. Stop the server of the node that is wrong,
+remove it from the cluster and add it again with an empty `pgraft.data_dir`.
+
+3.0 reads what 2.x left: `kv_store.dat`, the raft snapshot and the raft log.
+A node whose `kv_store.dat` is missing or damaged says so in the log and
+rebuilds its store from the snapshot and the log. 2.x had no revisions, so
+all keys start with the one revision in that log line, as if a single
+write had made them, and the history starts after it. Writes wait until
+the leader has done this, which takes a moment after the first election.
+
+If the nodes are upgraded one after the other all the same, no
+acknowledged write is lost, but the cluster has no leader while neither
+release has a majority. Once 3.0 has it, the nodes of 2.x stay cut off
+until they are upgraded too. Both sides log that they refuse each other.
+
+**Do not go back to 2.x** on a `pgraft.data_dir` that 3.0 has used. 2.x cannot
+read what 3.0 writes, and passes over raft entries it does not know. To
+go back, stop all nodes, restore the backup of step 3 on every one of them,
+and start them with 2.x. What was written since is lost.
 
 ## Monitoring
 

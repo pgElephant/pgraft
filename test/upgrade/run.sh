@@ -3,8 +3,8 @@
 # Upgrade test: install pgraft 1.0 the way a 1.0 package did, upgrade it with
 # ALTER EXTENSION UPDATE, and require the result to match a fresh install of
 # the current version object for object.  A grant that an administrator made
-# on 2.0 has to survive the update, while what 2.0 granted to PUBLIC on keys
-# and values has to go.
+# on 2.0 or 2.1 has to survive the update, while what these granted to PUBLIC
+# on keys and values has to go.
 #
 # Needs a running server with pgraft in shared_preload_libraries, reachable
 # through the usual PGHOST/PGPORT/PGUSER variables, and the current version
@@ -30,7 +30,7 @@ cp "$EXTDIR/pgraft.control" "$work/pgraft.control"
 restore() { $SUDO cp "$work/pgraft.control" "$EXTDIR/pgraft.control"; rm -rf "$work"; }
 trap restore EXIT
 
-for db in pgraft_upgrade pgraft_fresh pgraft_grants; do
+for db in pgraft_upgrade pgraft_fresh pgraft_grants pgraft_grants21; do
     psql -d postgres -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db"
 done
 
@@ -40,7 +40,7 @@ done
 # after installation.
 $SUDO cp "$here/pgraft-1.0.control" "$EXTDIR/pgraft.control"
 $SUDO cp "$top/pgraft--1.0.sql" "$EXTDIR/pgraft--1.0.sql"
-for db in pgraft_upgrade pgraft_grants; do
+for db in pgraft_upgrade pgraft_grants pgraft_grants21; do
     psql -d "$db" -c "SET check_function_bodies = off" \
          -c "CREATE EXTENSION pgraft VERSION '1.0'"
 done
@@ -67,11 +67,11 @@ if ! diff -u "$work/pgraft_fresh.dump" "$work/pgraft_upgrade.dump"; then
     status=1
 fi
 
-# may_read ROLE: whether it can execute kv_get(), kv_list_keys() and
+# may_read DATABASE ROLE: whether it can execute kv_get(), kv_list_keys() and
 # kv_exists().
 may_read() {
-    psql -d pgraft_grants -At -c "
-        SELECT string_agg(has_function_privilege('$1', f, 'EXECUTE')::text, ' ' ORDER BY n)
+    psql -d "$1" -At -c "
+        SELECT string_agg(has_function_privilege('$2', f, 'EXECUTE')::text, ' ' ORDER BY n)
           FROM unnest('{pgraft.kv_get(text),pgraft.kv_list_keys(),pgraft.kv_exists(text)}'::text[])
                WITH ORDINALITY AS u(f, n)"
 }
@@ -83,16 +83,31 @@ expect() {
 }
 psql -d postgres -c "DROP ROLE IF EXISTS pgraft_upgrade_reader" \
      -c "CREATE ROLE pgraft_upgrade_reader"
-psql -d pgraft_grants -c "ALTER EXTENSION pgraft UPDATE TO '2.0'" \
-     -c "GRANT EXECUTE ON FUNCTION pgraft.kv_get(text), pgraft.kv_list_keys()
+# One database is updated from 2.0 and the other from 2.1.
+for db in pgraft_grants pgraft_grants21; do
+    psql -d "$db" -c "ALTER EXTENSION pgraft UPDATE TO '2.0'"
+    psql -d "$db" -At -f "$here/objects.sql" > "$work/2.0.txt"
+    from=2.0
+    if [ "$db" = pgraft_grants21 ]; then
+        from=2.1
+        psql -d "$db" -c "ALTER EXTENSION pgraft UPDATE TO '2.1'"
+        psql -d "$db" -At -f "$here/objects.sql" > "$work/2.1.txt"
+        if ! diff -u "$work/2.0.txt" "$work/2.1.txt"; then
+            echo "the objects of 2.1 differ from those of 2.0"
+            status=1
+        fi
+    fi
+    psql -d "$db" -c "GRANT EXECUTE ON FUNCTION pgraft.kv_get(text), pgraft.kv_list_keys()
          TO pgraft_upgrade_reader"
-expect "PUBLIC on 2.0" "$(may_read public)" "true true true"
-psql -d pgraft_grants -c "ALTER EXTENSION pgraft UPDATE"
-expect "PUBLIC after the update" "$(may_read public)" "false false false"
-expect "a role with grants after the update" \
-       "$(may_read pgraft_upgrade_reader)" "true true false"
+    expect "PUBLIC on $from" "$(may_read "$db" public)" "true true true"
+    psql -d "$db" -c "ALTER EXTENSION pgraft UPDATE"
+    expect "PUBLIC after the update from $from" "$(may_read "$db" public)" \
+           "false false false"
+    expect "a role with grants after the update from $from" \
+           "$(may_read "$db" pgraft_upgrade_reader)" "true true false"
+done
 
-for db in pgraft_upgrade pgraft_fresh pgraft_grants; do
+for db in pgraft_upgrade pgraft_fresh pgraft_grants pgraft_grants21; do
     psql -d postgres -c "DROP DATABASE $db"
 done
 psql -d postgres -c "DROP ROLE pgraft_upgrade_reader"

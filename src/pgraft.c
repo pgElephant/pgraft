@@ -800,8 +800,9 @@ pgraft_worker_compact_history(void)
 	size_t		len = 0;
 	int			result;
 
+	/* Nothing may come before the entry with the cluster ID. */
 	if (revision == history_checked_at || !pgraft_go_is_loaded() ||
-		!pgraft_core_is_leader())
+		pgraft_kv_get_cluster_id() == 0 || !pgraft_core_is_leader())
 		return;
 	history_checked_at = revision;
 
@@ -1132,8 +1133,14 @@ pgraft_cluster_id_requested(void)
  * committed under earlier leaders, or it could make up a second ID when the
  * first is on its way.
  *
- * A member that still ran 2.0 when the ID was announced did not understand
- * the entry.  Such a member asks for it, with an entry that has no ID.
+ * If the store has applied anything when the ID is made up, it comes from 2.x,
+ * and the entry has every node settle its revisions, also if no key is left.
+ * The leader has applied the whole log by then, so it knows.  In a new cluster
+ * the applied index is still 0: no write is made before the ID, and the
+ * entries that raft itself makes move only the log position.
+ *
+ * A member that has no ID although the leader has announced it asks for it,
+ * with an entry that has no ID.
  *
  * This never waits for raft.  A proposal can take seconds when the leader is
  * lost, and the worker has to publish this node's state all along, so the
@@ -1148,6 +1155,7 @@ pgraft_worker_cluster_id(void)
 	static uint64 new_id = 0;
 	uint64		id;
 	int64_t		term;
+	bool		settle = false;
 	char		entry[128];
 
 	if (in_progress)
@@ -1186,11 +1194,12 @@ pgraft_worker_cluster_id(void)
 					return;
 			}
 			id = new_id;
+			settle = pgraft_kv_get_last_applied_index() > 0;
 		}
 
 		snprintf(entry, sizeof(entry),
-				 "{\"type\": \"cluster_id\", \"cluster_id\": \"" UINT64_FORMAT "\"}",
-				 id);
+				 "{\"type\": \"cluster_id\", \"cluster_id\": \"" UINT64_FORMAT "\"%s}",
+				 id, settle ? ", \"settle\": 1" : "");
 		proposed_term = term;
 		in_progress = (pgraft_go_announce_start(entry, (int) strlen(entry)) == 0);
 		return;
@@ -1383,8 +1392,12 @@ pgraft_main(Datum main_arg)
 		{
 			pgraft_update_shared_memory_from_go();
 			pgraft_stats_collect();
-			pgraft_worker_cluster_id();
 		}
+
+		/* Writes wait until the cluster has its ID, so see to that at once. */
+		if ((sleep_count % 5 == 0 || pgraft_kv_get_cluster_id() == 0) &&
+			pgraft_go_is_loaded())
+			pgraft_worker_cluster_id();
 		
 		if (sleep_count % 10 == 0 && pgraft_go_is_loaded())
 		{

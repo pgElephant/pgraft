@@ -2,10 +2,11 @@
 # PostgreSQL extension using etcd-io/raft for distributed consensus
 
 MODULE_big = pgraft
-OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o src/pgraft_client.o src/pgraft_client_kv.o src/pgraft_watch.o src/pgraft_lease.o
+OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_kv.o src/pgraft_kv_v1.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o src/pgraft_client.o src/pgraft_client_kv.o src/pgraft_watch.o src/pgraft_lease.o
 
 EXTENSION = pgraft
-DATA = pgraft--3.0.sql pgraft--1.0--2.0.sql pgraft--2.0--3.0.sql
+DATA = pgraft--3.0.sql pgraft--1.0--2.0.sql pgraft--2.0--2.1.sql \
+	pgraft--2.1--3.0.sql
 PGFILEDESC = "pgraft - PostgreSQL extension with etcd-io/raft integration"
 
 # Regression tests, run with "make installcheck" against a server that has

@@ -18,6 +18,7 @@
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_json.h"
 #include "../include/pgraft_kv.h"
+#include "../include/pgraft_kv_v1.h"
 #include "../include/pgraft_go.h"
 
 #include "executor/spi.h"
@@ -576,6 +577,7 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 	char *type = NULL;
 	const char *reject_reason = NULL;
 	int64_t lease_id = 0;
+	bool from_v2 = false;
 	int op_type = -1;
 	int kv_result = PGRAFT_KV_OK;
 	int result = PGRAFT_APPLY_OK;
@@ -602,6 +604,24 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 	awaited = client_id != NULL && pgraft_go_client_awaits(client_id);
 
 	type = pgraft_json_get_string_field(json_data, "type");
+
+	/*
+	 * Before the cluster has its ID the entries are those of 2.x.  What that
+	 * release refused has to be refused here too, or this node would come to
+	 * another store than one that applied the entry before its upgrade.
+	 */
+	if (type != NULL && strcmp(type, "cluster_id") != 0 &&
+		pgraft_kv_get_cluster_id() == 0)
+	{
+		from_v2 = true;
+		reject_reason = pgraft_kv_v1_type_refusal(type);
+		if (reject_reason != NULL)
+		{
+			result = PGRAFT_APPLY_REJECTED;
+			goto finish;
+		}
+	}
+
 	/* A conditional write or a transaction has its own form and its own result. */
 	if (type != NULL && strcmp(type, "kv_txn") == 0)
 	{
@@ -663,14 +683,26 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 	if (type != NULL && strcmp(type, "cluster_id") == 0)
 	{
 		char	   *id = pgraft_json_get_string_field(json_data, "cluster_id");
+		int64_t		settle = 0;
 
+		(void) pgraft_json_get_int64_field(json_data, "settle", &settle);
 		if (id != NULL)
 			kv_result = pgraft_kv_set_cluster_id(strtoll(id, NULL, 10),
+												 settle != 0,
 												 (int64_t) raft_index);
 		else
 		{
 			pgraft_cluster_id_requested();
-			kv_result = pgraft_kv_advance_applied_index((int64_t) raft_index);
+
+			/*
+			 * Before there is an ID, only entries of 2.x move the applied
+			 * index: pgraft_worker_cluster_id() tells by it whether the store
+			 * comes from there.
+			 */
+			if (pgraft_kv_get_cluster_id() == 0)
+				pgraft_kv_advance_log_position((int64_t) raft_index);
+			else
+				kv_result = pgraft_kv_advance_applied_index((int64_t) raft_index);
 		}
 		if (kv_result == PGRAFT_KV_REJECTED)
 			reject_reason = "malformed cluster ID entry";
@@ -688,6 +720,12 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 		case PGRAFT_KV_PUT:
 			if (!key || !value) {
 				reject_reason = "key/value PUT entry without key or value";
+				result = PGRAFT_APPLY_REJECTED;
+				break;
+			}
+			if (from_v2 &&
+				(reject_reason = pgraft_kv_v1_put_refusal(key, value)) != NULL)
+			{
 				result = PGRAFT_APPLY_REJECTED;
 				break;
 			}

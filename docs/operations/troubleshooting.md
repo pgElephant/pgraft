@@ -255,6 +255,28 @@ sudo ufw status               # Ubuntu
 
 ---
 
+## Nodes of 2.x and 3.0 Refuse Each Other
+
+### Symptom
+
+There is no leader, or a node stays cut off, and the log of a 3.0 node says
+one of these:
+
+```
+rejecting peer connection from 10.0.0.2:41822: the peer, which says it is node 2, runs pgraft 2.x: it cannot be in one cluster with this release. Stop it, install this release there and start it again
+node 2 closed the connection during the handshake; its log says why. If it runs pgraft 2.x, it cannot be in one cluster with this release. ...
+```
+
+A 2.x node logs `not a pgraft peer, or an incompatible version`.
+
+### Solution
+
+Install 3.0 on the node that still runs 2.x, with its server stopped, and start
+it again. It keeps its `pgraft.data_dir`. See
+[Upgrading](best-practices.md#upgrading).
+
+---
+
 ## Data Directory Errors
 
 ### Symptom

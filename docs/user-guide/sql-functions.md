@@ -451,9 +451,10 @@ stays the same when members come and go, when the cluster token changes
 and after a recovery with `pgraft.force_new_cluster`, and it says nothing
 about the token. It is `NULL` until the first leader has been elected.
 
-A cluster upgraded from 2.0 gets its ID from the first leader that runs
-3.0. A node that still ran 2.0 at that moment asks for the ID after its
-own upgrade and returns `NULL` until then, for a minute or two.
+A cluster upgraded from 2.x gets its ID from the first leader that runs
+3.0. The raft entry with the ID also gives the keys taken over from 2.x
+their revision, which is the same on every member. Writes wait for the ID,
+for at most `pgraft.write_timeout`.
 
 ---
 

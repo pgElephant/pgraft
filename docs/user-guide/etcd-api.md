@@ -60,8 +60,9 @@ still take effect. A write whose outcome is unknown is not sent again.
 
 ### Every Member Has to Support the API
 
-A member that runs pgraft 2.x would skip what a client writes here, and its
-store would no longer be the same as that of the others. So the leader
+A member whose build of pgraft does not know what a client writes here would
+skip it, and its store would no longer be the same as that of the others. (A
+node of pgraft 2.x is one, but 3.0 does not connect to it at all.) So the leader
 refuses writes from the client port, and grants and revokes of leases, while
 a voting member or learner takes part in the cluster without having announced
 that it supports them. They are refused with code 14 and
