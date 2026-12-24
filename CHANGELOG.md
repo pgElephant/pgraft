@@ -788,6 +788,7 @@ libraries must be reloaded together), but callers have to be updated too.
 - Comprehensive error handling and logging
 - Production-ready quality and testing
 
-[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.0...HEAD
+[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.1...HEAD
+[2.1]: https://github.com/pgElephant/pgraft/compare/v2.0...v2.1
 [2.0]: https://github.com/pgElephant/pgraft/compare/v1.0...v2.0
 [1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0
