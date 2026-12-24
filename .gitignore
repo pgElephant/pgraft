@@ -38,3 +38,4 @@ src/pgraft_go.h
 test/results/
 test/regression.diffs
 test/regression.out
+test/tmp_check/

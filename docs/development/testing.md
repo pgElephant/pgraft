@@ -9,7 +9,7 @@ Four workflows in `.github/workflows` build and test pgraft:
 
 | Workflow | Runs on | What it does |
 |---|---|---|
-| **CI** (`ci.yml`) | every push to `main` and `V*_STABLE`, every pull request | lints the workflows and shell scripts; runs the Go tests with the race detector; on PostgreSQL 15 to 18 builds pgraft and runs the regression, upgrade and three-node cluster tests; builds and tests on macOS; builds one DEB and one RPM package and tests them installed |
+| **CI** (`ci.yml`) | every push to `main` and `V*_STABLE`, every pull request | lints the workflows and shell scripts; runs the Go tests with the race detector; on PostgreSQL 15 to 18 builds pgraft and runs the regression, upgrade, three-node cluster and TAP tests; builds and tests on macOS; builds one DEB and one RPM package and tests them installed |
 | **Packages** (`packages.yml`) | called by CI and Release, or by hand | makes the source tarball and builds DEB packages for Ubuntu 22.04 and 24.04 and RPM packages for Enterprise Linux 8 and 9, for PostgreSQL 15 to 18 on amd64 and arm64; each package is installed in a clean container and the regression tests run against it |
 | **Release** (`release.yml`) | a pushed `vX.Y` tag, or by hand | checks that the tag, `pgraft.control`, the RPM spec and `CHANGELOG.md` agree on the version, builds every package, and attaches them with the source tarball and `SHA256SUMS` to the GitHub release |
 | **Docs** (`docs.yml`) | changes to the documentation | builds this site with `mkdocs build --strict`, and publishes it from `main` |
@@ -28,6 +28,21 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 ```
 
 `test/README.md` describes this and the Go, upgrade and cluster tests.
+
+## TAP Tests
+
+`make tapcheck` runs the Perl tests in `test/t`. Each starts a cluster of
+its own from the installed pgraft and covers what needs several nodes and
+a failure: network partitions, crashes while writes arrive, the loss of a
+majority, membership changes under load, and settings that raft must
+refuse. They need the Perl module IPC::Run (`libipc-run-perl` on Debian
+and Ubuntu) and PostgreSQL's own test modules, which are in its server
+development package.
+
+```bash
+make tapcheck PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+make tapcheck PROVE_TESTS=test/t/001_config_errors.pl PROVE_FLAGS=-v
+```
 
 ## Manual Testing on One Machine
 

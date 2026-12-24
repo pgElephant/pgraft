@@ -98,6 +98,50 @@ its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.
 PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config test/cluster/run.sh
 ```
 
+## TAP tests
+
+`make tapcheck` runs the Perl tests in `test/t` with `prove`. Each file
+creates its own cluster of servers with PostgreSQL's `PostgreSQL::Test`
+modules, on free ports, and stops it at the end, so the files can run alone,
+in any order and in parallel. They use the installed pgraft and need no
+running server.
+
+| File | What it checks |
+|---|---|
+| `001_config_errors.pl` | each setting that raft must refuse, and a peer port that is in use: the log says why, PostgreSQL keeps running, and the node carries on once it is corrected |
+
+They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
+Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.
+The PostgreSQL modules come with its server development package.
+
+```bash
+make tapcheck PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+make tapcheck PROVE_TESTS=test/t/001_config_errors.pl PROVE_FLAGS=-v
+make tapcheck PROVE_FLAGS="--timer -j 4"
+```
+
+`EXTRA_CONF` is a file appended to every `postgresql.conf`, as for the other
+tests. The servers' logs and the output of each test are in
+`test/tmp_check/log`.
+
+Two modules in `test/perl` do the common work; `perldoc` shows their
+interface. `PgraftCluster` creates the nodes, waits for a leader, changes the
+membership, runs a client that records the outcome of every write, and
+compares the stores. A node carries out about ten writes a second, so a test
+that needs a long raft log has `PgraftCluster` write the log files before the
+nodes start. `PgraftProxy` is a TCP proxy between the peers that cuts, delays
+and heals each direction of each link. It needs no privileges.
+
+## Where to add a test
+
+- Logic inside the Go layer that needs no server: the Go unit tests.
+- SQL functions, views, privileges and settings that one node can show: the
+  regression tests.
+- Anything that needs several nodes, a restart, a crash, a broken network or
+  a look at the server log: a TAP test, in a new file unless one has the same
+  subject. Wait for conditions with `wait_until`, not for a fixed time.
+- `test/cluster/run.sh` keeps the steps it has, which build on each other.
+
 ## Docker helper tests
 
 This suite exercises the `--status` entry point with stand-ins for Docker
