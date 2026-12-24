@@ -113,6 +113,8 @@ extern PGDLLEXPORT int pgraft_enqueue_for_apply_from_go(unsigned long long raft_
 extern PGDLLEXPORT int pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
 extern PGDLLEXPORT unsigned long pgraft_apply_inline_payload_from_go(void);
 extern PGDLLEXPORT unsigned long pgraft_apply_max_payload_from_go(void);
+extern PGDLLEXPORT int pgraft_log_level_from_go(void);
+extern PGDLLEXPORT unsigned long pgraft_log_keep_entries_from_go(void);
 
 /*
  * Callback from the Go layer asking how far the local state machine has been

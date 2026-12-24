@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <stdlib.h>
+#include "lib/stringinfo.h"
 #include <limits.h>
 #include <string.h>
 #include <ctype.h>
@@ -27,7 +28,6 @@ char	   *pgraft_guc_initial_cluster = NULL;
 char	   *pgraft_guc_initial_cluster_state = NULL;
 char	   *pgraft_guc_initial_cluster_token = NULL;
 bool		pgraft_guc_force_new_cluster = false;
-char	   *pgraft_guc_initial_advertise_peer_urls = NULL;
 char	   *pgraft_guc_advertise_client_urls = NULL;
 char	   *pgraft_guc_listen_client_urls = NULL;
 char	   *pgraft_guc_listen_peer_urls = NULL;
@@ -39,17 +39,10 @@ int			pgraft_guc_snapshot_count = 10000;
 int			pgraft_guc_quota_backend_bytes = 2147483647; /* 2GB default (max int32) */
 int			pgraft_guc_max_request_bytes = 1572864; /* 1.5MB default */
 
-/* etcd-compatible logging settings - exact same names and types */
-char	   *pgraft_guc_log_level = "info";
-char	   *pgraft_guc_log_outputs = "default";
-char	   *pgraft_guc_log_package_levels = "";
+/* Lowest level of the raft layer's messages that is logged */
+int			pgraft_guc_log_level = PGRAFT_LOG_INFO;
 
 /* etcd-compatible performance and security settings - exact same names and types */
-int			pgraft_guc_max_snapshots = 5;
-int			pgraft_guc_max_wals = 5;
-char	   *pgraft_guc_auto_compaction_retention = "0";
-char	   *pgraft_guc_auto_compaction_mode = "periodic";
-int			pgraft_guc_compaction_batch_limit = 1000;
 bool		pgraft_guc_client_cert_auth = false;
 char	   *pgraft_guc_trusted_ca_file = "";
 char	   *pgraft_guc_cert_file = "";
@@ -60,22 +53,83 @@ char	   *pgraft_guc_peer_trusted_ca_file = "";
 char	   *pgraft_guc_peer_cert_file = "";
 char	   *pgraft_guc_peer_key_file = "";
 bool		pgraft_guc_peer_client_cert_auth = false;
-char	   *pgraft_guc_peer_cert_allowed_cn = "";
-bool		pgraft_guc_peer_cert_allowed_hostname = false;
-char	   *pgraft_guc_cipher_suites = "";
-char	   *pgraft_guc_cors = "";
-char	   *pgraft_guc_host_whitelist = "";
-
-/* etcd-compatible monitoring and experimental settings - exact same names and types */
-char	   *pgraft_guc_listen_metrics_urls = "";
-char	   *pgraft_guc_metrics = "basic";
 
 /* PostgreSQL-specific settings (not in etcd) */
 char	   *pgraft_guc_go_library_path = "";
-int			pgraft_max_log_entries = 10000;
-int			pgraft_batch_size = 100;
-int			pgraft_max_batch_delay = 10;
+int			pgraft_max_log_entries = 1000;
 int			pgraft_write_timeout = 10000;
+
+/* Values of pgraft.log_level; the names are the ones etcd uses. */
+static const struct config_enum_entry pgraft_log_level_options[] = {
+	{"debug", PGRAFT_LOG_DEBUG, false},
+	{"info", PGRAFT_LOG_INFO, false},
+	{"warn", PGRAFT_LOG_WARN, false},
+	{"warning", PGRAFT_LOG_WARN, true},
+	{"error", PGRAFT_LOG_ERROR, false},
+	{NULL, 0, false}
+};
+
+/*
+ * Settings that earlier versions defined and never acted on.  They are gone,
+ * and a configuration that still sets one must not start as if it were in
+ * effect.
+ */
+static const char *const pgraft_removed_settings[] = {
+	"pgraft.initial_advertise_peer_urls",
+	"pgraft.listen_metrics_urls",
+	"pgraft.metrics",
+	"pgraft.log_outputs",
+	"pgraft.log_package_levels",
+	"pgraft.max_snapshots",
+	"pgraft.max_wals",
+	"pgraft.auto_compaction_mode",
+	"pgraft.auto_compaction_retention",
+	"pgraft.compaction_batch_limit",
+	"pgraft.batch_size",
+	"pgraft.max_batch_delay",
+	"pgraft.peer_cert_allowed_cn",
+	"pgraft.peer_cert_allowed_hostname",
+	"pgraft.cipher_suites",
+	"pgraft.cors",
+	"pgraft.host_whitelist",
+};
+
+/*
+ * Refuse to load when the configuration sets a removed setting.
+ *
+ * This has to run before the "pgraft" prefix is reserved: until then a
+ * setting that is not defined is held as a placeholder, which is how it can
+ * be found, and reserving the prefix discards it with only a warning.
+ */
+void
+pgraft_reject_removed_settings(void)
+{
+	StringInfoData names;
+	int			count = 0;
+	int			i;
+
+	initStringInfo(&names);
+	for (i = 0; i < (int) lengthof(pgraft_removed_settings); i++)
+	{
+		if (GetConfigOption(pgraft_removed_settings[i], true, false) == NULL)
+			continue;
+
+		appendStringInfo(&names, "%s\"%s\"", count > 0 ? ", " : "",
+						 pgraft_removed_settings[i]);
+		count++;
+	}
+
+	if (count > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIG_FILE_ERROR),
+				 errmsg_plural("pgraft: configuration parameter %s is set, but pgraft no longer has it",
+							   "pgraft: configuration parameters %s are set, but pgraft no longer has them",
+							   count, names.data),
+				 errdetail("pgraft 3.0 removed the parameters that never had an effect."),
+				 errhint("Remove every such parameter from the configuration, including postgresql.auto.conf, and start the server again.")));
+
+	pfree(names.data);
+}
 
 /*
  * Register GUC variables
@@ -155,22 +209,12 @@ pgraft_register_guc_variables(void)
 							   NULL,
 							   NULL);
 
-	DefineCustomStringVariable("pgraft.initial_advertise_peer_urls",
-							   "Initial advertised peer URLs (same as etcd initial-advertise-peer-urls)",
-							   "URLs to advertise to peers",
-							   &pgraft_guc_initial_advertise_peer_urls,
-							   "http://localhost:2380",
-							   PGC_POSTMASTER,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
+	/* Reserved: nothing listens for clients yet. */
 	DefineCustomStringVariable("pgraft.advertise_client_urls",
-							   "Advertised client URLs (same as etcd advertise-client-urls)",
-							   "URLs to advertise to clients",
+							   "Reserved for a client listener; shown by the etcd-style views only",
+							   "pgraft does not listen for clients, and warns at startup when this is set.",
 							   &pgraft_guc_advertise_client_urls,
-							   "http://localhost:2379",
+							   "",
 							   PGC_POSTMASTER,
 							   0,
 							   NULL,
@@ -178,10 +222,10 @@ pgraft_register_guc_variables(void)
 							   NULL);
 
 	DefineCustomStringVariable("pgraft.listen_client_urls",
-							   "Client URLs (same as etcd listen-client-urls)",
-							   "Comma-separated list of client URLs",
+							   "Reserved for a client listener; has no effect",
+							   "pgraft does not listen for clients, and warns at startup when this is set.",
 							   &pgraft_guc_listen_client_urls,
-							   "http://localhost:2379",
+							   "",
 							   PGC_POSTMASTER,
 							   0,
 							   NULL,
@@ -272,108 +316,21 @@ pgraft_register_guc_variables(void)
 							NULL);
 
 	/* ========================================
-	 * etcd-compatible logging configuration
-	 * Exact same parameter names and types as etcd
+	 * Logging
 	 * ======================================== */
 
-	DefineCustomStringVariable("pgraft.log_level",
-							"Log level for etcd (same as etcd log-level)",
-							"Options: 'debug', 'info', 'warn', 'error', 'panic', 'fatal'",
-							&pgraft_guc_log_level,
-							"info",
-							PGC_SIGHUP,
-							0,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomStringVariable("pgraft.log_outputs",
-							   "Specify 'stdout' or 'stderr' to skip journald logging even when running under systemd (same as etcd log-outputs)",
-							   "Comma-separated list of log output targets",
-							   &pgraft_guc_log_outputs,
-							   "default",
-							   PGC_SIGHUP,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
-	DefineCustomStringVariable("pgraft.log_package_levels",
-							   "Specify a particular log level for each etcd package (same as etcd log-package-levels)",
-							   "Example: 'etcdmain=CRITICAL,etcdserver=DEBUG'",
-							   &pgraft_guc_log_package_levels,
-							   "",
-							   PGC_SIGHUP,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
-	/* ========================================
-	 * etcd-compatible performance and security settings
-	 * Exact same parameter names and types as etcd
-	 * ======================================== */
-
-	DefineCustomIntVariable("pgraft.max_snapshots",
-							"Maximum number of snapshot files to retain (same as etcd max-snapshots)",
-							"Number of snapshot files to retain",
-							&pgraft_guc_max_snapshots,
-							5,
-							1,
-							100,
-							PGC_SIGHUP,
-							0,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomIntVariable("pgraft.max_wals",
-							"Maximum number of WAL files to retain (same as etcd max-wals)",
-							"Number of WAL files to retain",
-							&pgraft_guc_max_wals,
-							5,
-							1,
-							100,
-							PGC_SIGHUP,
-							0,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomStringVariable("pgraft.auto_compaction_retention",
-							   "Auto compaction retention length (same as etcd auto-compaction-retention)",
-							   "Auto compaction retention length",
-							   &pgraft_guc_auto_compaction_retention,
-							   "0",
-							   PGC_SIGHUP,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
-	DefineCustomStringVariable("pgraft.auto_compaction_mode",
-							   "Interpretation of 'auto-compaction-retention' (same as etcd auto-compaction-mode)",
-							   "Interpretation of auto-compaction-retention",
-							   &pgraft_guc_auto_compaction_mode,
-							   "periodic",
-							   PGC_SIGHUP,
-							   0,
-							   NULL,
-							NULL,
-							   NULL);
-
-	DefineCustomIntVariable("pgraft.compaction_batch_limit",
-							"Maximum number of keys to compact in one batch (same as etcd experimental-compaction-batch-limit)",
-							"Maximum number of keys to compact in one batch",
-							&pgraft_guc_compaction_batch_limit,
-							1000,
-							1,
-							10000,
-							PGC_SIGHUP,
-							0,
-							NULL,
-							NULL,
-							NULL);
+	DefineCustomEnumVariable("pgraft.log_level",
+							 "Lowest level of the raft layer's messages that is logged",
+							 "Applies to the messages of the Go layer (raft, the peer transport and "
+							 "the raft log), which log_min_messages does not filter.",
+							 &pgraft_guc_log_level,
+							 PGRAFT_LOG_INFO,
+							 pgraft_log_level_options,
+							 PGC_SIGHUP,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	/* Security settings - exact etcd names */
 	DefineCustomBoolVariable("pgraft.client_cert_auth",
@@ -486,92 +443,6 @@ pgraft_register_guc_variables(void)
 							NULL,
 							NULL);
 
-	DefineCustomStringVariable("pgraft.peer_cert_allowed_cn",
-							   "Allowed CN for peer certs (same as etcd peer-cert-allowed-cn)",
-							   "Allowed CN for peer certs",
-							   &pgraft_guc_peer_cert_allowed_cn,
-							   "",
-							   PGC_POSTMASTER,
-							   0,
-							   NULL,
-							NULL,
-							   NULL);
-
-	DefineCustomBoolVariable("pgraft.peer_cert_allowed_hostname",
-							"Allowed hostname for peer certs (same as etcd peer-cert-allowed-hostname)",
-							"Allowed hostname for peer certs",
-							&pgraft_guc_peer_cert_allowed_hostname,
-							false,
-							PGC_POSTMASTER,
-							0,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomStringVariable("pgraft.cipher_suites",
-							   "Comma-separated list of supported cipher suites (same as etcd cipher-suites)",
-							   "Comma-separated list of supported cipher suites",
-							   &pgraft_guc_cipher_suites,
-							   "",
-							   PGC_POSTMASTER,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
-	DefineCustomStringVariable("pgraft.cors",
-							   "Comma-separated whitelist of origins for CORS (same as etcd cors)",
-							   "Comma-separated whitelist of origins for CORS",
-							   &pgraft_guc_cors,
-							   "",
-							   PGC_POSTMASTER,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
-	DefineCustomStringVariable("pgraft.host_whitelist",
-							   "Comma-separated whitelist of origins for CORS (same as etcd host-whitelist)",
-							   "Comma-separated whitelist of origins for CORS",
-							   &pgraft_guc_host_whitelist,
-							   "",
-							   PGC_POSTMASTER,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
-	/* Monitoring settings - exact etcd names */
-	DefineCustomStringVariable("pgraft.listen_metrics_urls",
-							   "List of URLs to listen on for metrics (same as etcd listen-metrics-urls)",
-							   "List of URLs to listen on for metrics",
-							   &pgraft_guc_listen_metrics_urls,
-							   "",
-							   PGC_POSTMASTER,
-							   0,
-							   NULL,
-							   NULL,
-							   NULL);
-
-	DefineCustomStringVariable("pgraft.metrics",
-							   "Set of metrics to expose (same as etcd metrics)",
-							   "Set of metrics to expose",
-							   &pgraft_guc_metrics,
-							   "basic",
-							   PGC_SIGHUP,
-							   0,
-							   NULL,
-							NULL,
-							   NULL);
-
-	/* Experimental settings - exact etcd names */
-
-	/* ========================================
-	 * Legacy/compatibility settings
-	 * (Kept for backward compatibility)
-	 * ======================================== */
-
-
 	/* ========================================
 	 * PostgreSQL-specific settings (not in etcd)
 	 * ======================================== */
@@ -589,38 +460,14 @@ pgraft_register_guc_variables(void)
 							   NULL);
 
 	DefineCustomIntVariable("pgraft.max_log_entries",
-							"Maximum log entries",
-							"Maximum number of log entries to retain",
+							"Number of raft log entries kept behind a snapshot",
+							"When a snapshot is taken the log is compacted up to this many entries "
+							"before it, so that a follower that is slightly behind can be caught up "
+							"from the log instead of with the whole snapshot.",
 							&pgraft_max_log_entries,
-							10000,
-							100,
-							1000000,
-							PGC_SIGHUP,
-							0,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomIntVariable("pgraft.batch_size",
-							"Batch size for operations",
-							"Maximum entries per batch operation",
-							&pgraft_batch_size,
-							100,
-							1,
-							10000,
-							PGC_SIGHUP,
-							0,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomIntVariable("pgraft.max_batch_delay",
-							"Maximum batch delay in milliseconds",
-							"Maximum time to wait accumulating entries before sending",
-							&pgraft_max_batch_delay,
-							10,
-							1,
 							1000,
+							0,
+							1000000,
 							PGC_SIGHUP,
 							0,
 							NULL,
@@ -797,19 +644,6 @@ pgraft_validate_configuration(void)
 			 pgraft_guc_snapshot_count);
 	}
 
-	if (pgraft_max_log_entries < 100 || pgraft_max_log_entries > 1000000)
-	{
-		elog(ERROR, "pgraft: invalid max_log_entries %d, must be between 100 and 1000000", 
-			 pgraft_max_log_entries);
-	}
-
-	/* Validate monitoring settings */
-	if (pgraft_guc_listen_metrics_urls && strlen(pgraft_guc_listen_metrics_urls) > 0)
-	{
-		/* Parse metrics URLs to validate port ranges */
-		elog(DEBUG1, "pgraft: validating listen_metrics_urls: %s", pgraft_guc_listen_metrics_urls);
-	}
-
 	elog(INFO, "pgraft: configuration validation completed successfully");
 	elog(DEBUG1, "pgraft: name='%s', initial_cluster_token='%s', listen_peer_urls='%s'", 
 		 pgraft_guc_name ? pgraft_guc_name : "(null)",
@@ -818,70 +652,35 @@ pgraft_validate_configuration(void)
 }
 
 /*
- * Settings that pgraft defines, mostly for etcd compatibility, but does not
- * act on, with the value each one has when it is not set.  The security
- * settings are listed apart because believing that one is in effect is the
- * more serious mistake.  The settings that configure TLS for the peer
- * transport are in use and so are not here.
+ * Settings that are defined for a feature pgraft does not have yet: a
+ * listener for clients.  Nothing reads them except the etcd-style views,
+ * which show pgraft.advertise_client_urls as it is.
  */
-typedef struct pgraft_unused_setting
-{
-	const char *name;
-	const char *default_value;
-	bool		security;
-} pgraft_unused_setting;
-
-static const pgraft_unused_setting pgraft_unused_settings[] = {
-	{"pgraft.initial_advertise_peer_urls", "http://localhost:2380", false},
-	{"pgraft.listen_client_urls", "http://localhost:2379", false},
-	{"pgraft.advertise_client_urls", "http://localhost:2379", false},
-	{"pgraft.listen_metrics_urls", "", false},
-	{"pgraft.metrics", "basic", false},
-	{"pgraft.log_level", "info", false},
-	{"pgraft.log_outputs", "default", false},
-	{"pgraft.log_package_levels", "", false},
-	{"pgraft.max_snapshots", "5", false},
-	{"pgraft.max_wals", "5", false},
-	{"pgraft.auto_compaction_mode", "periodic", false},
-	{"pgraft.auto_compaction_retention", "0", false},
-	{"pgraft.compaction_batch_limit", "1000", false},
-	{"pgraft.max_log_entries", "10000", false},
-	{"pgraft.batch_size", "100", false},
-	{"pgraft.max_batch_delay", "10", false},
-	{"pgraft.peer_cert_allowed_cn", "", true},
-	{"pgraft.peer_cert_allowed_hostname", "off", true},
-	{"pgraft.cipher_suites", "", true},
-	{"pgraft.cors", "", true},
-	{"pgraft.host_whitelist", "", true},
+static const char *const pgraft_reserved_settings[] = {
+	"pgraft.listen_client_urls",
+	"pgraft.advertise_client_urls",
 };
 
 /*
- * Warn about every setting that pgraft accepts but does not use and that is
- * set to something other than its default.  Such settings are accepted so
- * that existing configuration files keep working, but an operator who sets
- * one expects it to do something, and it silently did not.
+ * Warn about every reserved setting that is set.  An operator who sets one
+ * expects a client listener, and there is none.
  */
 void
-pgraft_warn_unused_settings(void)
+pgraft_warn_reserved_settings(void)
 {
 	int			i;
 
-	for (i = 0; i < lengthof(pgraft_unused_settings); i++)
+	for (i = 0; i < (int) lengthof(pgraft_reserved_settings); i++)
 	{
-		const pgraft_unused_setting *setting = &pgraft_unused_settings[i];
-		const char *value = GetConfigOption(setting->name, true, false);
+		const char *value = GetConfigOption(pgraft_reserved_settings[i], true, false);
 
-		if (value == NULL || strcmp(value, setting->default_value) == 0)
+		if (value == NULL || value[0] == '\0')
 			continue;
 
-		if (setting->security)
-			ereport(WARNING,
-					(errmsg("pgraft: \"%s\" is set but has no effect", setting->name),
-					 errdetail("TLS for the peer transport is configured with pgraft.cert_file, pgraft.key_file, pgraft.trusted_ca_file and pgraft.client_cert_auth only.")));
-		else
-			ereport(WARNING,
-					(errmsg("pgraft: \"%s\" is set but has no effect", setting->name),
-					 errdetail("pgraft accepts this setting for compatibility but does not use it.")));
+		ereport(WARNING,
+				(errmsg("pgraft: \"%s\" is set but has no effect",
+						pgraft_reserved_settings[i]),
+				 errdetail("The setting is reserved for a client listener, which pgraft does not have yet.")));
 	}
 }
 
@@ -1157,9 +956,7 @@ pgraft_parse_configuration(pgraft_parsed_config_t *config)
 	/* Parse URL lists */
 	pgraft_parse_url_list(pgraft_guc_listen_peer_urls, &config->peer_urls);
 	pgraft_parse_url_list(pgraft_guc_listen_client_urls, &config->client_urls);
-	pgraft_parse_url_list(pgraft_guc_initial_advertise_peer_urls, &config->advertise_peer_urls);
 	pgraft_parse_url_list(pgraft_guc_advertise_client_urls, &config->advertise_client_urls);
-	pgraft_parse_url_list(pgraft_guc_listen_metrics_urls, &config->metrics_urls);
 	
 	/* Parse consensus settings */
 	config->election_timeout = pgraft_guc_election_timeout;
@@ -1169,16 +966,7 @@ pgraft_parse_configuration(pgraft_parsed_config_t *config)
 	config->max_request_bytes = pgraft_guc_max_request_bytes;
 	
 	/* Parse logging settings */
-	config->log_level = pgraft_guc_log_level ? pstrdup(pgraft_guc_log_level) : NULL;
-	config->log_outputs = pgraft_guc_log_outputs ? pstrdup(pgraft_guc_log_outputs) : NULL;
-	config->log_package_levels = pgraft_guc_log_package_levels ? pstrdup(pgraft_guc_log_package_levels) : NULL;
-	
-	/* Parse storage settings */
-	config->max_snapshots = pgraft_guc_max_snapshots;
-	config->max_wals = pgraft_guc_max_wals;
-	config->auto_compaction_retention = pgraft_guc_auto_compaction_retention ? pstrdup(pgraft_guc_auto_compaction_retention) : NULL;
-	config->auto_compaction_mode = pgraft_guc_auto_compaction_mode ? pstrdup(pgraft_guc_auto_compaction_mode) : NULL;
-	config->compaction_batch_limit = pgraft_guc_compaction_batch_limit;
+	config->log_level = pgraft_guc_log_level;
 	
 	/* Parse security settings */
 	config->client_cert_auth = pgraft_guc_client_cert_auth;
@@ -1191,14 +979,6 @@ pgraft_parse_configuration(pgraft_parsed_config_t *config)
 	config->peer_cert_file = pgraft_guc_peer_cert_file ? pstrdup(pgraft_guc_peer_cert_file) : NULL;
 	config->peer_key_file = pgraft_guc_peer_key_file ? pstrdup(pgraft_guc_peer_key_file) : NULL;
 	config->peer_client_cert_auth = pgraft_guc_peer_client_cert_auth;
-	config->peer_cert_allowed_cn = pgraft_guc_peer_cert_allowed_cn ? pstrdup(pgraft_guc_peer_cert_allowed_cn) : NULL;
-	config->peer_cert_allowed_hostname = pgraft_guc_peer_cert_allowed_hostname;
-	
-	/* Parse network settings */
-	config->cipher_suites = pgraft_guc_cipher_suites ? pstrdup(pgraft_guc_cipher_suites) : NULL;
-	config->cors = pgraft_guc_cors ? pstrdup(pgraft_guc_cors) : NULL;
-	config->host_whitelist = pgraft_guc_host_whitelist ? pstrdup(pgraft_guc_host_whitelist) : NULL;
-	config->metrics = pgraft_guc_metrics ? pstrdup(pgraft_guc_metrics) : NULL;
 	
 	
 	elog(INFO, "pgraft: parsed configuration with %d cluster members", config->cluster_member_count);
@@ -1243,13 +1023,6 @@ pgraft_free_parsed_config(pgraft_parsed_config_t *config)
 		pfree(config->client_urls.urls);
 	}
 	
-	if (config->advertise_peer_urls.urls)
-	{
-		for (i = 0; i < config->advertise_peer_urls.count; i++)
-			pfree(config->advertise_peer_urls.urls[i]);
-		pfree(config->advertise_peer_urls.urls);
-	}
-	
 	if (config->advertise_client_urls.urls)
 	{
 		for (i = 0; i < config->advertise_client_urls.count; i++)
@@ -1257,21 +1030,9 @@ pgraft_free_parsed_config(pgraft_parsed_config_t *config)
 		pfree(config->advertise_client_urls.urls);
 	}
 	
-	if (config->metrics_urls.urls)
-	{
-		for (i = 0; i < config->metrics_urls.count; i++)
-			pfree(config->metrics_urls.urls[i]);
-		pfree(config->metrics_urls.urls);
-	}
-	
 	/* Free string fields */
 	if (config->cluster_state) pfree(config->cluster_state);
 	if (config->cluster_token) pfree(config->cluster_token);
-	if (config->log_level) pfree(config->log_level);
-	if (config->log_outputs) pfree(config->log_outputs);
-	if (config->log_package_levels) pfree(config->log_package_levels);
-	if (config->auto_compaction_retention) pfree(config->auto_compaction_retention);
-	if (config->auto_compaction_mode) pfree(config->auto_compaction_mode);
 	if (config->trusted_ca_file) pfree(config->trusted_ca_file);
 	if (config->cert_file) pfree(config->cert_file);
 	if (config->key_file) pfree(config->key_file);
@@ -1280,11 +1041,6 @@ pgraft_free_parsed_config(pgraft_parsed_config_t *config)
 	if (config->peer_trusted_ca_file) pfree(config->peer_trusted_ca_file);
 	if (config->peer_cert_file) pfree(config->peer_cert_file);
 	if (config->peer_key_file) pfree(config->peer_key_file);
-	if (config->peer_cert_allowed_cn) pfree(config->peer_cert_allowed_cn);
-	if (config->cipher_suites) pfree(config->cipher_suites);
-	if (config->cors) pfree(config->cors);
-	if (config->host_whitelist) pfree(config->host_whitelist);
-	if (config->metrics) pfree(config->metrics);
 	
 	/* Zero out the structure */
 	memset(config, 0, sizeof(pgraft_parsed_config_t));

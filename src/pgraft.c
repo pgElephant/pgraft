@@ -201,8 +201,18 @@ _PG_init(void)
 	shmem_startup_hook = pgraft_shmem_startup_hook;
 	elog(LOG, "pgraft: shared memory startup hook installed");
 
-	/* Register GUC variables */
+	/*
+	 * Register GUC variables.  A removed setting is an error, and so that a
+	 * misspelled or unknown pgraft.* name does not pass for a setting, the
+	 * prefix is reserved once every setting is defined.
+	 */
+	pgraft_reject_removed_settings();
 	pgraft_register_guc_variables();
+#if PG_VERSION_NUM >= 150000
+	MarkGUCPrefixReserved("pgraft");
+#else
+	EmitWarningsOnPlaceholders("pgraft");
+#endif
 	elog(LOG, "pgraft: guc variables registered");
 
 	/* Register background worker */
@@ -901,7 +911,7 @@ pgraft_main(Datum main_arg)
 	before_shmem_exit(pgraft_worker_save_kv, (Datum) 0);
 
 	/* Say which settings are set but do nothing, before raft starts. */
-	pgraft_warn_unused_settings();
+	pgraft_warn_reserved_settings();
 	pgraft_warn_force_new_cluster();
 
 	/*

@@ -254,8 +254,7 @@ psql -f monitoring.sql >> pgraft_metrics.csv
 ## External Monitoring Systems
 
 pgraft does not expose a Prometheus (or any other HTTP) metrics
-endpoint, and `pgraft.listen_metrics_urls` and `pgraft.metrics` are
-accepted but ignored. To monitor pgraft from Prometheus or a similar
+endpoint. To monitor pgraft from Prometheus or a similar
 system, have a SQL exporter poll the functions and views on this page,
 for example `pgraft.is_leader()`, `pgraft.get_term()`,
 `pgraft.get_leader()`, `pgraft.stats` and `pgraft.peer_stats`. The

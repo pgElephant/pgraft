@@ -114,8 +114,9 @@ file.
 
 Every `pgraft.snapshot_count` applied entries (default 10000), pgraft
 takes a snapshot and compacts the raft log, keeping the most recent
-1000 entries so that a follower that is slightly behind can catch up
-from the log instead of receiving a full snapshot.
+`pgraft.max_log_entries` entries (default 1000) so that a follower that
+is slightly behind can catch up from the log instead of receiving a
+full snapshot.
 
 ## Timing
 
@@ -175,9 +176,7 @@ messages to find the cause.
 - A peer's certificate must be valid for the host the peer is addressed
   by. Peer certificates cannot be restricted further by common name,
   certificates cannot be revoked with a revocation list, and the cipher
-  suites cannot be chosen: `pgraft.peer_cert_allowed_cn`,
-  `pgraft.peer_cert_allowed_hostname` and `pgraft.cipher_suites` are
-  accepted but ignored.
+  suites cannot be chosen.
 
 ## Key/Value Store
 
@@ -235,8 +234,7 @@ messages to find the cause.
 - `pgraft.peer_stats` has rows only on the leader.
 - Commit time is measured only on the leader, for at most 65536 entries
   awaiting commit at once.
-- There is no Prometheus or other HTTP endpoint;
-  `pgraft.listen_metrics_urls` and `pgraft.metrics` are not used.
+- There is no Prometheus or other HTTP endpoint.
 
 ## Quorum
 

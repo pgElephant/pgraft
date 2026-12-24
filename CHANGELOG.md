@@ -95,6 +95,53 @@ maintained on the `V2_STABLE` branch.
   the new path, so it does not start with empty state elsewhere. The
   fallback directories in `/tmp`, used when the setting was empty, are
   gone (#88).
+- `pgraft.log_level` sets the lowest level of message that the raft
+  layer writes to the server log: `debug`, `info`, `warn` or `error`.
+  It covers raft itself, the peer transport and the raft log, whose
+  messages `log_min_messages` does not filter, and a change takes effect
+  with a reload. The setting existed but did nothing. It now accepts
+  only these four values (#84).
+- `pgraft.max_log_entries` is the number of raft log entries kept behind
+  a snapshot when the log is compacted, which was fixed at 1000. The
+  setting existed but did nothing; its default changes from 10000 to
+  1000, so the behaviour is the same unless it is set, and its range is
+  0 to 1000000. A change takes effect with a reload (#84).
+- `pgraft.listen_client_urls` and `pgraft.advertise_client_urls` are
+  empty by default instead of `http://localhost:2379`. They are reserved
+  for a client listener, which pgraft does not have; the worker warns at
+  startup when one is set. They are the only settings pgraft accepts
+  without acting on them (#84).
+- The `pgraft` prefix is reserved for the settings pgraft defines. A
+  `pgraft.*` name that is not a setting, a misspelled one for example,
+  is an error in `SET` and `ALTER SYSTEM`, and in `postgresql.conf` it
+  is discarded with a warning in the server log. It used to be accepted
+  silently (#84).
+
+### Removed
+
+- The settings that were accepted but never acted on. A server whose
+  configuration sets one of them does not start, and the message names
+  each one, so remove them from `postgresql.conf` and
+  `postgresql.auto.conf` before upgrading; nothing else changes, because
+  they had no effect. The configuration reference says what to use
+  instead of each (#84). The removed settings are:
+    - `pgraft.initial_advertise_peer_urls`
+    - `pgraft.listen_metrics_urls`
+    - `pgraft.metrics`
+    - `pgraft.log_outputs`
+    - `pgraft.log_package_levels`
+    - `pgraft.max_snapshots`
+    - `pgraft.max_wals`
+    - `pgraft.auto_compaction_mode`
+    - `pgraft.auto_compaction_retention`
+    - `pgraft.compaction_batch_limit`
+    - `pgraft.batch_size`
+    - `pgraft.max_batch_delay`
+    - `pgraft.peer_cert_allowed_cn`
+    - `pgraft.peer_cert_allowed_hostname`
+    - `pgraft.cipher_suites`
+    - `pgraft.cors`
+    - `pgraft.host_whitelist`
 
 ### Fixed
 
@@ -119,9 +166,6 @@ maintained on the `V2_STABLE` branch.
 - The worker warns when a reload changes `pgraft.election_timeout`,
   `pgraft.heartbeat_interval` or `pgraft.snapshot_count`, which take
   effect only after a restart (#83).
-- The worker warns at startup about every setting that is accepted but
-  not used, TLS settings included, when it is set to anything but its
-  default (#84).
 
 ## [2.0] - 2026-12-18
 

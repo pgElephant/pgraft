@@ -178,29 +178,11 @@ pgraft_init_from_gucs(void)
 		}
 	}
 	
-	/* Parse pgraft_guc_initial_advertise_peer_urls into host/port */
-	if (pgraft_guc_initial_advertise_peer_urls && strlen(pgraft_guc_initial_advertise_peer_urls) > 0)
-	{
-		if (!pgraft_parse_url(pgraft_guc_initial_advertise_peer_urls, &config.initial_advertise_peer_host, &config.initial_advertise_peer_port))
-		{
-			elog(WARNING, "pgraft: failed to parse pgraft_guc_initial_advertise_peer_urls: %s", pgraft_guc_initial_advertise_peer_urls);
-		}
-	}
-	
 	config.election_timeout = pgraft_guc_election_timeout;
 	config.heartbeat_interval = pgraft_guc_heartbeat_interval;
 	config.snapshot_interval = pgraft_guc_snapshot_count;
 	config.quota_backend_bytes = pgraft_guc_quota_backend_bytes;
 	config.max_request_bytes = pgraft_guc_max_request_bytes;
-	config.max_snapshots = pgraft_guc_max_snapshots;
-	config.max_wals = pgraft_guc_max_wals;
-	config.auto_compaction_retention = atoi(pgraft_guc_auto_compaction_retention);
-	config.auto_compaction_mode = (strcmp(pgraft_guc_auto_compaction_mode, "periodic") == 0) ? 1 : 0;
-	config.compaction_batch_limit = pgraft_guc_compaction_batch_limit;
-	
-	config.log_level = pgraft_guc_log_level;
-	config.log_outputs = pgraft_guc_log_outputs;
-	config.log_package_levels = pgraft_guc_log_package_levels;
 	
 	config.client_cert_auth = pgraft_guc_client_cert_auth ? 1 : 0;
 	config.trusted_ca_file = pgraft_guc_trusted_ca_file;
@@ -212,18 +194,6 @@ pgraft_init_from_gucs(void)
 	config.peer_cert_file = pgraft_guc_peer_cert_file;
 	config.peer_key_file = pgraft_guc_peer_key_file;
 	config.peer_client_cert_auth = pgraft_guc_peer_client_cert_auth ? 1 : 0;
-	config.peer_cert_allowed_cn = pgraft_guc_peer_cert_allowed_cn;
-	config.peer_cert_allowed_hostname = pgraft_guc_peer_cert_allowed_hostname ? 1 : 0;
-	config.cipher_suites = pgraft_guc_cipher_suites;
-	config.cors = pgraft_guc_cors;
-	config.host_whitelist = pgraft_guc_host_whitelist;
-	config.listen_metrics_urls = pgraft_guc_listen_metrics_urls;
-	config.metrics = pgraft_guc_metrics;
-	
-	
-	config.max_log_entries = pgraft_max_log_entries;
-	config.batch_size = pgraft_batch_size;
-	config.max_batch_delay = pgraft_max_batch_delay;
 	
 	/* Use etcd-compatible GUC variables */
 	cluster_id = pgraft_guc_initial_cluster_token;

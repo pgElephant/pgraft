@@ -29,9 +29,7 @@ typedef struct {
 	/* URL lists */
 	pgraft_url_list_t peer_urls;
 	pgraft_url_list_t client_urls;
-	pgraft_url_list_t advertise_peer_urls;
 	pgraft_url_list_t advertise_client_urls;
-	pgraft_url_list_t metrics_urls;
 	
 	/* Consensus settings */
 	int			election_timeout;
@@ -41,16 +39,7 @@ typedef struct {
 	int			max_request_bytes;
 	
 	/* Logging settings */
-	char	   *log_level;
-	char	   *log_outputs;
-	char	   *log_package_levels;
-	
-	/* Storage settings */
-	int			max_snapshots;
-	int			max_wals;
-	char	   *auto_compaction_retention;
-	char	   *auto_compaction_mode;
-	int			compaction_batch_limit;
+	int			log_level;
 	
 	/* Security settings */
 	bool		client_cert_auth;
@@ -63,14 +52,6 @@ typedef struct {
 	char	   *peer_cert_file;
 	char	   *peer_key_file;
 	bool		peer_client_cert_auth;
-	char	   *peer_cert_allowed_cn;
-	bool		peer_cert_allowed_hostname;
-	
-	/* Network settings */
-	char	   *cipher_suites;
-	char	   *cors;
-	char	   *host_whitelist;
-	char	   *metrics;
 } pgraft_parsed_config_t;
 
 /* etcd-compatible core cluster configuration - exact same parameter names and types as etcd */
@@ -80,7 +61,6 @@ extern char	   *pgraft_guc_initial_cluster;
 extern char	   *pgraft_guc_initial_cluster_state;
 extern bool		pgraft_guc_force_new_cluster;
 extern char	   *pgraft_guc_initial_cluster_token;
-extern char	   *pgraft_guc_initial_advertise_peer_urls;
 extern char	   *pgraft_guc_advertise_client_urls;
 extern char	   *pgraft_guc_listen_client_urls;
 extern char	   *pgraft_guc_listen_peer_urls;
@@ -92,17 +72,16 @@ extern int		pgraft_guc_snapshot_count;
 extern int		pgraft_guc_quota_backend_bytes;
 extern int		pgraft_guc_max_request_bytes;
 
-/* etcd-compatible logging settings - exact same parameter names and types as etcd */
-extern char	   *pgraft_guc_log_level;
-extern char	   *pgraft_guc_log_outputs;
-extern char	   *pgraft_guc_log_package_levels;
+/*
+ * Values of pgraft.log_level, in increasing severity.  They match the
+ * constants in pgraft_go.go.
+ */
+#define PGRAFT_LOG_DEBUG	0
+#define PGRAFT_LOG_INFO		1
+#define PGRAFT_LOG_WARN		2
+#define PGRAFT_LOG_ERROR	3
 
-/* etcd-compatible performance settings - exact same parameter names and types as etcd */
-extern int		pgraft_guc_max_snapshots;
-extern int		pgraft_guc_max_wals;
-extern char	   *pgraft_guc_auto_compaction_retention;
-extern char	   *pgraft_guc_auto_compaction_mode;
-extern int		pgraft_guc_compaction_batch_limit;
+extern int		pgraft_guc_log_level;
 
 /* etcd-compatible security settings - exact same parameter names and types as etcd */
 extern bool		pgraft_guc_client_cert_auth;
@@ -115,21 +94,10 @@ extern char	   *pgraft_guc_peer_trusted_ca_file;
 extern char	   *pgraft_guc_peer_cert_file;
 extern char	   *pgraft_guc_peer_key_file;
 extern bool		pgraft_guc_peer_client_cert_auth;
-extern char	   *pgraft_guc_peer_cert_allowed_cn;
-extern bool		pgraft_guc_peer_cert_allowed_hostname;
-extern char	   *pgraft_guc_cipher_suites;
-extern char	   *pgraft_guc_cors;
-extern char	   *pgraft_guc_host_whitelist;
-
-/* etcd-compatible monitoring settings - exact same parameter names and types as etcd */
-extern char	   *pgraft_guc_listen_metrics_urls;
-extern char	   *pgraft_guc_metrics;
 
 /* PostgreSQL-specific settings (not in etcd) */
 extern char	   *pgraft_guc_go_library_path;
 extern int		pgraft_max_log_entries;
-extern int		pgraft_batch_size;
-extern int		pgraft_max_batch_delay;
 extern int		pgraft_write_timeout;
 
 /* GUC functions */
@@ -137,9 +105,10 @@ void		pgraft_guc_init(void);
 void		pgraft_guc_shutdown(void);
 void		pgraft_register_guc_variables(void);
 void		pgraft_validate_configuration(void);
-void		pgraft_warn_unused_settings(void);
 bool		pgraft_check_data_dir(int elevel);
 const char *pgraft_data_dir(void);
+void		pgraft_reject_removed_settings(void);
+void		pgraft_warn_reserved_settings(void);
 
 /* Configuration parsing functions */
 void		pgraft_parse_configuration(pgraft_parsed_config_t *config);

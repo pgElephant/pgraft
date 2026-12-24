@@ -81,6 +81,33 @@ pgraft_apply_max_payload_from_go(void)
 }
 
 /*
+ * pgraft.log_level, as one of the PGRAFT_LOG_* values.  The Go layer reads it
+ * when raft is initialized and again from every pgraft_go_tick(), which the
+ * worker calls after it has processed a configuration reload.
+ *
+ * EXPORTED FOR GO.  Reads one integer that only a configuration reload in
+ * this process changes, so it is safe on any thread.
+ */
+PGDLLEXPORT int
+pgraft_log_level_from_go(void)
+{
+	return pgraft_guc_log_level;
+}
+
+/*
+ * pgraft.max_log_entries: how many entries the Go layer keeps behind a
+ * snapshot when it compacts the raft log.
+ *
+ * EXPORTED FOR GO.  Reads one integer that only a configuration reload in
+ * this process changes, so it is safe on any thread.
+ */
+PGDLLEXPORT unsigned long
+pgraft_log_keep_entries_from_go(void)
+{
+	return (unsigned long) pgraft_max_log_entries;
+}
+
+/*
  * Highest Raft index already applied to this node's state machine, read from
  * the persisted key/value store.  The Go layer uses this to set raft's
  * Config.Applied so that a restart does not redeliver - and re-apply - the

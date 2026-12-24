@@ -36,3 +36,50 @@ SELECT d.setting LIKE '/%' AS absolute,
        d.setting = p.setting OR d.setting LIKE p.setting || '/%' AS inside_data_directory
   FROM pg_settings d, pg_settings p
  WHERE d.name = 'pgraft.data_dir' AND p.name = 'data_directory';
+
+--
+-- Settings that earlier versions accepted without acting on them are gone.
+-- The pgraft prefix is reserved, so a removed or misspelled name is an
+-- error and not a placeholder that looks like a setting.
+--
+SELECT name
+  FROM pg_settings
+ WHERE name IN (
+                'pgraft.initial_advertise_peer_urls',
+                'pgraft.listen_metrics_urls',
+                'pgraft.metrics',
+                'pgraft.log_outputs',
+                'pgraft.log_package_levels',
+                'pgraft.max_snapshots',
+                'pgraft.max_wals',
+                'pgraft.auto_compaction_mode',
+                'pgraft.auto_compaction_retention',
+                'pgraft.compaction_batch_limit',
+                'pgraft.batch_size',
+                'pgraft.max_batch_delay',
+                'pgraft.peer_cert_allowed_cn',
+                'pgraft.peer_cert_allowed_hostname',
+                'pgraft.cipher_suites',
+                'pgraft.cors',
+                'pgraft.host_whitelist')
+ ORDER BY name;
+
+SET pgraft.metrics = 'basic';
+SHOW pgraft.max_snapshots;
+SET pgraft.no_such_setting = 1;
+
+-- The ones that were kept: two now act, two are reserved for a client
+-- listener and default to empty.
+SELECT name || ': ' || vartype || ', ' || context || ', default '
+       || quote_literal(boot_val) AS setting
+  FROM pg_settings
+ WHERE name IN ('pgraft.log_level', 'pgraft.max_log_entries',
+                'pgraft.listen_client_urls', 'pgraft.advertise_client_urls')
+ ORDER BY name;
+
+SELECT enumvals FROM pg_settings WHERE name = 'pgraft.log_level';
+
+SELECT min_val, max_val FROM pg_settings WHERE name = 'pgraft.max_log_entries';
+
+SHOW pgraft.log_level;
+SHOW pgraft.max_log_entries;

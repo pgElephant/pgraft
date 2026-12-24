@@ -2,9 +2,12 @@
 # Configuration
 
 This page lists every configuration parameter pgraft defines. The list
-is taken from the `DefineCustom*Variable` calls in `src/pgraft_guc.c`;
-any `pgraft.*` setting not listed here does not exist, and PostgreSQL
-treats it as an unknown placeholder.
+is taken from the `DefineCustom*Variable` calls in `src/pgraft_guc.c`.
+Any `pgraft.*` setting not listed here does not exist. PostgreSQL
+refuses to set one in a session or with `ALTER SYSTEM`, and discards
+one it finds in `postgresql.conf` with a warning in the server log. A
+setting that pgraft once had and has removed stops the server from
+starting: see [Settings Removed in 3.0](#settings-removed-in-30).
 
 All parameters are set in `postgresql.conf` (or with `ALTER SYSTEM`).
 pgraft must be loaded at server start:
@@ -108,6 +111,7 @@ These parameters are used by pgraft and, except for
 | `pgraft.election_timeout` | integer (ms) | `1000` | 100 to 30000 | sighup |
 | `pgraft.heartbeat_interval` | integer (ms) | `100` | 10 to 10000 | sighup |
 | `pgraft.snapshot_count` | integer | `10000` | 100 to 1000000 | sighup |
+| `pgraft.max_log_entries` | integer | `1000` | 0 to 1000000 | sighup |
 
 `pgraft.election_timeout`
 :   How long a follower waits without hearing from a leader before it
@@ -120,14 +124,26 @@ These parameters are used by pgraft and, except for
 :   Number of applied raft entries after which pgraft takes a snapshot
     and compacts the raft log.
 
+`pgraft.max_log_entries`
+:   Number of raft log entries kept behind a snapshot when the log is
+    compacted. A follower that is behind by no more than this is caught
+    up from the log; one that is further behind receives the whole
+    snapshot, which carries the entire key/value store. A larger value
+    spares lagging followers a snapshot at the cost of a longer log on
+    disk and in memory: between snapshots the log holds up to
+    `pgraft.snapshot_count` entries more than this. `0` keeps nothing
+    behind the snapshot. A change takes effect with a reload, at the
+    next snapshot.
+
 Raft advances in ticks of 100 ms. `election_timeout` and
 `heartbeat_interval` are divided by 100 and rounded down to whole ticks,
 so values below 100 ms, or that are not multiples of 100, do not mean
 what they say: a `heartbeat_interval` below 100 is treated as one tick.
 Keep `election_timeout` about ten times `heartbeat_interval`; pgraft
-warns when it is less than five times. Although these three parameters
-can be changed with a reload, they are read only when the background
-worker starts, so a change takes effect only after a restart.
+warns when it is less than five times. Although `election_timeout`,
+`heartbeat_interval` and `snapshot_count` can be changed with a reload,
+they are read only when the background worker starts, so a change takes
+effect only after a restart.
 
 ## Key/Value Store
 
@@ -169,36 +185,10 @@ entry whatever its own settings say.
     package library directory (`pg_config --pkglibdir`), where
     `make install` puts it. Set this only if the library lives elsewhere.
 
-## Accepted but Not Used
-
-pgraft takes many of its parameter names from etcd. The following are
-defined, so setting them is not an error, and some are checked for
-format at startup, but pgraft does not otherwise act on them. pgraft
-does not open a client or metrics listener. When the background worker
-starts, it logs a warning for each of them that is set to anything but
-its default, so that a setting that does nothing is not mistaken for one
-that does. Leave them out of the configuration. For metrics, read the
-`pgraft.stats` and `pgraft.peer_stats` views over SQL; see
-[Monitoring](../operations/monitoring.md#cumulative-statistics).
+## Waiting for a Commit
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
-| `pgraft.initial_advertise_peer_urls` | string | `http://localhost:2380` | postmaster |
-| `pgraft.listen_client_urls` | string | `http://localhost:2379` | postmaster |
-| `pgraft.advertise_client_urls` | string | `http://localhost:2379` | postmaster |
-| `pgraft.listen_metrics_urls` | string | empty | postmaster |
-| `pgraft.metrics` | string | `basic` | sighup |
-| `pgraft.log_level` | string | `info` | sighup |
-| `pgraft.log_outputs` | string | `default` | sighup |
-| `pgraft.log_package_levels` | string | empty | sighup |
-| `pgraft.max_snapshots` | integer | `5` (range 1 to 100) | sighup |
-| `pgraft.max_wals` | integer | `5` (range 1 to 100) | sighup |
-| `pgraft.auto_compaction_mode` | string | `periodic` | sighup |
-| `pgraft.auto_compaction_retention` | string | `0` | sighup |
-| `pgraft.compaction_batch_limit` | integer | `1000` (range 1 to 10000) | sighup |
-| `pgraft.max_log_entries` | integer | `10000` (range 100 to 1000000) | sighup |
-| `pgraft.batch_size` | integer | `100` (range 1 to 10000) | sighup |
-| `pgraft.max_batch_delay` | integer (ms) | `10` (range 1 to 1000) | sighup |
 | `pgraft.write_timeout` | integer (ms) | `10000` (0 or more) | user |
 
 `pgraft.write_timeout` is how long `pgraft.kv_put()`, `pgraft.kv_delete()`,
@@ -207,9 +197,88 @@ committed and applied before they return `NULL`. Any role can set it for
 its session or transaction, and `0` waits without limit. See
 [Waiting for a commit](sql-functions.md#waiting-for-a-commit).
 
-pgraft writes its messages to the PostgreSQL server log. Use the
-server's own logging settings (`log_min_messages` and so on) to control
-them; `pgraft.log_level` has no effect.
+## Logging
+
+| Parameter | Type | Default | Context |
+|-----------|------|---------|---------|
+| `pgraft.log_level` | enum | `info` | sighup |
+
+`pgraft.log_level`
+:   The lowest level of message that pgraft's raft layer writes to the
+    server log: `debug`, `info`, `warn` or `error`. The raft layer is
+    the part written in Go: raft itself, the peer transport and the raft
+    log. Its messages go straight to the server's standard error and so
+    into the server log, where `log_min_messages` does not filter them.
+    `warn` leaves out the routine messages about elections, connections
+    and snapshots; `error` leaves out warnings too. `debug` adds a
+    message for nearly every raft message sent and received, which is a
+    great deal of output. A change takes effect with a reload.
+    Any other value is an error.
+
+Messages from the rest of pgraft, which start with `pgraft:`, are
+ordinary PostgreSQL log messages. Use the server's own settings
+(`log_min_messages` and so on) for them.
+
+## Reserved Settings
+
+pgraft does not listen for clients; it is used over SQL. Two parameters
+are reserved for a client listener that a later release may add, and
+are empty by default. Leave them empty. Nothing listens at the address
+they name, and when the background worker starts it logs a warning for
+each one that is set, so that it is not mistaken for a setting that
+does something.
+
+| Parameter | Type | Default | Context |
+|-----------|------|---------|---------|
+| `pgraft.listen_client_urls` | string | empty | postmaster |
+| `pgraft.advertise_client_urls` | string | empty | postmaster |
+
+`pgraft.listen_client_urls`
+:   Not used.
+
+`pgraft.advertise_client_urls`
+:   Not used, except that the views `pgraft.member_list`,
+    `pgraft.member_list_legacy`, `pgraft.endpoint_status` and
+    `pgraft.endpoint_health` show its value as this node's client URL.
+
+These are the only parameters pgraft accepts without acting on them.
+
+## Settings Removed in 3.0
+
+Earlier versions defined the following parameters, most of them under
+names taken from etcd, and never acted on them. pgraft 3.0 does not
+have them. Remove them from `postgresql.conf` and from
+`postgresql.auto.conf` (`ALTER SYSTEM RESET`) before you start a server
+with pgraft 3.0: a server whose configuration sets any of them does not
+start, and the message in the server log names each one. Removing them
+changes nothing else, because they had no effect.
+
+| Removed parameter | Instead |
+|-------------------|---------|
+| `pgraft.initial_advertise_peer_urls` | A member's peer address is its URL in `pgraft.initial_cluster`. |
+| `pgraft.listen_metrics_urls`, `pgraft.metrics` | There is no metrics listener. Read `pgraft.stats` and `pgraft.peer_stats` over SQL; see [Monitoring](../operations/monitoring.md#cumulative-statistics). |
+| `pgraft.log_outputs`, `pgraft.log_package_levels` | Messages go to the PostgreSQL server log. `pgraft.log_level` sets their level. |
+| `pgraft.max_snapshots`, `pgraft.max_wals` | The raft log and its latest snapshot are one file, so there are no files to retain. `pgraft.max_log_entries` sets how much of the log is kept. |
+| `pgraft.auto_compaction_mode`, `pgraft.auto_compaction_retention`, `pgraft.compaction_batch_limit` | The key/value store keeps no history to compact. `pgraft.snapshot_count` controls compaction of the raft log. |
+| `pgraft.batch_size`, `pgraft.max_batch_delay` | None. |
+| `pgraft.peer_cert_allowed_cn`, `pgraft.peer_cert_allowed_hostname` | None. A peer is accepted if its certificate is signed by `pgraft.trusted_ca_file`. |
+| `pgraft.cipher_suites` | None. The peer transport uses TLS 1.3, whose cipher suites are not configurable. |
+| `pgraft.cors`, `pgraft.host_whitelist` | None. There is no HTTP listener. |
+
+Four settings that used to do nothing now act: `pgraft.log_level` (see
+[Logging](#logging)), `pgraft.max_log_entries` (see
+[Raft Timing and Snapshots](#raft-timing-and-snapshots)), whose default
+changed from 10000 to 1000 to match what pgraft did before, and
+`pgraft.max_request_bytes` and `pgraft.quota_backend_bytes` (see
+[Key/Value Store](#keyvalue-store)). If your configuration sets one of
+them, check that the value is what you want before upgrading.
+`pgraft.log_level` now accepts only `debug`, `info`, `warn` and
+`error`, and a configuration with another value, such as `panic` or
+`fatal`, is not accepted.
+
+`pgraft.listen_client_urls` and `pgraft.advertise_client_urls` used to
+default to `http://localhost:2379` and are now empty by default; see
+[Reserved Settings](#reserved-settings).
 
 ## TLS for the Peer Transport
 
@@ -303,23 +372,14 @@ pgraft.trusted_ca_file = '/etc/pgraft/tls/ca.crt'
 pgraft.client_cert_auth = on
 ```
 
-### Security Settings That Are Not Used
-
-These parameters are defined for etcd compatibility and have no effect.
 pgraft does not restrict peer certificates by common name or host name
-beyond the checks above, does not let the cipher suites be chosen, and
-has no HTTP listener. The background worker logs a warning at startup
-for each of these that is set.
-
-| Parameter | Type | Default | Context |
-|-----------|------|---------|---------|
-| `pgraft.peer_cert_allowed_cn` | string | empty | postmaster |
-| `pgraft.peer_cert_allowed_hostname` | boolean | `off` | postmaster |
-| `pgraft.cipher_suites` | string | empty | postmaster |
-| `pgraft.cors` | string | empty | postmaster |
-| `pgraft.host_whitelist` | string | empty | postmaster |
+beyond the checks above, and does not let the cipher suites be chosen.
 
 ## Startup Checks
+
+The server does not start when its configuration sets a parameter that
+pgraft has removed; see
+[Settings Removed in 3.0](#settings-removed-in-30).
 
 When the worker starts, pgraft checks the configuration and the worker
 fails to start, with a message in the server log, if:

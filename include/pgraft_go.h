@@ -33,21 +33,11 @@ typedef struct pgraft_go_config {
 	int		listen_client_port;
 	char   *advertise_client_host;
 	int		advertise_client_port;
-	char   *initial_advertise_peer_host;
-	int		initial_advertise_peer_port;
 	int		election_timeout;
 	int		heartbeat_interval;
 	int		snapshot_interval;
 	int		quota_backend_bytes;
 	int		max_request_bytes;
-	int		max_snapshots;
-	int		max_wals;
-	int		auto_compaction_retention;
-	int		auto_compaction_mode;
-	int		compaction_batch_limit;
-	char   *log_level;
-	char   *log_outputs;
-	char   *log_package_levels;
 	int		client_cert_auth;
 	char   *trusted_ca_file;
 	char   *cert_file;
@@ -58,24 +48,6 @@ typedef struct pgraft_go_config {
 	char   *peer_cert_file;
 	char   *peer_key_file;
 	int		peer_client_cert_auth;
-	char   *peer_cert_allowed_cn;
-	int		peer_cert_allowed_hostname;
-	char   *cipher_suites;
-	char   *cors;
-	char   *host_whitelist;
-	char   *listen_metrics_urls;
-	char   *metrics;
-	int		experimental_initial_corrupt_check;
-	char   *experimental_corrupt_check_time;
-	char   *experimental_enable_v2v3;
-	int		experimental_enable_lease_checkpoint;
-	int		experimental_compaction_batch_limit;
-	int		experimental_peer_skip_client_san_verification;
-	int		experimental_self_signed_cert_validity;
-	char   *experimental_watch_progress_notify_interval;
-	int		max_log_entries;
-	int		batch_size;
-	int		max_batch_delay;
 } pgraft_go_config_t;
 
 /*

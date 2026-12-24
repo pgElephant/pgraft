@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -34,8 +34,9 @@ torn or corrupt record), the member list the Go layer reports,
 leadership transfer (which targets are refused, which follower is
 picked, and how the outcome is recognised), the rewrite of the log
 that `pgraft.force_new_cluster` asks for, the counters behind
-`pgraft.stats`, and TLS for the peer
-transport: mutual certificate authentication, refusal of a peer
+`pgraft.stats`, the filtering of messages by `pgraft.log_level`, the
+log tail that `pgraft.max_log_entries` keeps behind a snapshot, and TLS
+for the peer transport: mutual certificate authentication, refusal of a peer
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.
 
@@ -52,6 +53,9 @@ checks:
 - privileges: what `PUBLIC` may call and read, and what it may not
 - that every view can be selected
 - that `pgraft.write_timeout` can be set by any role
+- that the removed settings are gone and a `pgraft.*` name that is not
+  a setting is an error, and the defaults of `pgraft.log_level`,
+  `pgraft.max_log_entries` and the reserved client URL settings
 - the key/value store: a value of 120 kB, keys listed in byte order, the
   refusal of an entry larger than `pgraft.max_request_bytes`, and the
   store's size returning to what it was once the keys are deleted
@@ -109,6 +113,9 @@ the learner checks, and checks:
   do, when it is not set, is relative, or is inside the PostgreSQL data
   directory, also through a symbolic link or `..`, and nothing is
   written there
+- settings: `pgraft.log_level` and `pgraft.max_log_entries` taking
+  effect on a reload, a server that does not start with a removed
+  setting in its configuration, and the warning for a reserved one
 
 It needs no running server, and the `openssl` command for the TLS
 certificates. The comment at the top of the script lists

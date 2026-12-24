@@ -31,6 +31,11 @@ extern int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const
 // proposals are refused.
 extern unsigned long pgraft_apply_max_payload_from_go(void);
 
+// pgraft.log_level and pgraft.max_log_entries as they are now; both may
+// change on a configuration reload.
+extern int pgraft_log_level_from_go(void);
+extern unsigned long pgraft_log_keep_entries_from_go(void);
+
 // A slot of the C apply queue carries an entry of up to
 // pgraft_apply_inline_payload_from_go() bytes itself.  A larger one is handed
 // over as a malloc'd, NUL-terminated copy that the worker frees.
@@ -72,21 +77,11 @@ typedef struct pgraft_go_config {
 	int		listen_client_port;
 	char   *advertise_client_host;
 	int		advertise_client_port;
-	char   *initial_advertise_peer_host;
-	int		initial_advertise_peer_port;
 	int		election_timeout;
 	int		heartbeat_interval;
 	int		snapshot_interval;
 	int		quota_backend_bytes;
 	int		max_request_bytes;
-	int		max_snapshots;
-	int		max_wals;
-	int		auto_compaction_retention;
-	int		auto_compaction_mode;
-	int		compaction_batch_limit;
-	char   *log_level;
-	char   *log_outputs;
-	char   *log_package_levels;
 	int		client_cert_auth;
 	char   *trusted_ca_file;
 	char   *cert_file;
@@ -97,24 +92,6 @@ typedef struct pgraft_go_config {
 	char   *peer_cert_file;
 	char   *peer_key_file;
 	int		peer_client_cert_auth;
-	char   *peer_cert_allowed_cn;
-	int		peer_cert_allowed_hostname;
-	char   *cipher_suites;
-	char   *cors;
-	char   *host_whitelist;
-	char   *listen_metrics_urls;
-	char   *metrics;
-	int		experimental_initial_corrupt_check;
-	char   *experimental_corrupt_check_time;
-	char   *experimental_enable_v2v3;
-	int		experimental_enable_lease_checkpoint;
-	int		experimental_compaction_batch_limit;
-	int		experimental_peer_skip_client_san_verification;
-	int		experimental_self_signed_cert_validity;
-	char   *experimental_watch_progress_notify_interval;
-	int		max_log_entries;
-	int		batch_size;
-	int		max_batch_delay;
 } pgraft_go_config;
 */
 import "C"
@@ -266,8 +243,43 @@ func peerHeardRecently(id uint64, now time.Time) bool {
 	return ok && now.Sub(last) <= peerActivityWindow
 }
 
-// Debug logging control
+// Levels of pgraft.log_level, in increasing severity.  They match the
+// PGRAFT_LOG_* values in pgraft_guc.h.
+const (
+	logLevelDebug int32 = iota
+	logLevelInfo
+	logLevelWarn
+	logLevelError
+)
+
+// logLevel is the lowest level that is logged.  These messages go straight
+// to the server's stderr, so log_min_messages does not filter them.
+var logLevel atomic.Int32
+
+// Debug logging control: pgraft.set_debug() turns debug messages on whatever
+// the level is.
 var debugEnabled atomic.Bool
+
+func init() {
+	logLevel.Store(logLevelInfo)
+}
+
+// setLogLevel installs a level, treating a value out of range as info.
+func setLogLevel(level int32) {
+	if level < logLevelDebug || level > logLevelError {
+		level = logLevelInfo
+	}
+	logLevel.Store(level)
+}
+
+// refreshLogLevel reads pgraft.log_level from the C side.
+func refreshLogLevel() {
+	setLogLevel(int32(C.pgraft_log_level_from_go()))
+}
+
+func logEnabled(level int32) bool {
+	return level >= logLevel.Load()
+}
 
 func logMessage(level string, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
@@ -275,7 +287,9 @@ func logMessage(level string, format string, args ...interface{}) {
 }
 
 func logInfo(format string, args ...interface{}) {
-	logMessage("INFO", format, args...)
+	if logEnabled(logLevelInfo) {
+		logMessage("INFO", format, args...)
+	}
 }
 
 func logError(format string, args ...interface{}) {
@@ -283,7 +297,51 @@ func logError(format string, args ...interface{}) {
 }
 
 func logWarning(format string, args ...interface{}) {
-	logMessage("WARNING", format, args...)
+	if logEnabled(logLevelWarn) {
+		logMessage("WARNING", format, args...)
+	}
+}
+
+// raftLogger passes the raft library's own messages through pgraft.log_level.
+// The library's default logger writes everything from info up to stderr.
+type raftLogger struct{}
+
+func (raftLogger) Debug(v ...interface{}) { debugLog("raft: %s", fmt.Sprint(v...)) }
+func (raftLogger) Debugf(format string, v ...interface{}) {
+	debugLog("raft: "+format, v...)
+}
+func (raftLogger) Info(v ...interface{}) { logInfo("raft: %s", fmt.Sprint(v...)) }
+func (raftLogger) Infof(format string, v ...interface{}) {
+	logInfo("raft: "+format, v...)
+}
+func (raftLogger) Warning(v ...interface{}) { logWarning("raft: %s", fmt.Sprint(v...)) }
+func (raftLogger) Warningf(format string, v ...interface{}) {
+	logWarning("raft: "+format, v...)
+}
+func (raftLogger) Error(v ...interface{}) { logError("raft: %s", fmt.Sprint(v...)) }
+func (raftLogger) Errorf(format string, v ...interface{}) {
+	logError("raft: "+format, v...)
+}
+
+// Fatal and Panic keep what the library expects of them: the first ends the
+// process and the second panics, which startRaftNode turns into an error.
+func (raftLogger) Fatal(v ...interface{}) {
+	logMessage("FATAL", "raft: %s", fmt.Sprint(v...))
+	os.Exit(1)
+}
+func (raftLogger) Fatalf(format string, v ...interface{}) {
+	logMessage("FATAL", "raft: "+format, v...)
+	os.Exit(1)
+}
+func (raftLogger) Panic(v ...interface{}) {
+	msg := fmt.Sprint(v...)
+	logMessage("PANIC", "raft: %s", msg)
+	panic(msg)
+}
+func (raftLogger) Panicf(format string, v ...interface{}) {
+	msg := fmt.Sprintf(format, v...)
+	logMessage("PANIC", "raft: %s", msg)
+	panic(msg)
 }
 
 // NewPersistentStorage opens the node's raft storage in dataDir, migrating a
@@ -1092,10 +1150,11 @@ func getNetworkLatency() float64 {
 	return 1.0 // milliseconds
 }
 
-// Debug logging function that respects log level
+// debugLog logs at debug level: with pgraft.log_level = debug, or after
+// pgraft.set_debug(true).
 func debugLog(format string, args ...interface{}) {
-	if debugEnabled.Load() {
-		logInfo(format, args...)
+	if debugEnabled.Load() || logEnabled(logLevelDebug) {
+		logMessage("DEBUG", format, args...)
 	}
 }
 
@@ -1130,12 +1189,12 @@ func pgraft_go_start() C.int {
 	defer raftMutex.Unlock()
 
 	if atomic.LoadInt32(&running) == 1 {
-		logInfo("WARNING - Already running")
+		logWarning("already running")
 		return 0
 	}
 
 	if atomic.LoadInt32(&initialized) == 0 {
-		logInfo("ERROR - not initialized")
+		logError("not initialized")
 		return -1
 	}
 
@@ -1424,6 +1483,9 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		}
 	}()
 
+	refreshLogLevel()
+	raft.SetLogger(raftLogger{})
+
 	// Extract configuration from C struct
 	nodeID := int(config.node_id)
 	address := C.GoString(config.address)
@@ -1549,7 +1611,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	defer raftMutex.Unlock()
 
 	if atomic.LoadInt32(&initialized) == 1 {
-		logInfo("WARNING - Node already initialized, skipping")
+		logWarning("node already initialized, skipping")
 		return 0 // Already initialized
 	}
 
@@ -2569,12 +2631,14 @@ func pgraft_go_free_string(str *C.char) {
 }
 
 // pgraft_go_tick used to drive raft's logical clock from the background
-// worker's loop.  Ticks now come from tickLoop, a goroutine of their own, so
-// this is a no-op kept because the C side still calls it.  It returns 0 while
-// the internal ticker is running and -1 otherwise.
+// worker's loop.  Ticks now come from tickLoop, a goroutine of their own.
+// The worker still calls this once per loop, after it has processed any
+// configuration reload, so pgraft.log_level is picked up here.  It returns 0
+// while the internal ticker is running and -1 otherwise.
 //
 //export pgraft_go_tick
 func pgraft_go_tick() C.int {
+	refreshLogLevel()
 	if atomic.LoadInt32(&running) == 0 {
 		return -1
 	}
@@ -2623,7 +2687,7 @@ func raftProcessingLoop() {
 
 	// Safety check
 	if raftNode == nil {
-		logInfo("CRITICAL ERROR - raftNode is nil in processing loop")
+		logError("raftNode is nil in processing loop")
 		return
 	}
 
@@ -2708,7 +2772,7 @@ func processReady(rd raft.Ready) {
 		status.RaftState.String(), status.Term, status.Lead)
 
 	if raftStorage == nil {
-		logInfo("ERROR - raftStorage is nil, cannot process Ready")
+		logError("raftStorage is nil, cannot process Ready")
 		return
 	}
 	readyStats.observe(rd, raftConfig.ID, time.Now())
@@ -5059,14 +5123,13 @@ func collectSnapshot() {
 	replicationState.lastSnapshotIndex = snapshot.Metadata.Index
 	replicationState.replicationMutex.Unlock()
 
-	// Keep a small tail of entries so a slightly lagging follower can still be
-	// caught up with an append rather than a full snapshot transfer.  The log
-	// is never compacted beyond the snapshot, which is what the state
-	// machine image covers.
-	const keepEntries = 1000
+	// Keep a tail of pgraft.max_log_entries entries so a slightly lagging
+	// follower can still be caught up with an append rather than a full
+	// snapshot transfer.  The log is never compacted beyond the snapshot,
+	// which is what the state machine image covers.
+	keepEntries := uint64(C.pgraft_log_keep_entries_from_go())
 
-	if snapshot.Metadata.Index > keepEntries {
-		compactIndex := snapshot.Metadata.Index - keepEntries
+	if compactIndex, ok := compactionIndex(snapshot.Metadata.Index, keepEntries); ok {
 		if err := raftStorage.Compact(compactIndex); err != nil &&
 			err != raft.ErrCompacted {
 			logError("failed to compact log to index %d: %v", compactIndex, err)
@@ -5078,6 +5141,16 @@ func collectSnapshot() {
 		logInfo("snapshotted at index %d (%d bytes of state)",
 			snapshot.Metadata.Index, len(data))
 	}
+}
+
+// compactionIndex is the index to compact the log up to after a snapshot at
+// snapIndex, when keep entries are to stay behind the snapshot.  It reports
+// false when the log does not reach back that far and nothing is compacted.
+func compactionIndex(snapIndex, keep uint64) (uint64, bool) {
+	if snapIndex <= keep {
+		return 0, false
+	}
+	return snapIndex - keep, true
 }
 
 // requestReconnect enqueues a reconnection request without ever blocking the

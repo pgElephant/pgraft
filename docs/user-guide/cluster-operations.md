@@ -408,11 +408,12 @@ psql -c "SELECT * FROM pgraft.get_nodes();"
 
 pgraft takes a snapshot and compacts the raft log automatically every
 `pgraft.snapshot_count` applied entries (default 10000), keeping the
-most recent 1000 entries so that a follower that is slightly behind
-can catch up without a full snapshot:
+most recent `pgraft.max_log_entries` entries (default 1000) so that a
+follower that is slightly behind can catch up without a full snapshot:
 
 ```ini
 pgraft.snapshot_count = 10000
+pgraft.max_log_entries = 1000
 ```
 
 ### Manual Snapshot

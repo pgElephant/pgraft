@@ -880,12 +880,18 @@ in `pgraft.log_get_stats()` describes the separate log used by the legacy
 ```sql
 SELECT * FROM pgraft.member_list;
 
- memberID |    peerURLs     |   clientURLs    |  status
-----------+-----------------+-----------------+----------
- 1        | 10.0.0.1:7001   | 10.0.0.1:7001   | follower
- 2        | 10.0.0.2:7002   | 10.0.0.2:7002   | leader
- 3        | 10.0.0.3:7003   | 10.0.0.3:7003   | unavailable
+ memberID |    peerURLs     | clientURLs |  status
+----------+-----------------+------------+-------------
+ 1        | 10.0.0.1:7001   |            | follower
+ 2        | 10.0.0.2:7002   |            | leader
+ 3        | 10.0.0.3:7003   |            | unavailable
 ```
+
+`"clientURLs"`, and `"endpoint"` in `pgraft.endpoint_status` and
+`pgraft.endpoint_health`, show `pgraft.advertise_client_urls` for the
+node the query runs on. The setting is empty by default, because pgraft
+has no client listener; see
+[Reserved Settings](configuration.md#reserved-settings).
 
 `unavailable` means the `active` flag from `pgraft.get_nodes_from_raft()` is
 `false`. A member whose flag is `null` is listed as `follower`, so run this on

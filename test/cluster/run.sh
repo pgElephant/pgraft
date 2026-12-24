@@ -48,6 +48,11 @@
 #                        pgraft.data_dir is not set, is relative, or is
 #                        inside the PostgreSQL data directory, also through
 #                        a symbolic link or ".."; nothing is written there
+#  16. settings          pgraft.log_level filters the raft layer's messages
+#                        and pgraft.max_log_entries sets how much log stays
+#                        behind a snapshot, both on a reload; a server with a
+#                        removed setting in its configuration does not start,
+#                        and a reserved one is warned about
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.  The TLS step needs the openssl command.
@@ -1282,6 +1287,109 @@ wait_for 30 "raft to start on node4" logged_since 4 "$mark" \
     && pass "raft starts with pgraft.data_dir outside the data directory" \
     || fail "raft did not start with pgraft.data_dir outside the data directory"
 stop_node 4
+
+# ---------------------------------------------------------------------------
+log "16. settings"
+if leader=$(wait_leader 60 1 2 3); then
+    # pgraft.log_level filters the raft layer's messages and follows a
+    # reload.  With pgraft.snapshot_count = 100, 250 writes take at least two
+    # snapshots, each of which logs a line at level info.
+    q "$leader" "ALTER SYSTEM SET pgraft.log_level = 'error'" >/dev/null
+    q "$leader" "SELECT pg_reload_conf()" >/dev/null
+    sleep 3
+    lvl_mark=$(log_lines "$leader")
+    r=$(q "$leader" "SELECT count(*) FROM generate_series(1, 250) k
+                     WHERE pgraft.kv_put('lvl_quiet_' || k, 'x')")
+    [ "$r" = 250 ] && pass "250 writes with pgraft.log_level = error" \
+                   || fail "$r of 250 writes with pgraft.log_level = error"
+    sleep 2
+    if logged_since "$leader" "$lvl_mark" "snapshotted at index"; then
+        fail "an info message was logged with pgraft.log_level = error"
+    else
+        pass "no info message is logged with pgraft.log_level = error"
+    fi
+
+    # Back to info, and keep 10 entries behind a snapshot instead of 1000.
+    q "$leader" "ALTER SYSTEM RESET pgraft.log_level" >/dev/null
+    q "$leader" "ALTER SYSTEM SET pgraft.max_log_entries = 10" >/dev/null
+    q "$leader" "SELECT pg_reload_conf()" >/dev/null
+    sleep 3
+    lvl_mark=$(log_lines "$leader")
+    q "$leader" "SELECT count(*) FROM generate_series(1, 250) k
+                 WHERE pgraft.kv_put('lvl_loud_' || k, 'x')" >/dev/null
+    wait_for 30 "a snapshot to be logged" logged_since "$leader" "$lvl_mark" \
+            "snapshotted at index [0-9]+ .* and compacted log to [0-9]+" \
+        && pass "info messages are logged again after the reload" \
+        || fail "no snapshot was logged after pgraft.log_level was reset"
+    line=$(awk -v start="$lvl_mark" 'NR > start && /compacted log to/' \
+               "$WORKDIR/node$leader.log" | tail -n 1)
+    snap_index=$(sed -E 's/.*snapshotted at index ([0-9]+).*/\1/' <<< "$line")
+    compact_index=$(sed -E 's/.*compacted log to ([0-9]+).*/\1/' <<< "$line")
+    if [[ "$snap_index" =~ ^[0-9]+$ && "$compact_index" =~ ^[0-9]+$ ]] \
+            && [ $((snap_index - compact_index)) = 10 ]; then
+        pass "the log keeps pgraft.max_log_entries = 10 entries behind the snapshot"
+    else
+        fail "snapshot at '$snap_index' compacted the log to '$compact_index', not 10 behind"
+    fi
+    q "$leader" "ALTER SYSTEM RESET pgraft.max_log_entries" >/dev/null
+    q "$leader" "SELECT pg_reload_conf()" >/dev/null
+    for n in 1 2 3; do
+        wait_for 30 "lvl_loud_250 on node$n" kv_is "$n" lvl_loud_250 x \
+            && pass "node$n holds the last write" || fail "node$n lacks the last write"
+    done
+else
+    fail "no leader agreed by all three nodes before the settings test"
+fi
+
+# A server whose configuration sets removed settings does not start, and the
+# error names all of them.  Node 4 is a cluster of its own here.
+create_node 4
+configure 4 new settings-test 4
+cat >> "$(datadir 4)/postgresql.conf" <<EOF
+pgraft.max_snapshots = 5
+pgraft.metrics = 'basic'
+EOF
+set_mark=0
+[ -f "$WORKDIR/node4.log" ] && set_mark=$(log_lines 4)
+if "$bindir/pg_ctl" -D "$(datadir 4)" -l "$WORKDIR/node4.log" -w -t 30 start >/dev/null 2>&1; then
+    fail "the server started with removed settings in its configuration"
+    "$bindir/pg_ctl" -D "$(datadir 4)" -m immediate stop >/dev/null 2>&1
+else
+    pass "the server refuses to start with removed settings"
+fi
+logged_since 4 "$set_mark" \
+        'parameters "pgraft.metrics", "pgraft.max_snapshots" are set, but pgraft no longer has them' \
+    && pass "the error names both removed settings" \
+    || fail "the error does not name the removed settings"
+
+# Without them it starts.  A reserved setting is warned about, and a name
+# pgraft does not define is discarded with a warning.
+grep -v -E '^pgraft\.(max_snapshots|metrics) ' "$(datadir 4)/postgresql.conf" \
+    > "$WORKDIR/node4.conf"
+mv "$WORKDIR/node4.conf" "$(datadir 4)/postgresql.conf"
+cat >> "$(datadir 4)/postgresql.conf" <<EOF
+pgraft.listen_client_urls = 'http://127.0.0.1:2379'
+pgraft.no_such_setting = 1
+EOF
+set_mark=$(log_lines 4)
+start_node 4
+if q 4 "SELECT 1" >/dev/null 2>&1; then
+    pass "the server starts once the removed settings are gone"
+    wait_for 30 "the warning about the reserved setting" logged_since 4 "$set_mark" \
+            '"pgraft.listen_client_urls" is set but has no effect' \
+        && pass "the reserved setting is reported as having no effect" \
+        || fail "the reserved setting is not reported"
+    logged_since 4 "$set_mark" 'invalid configuration parameter name "pgraft.no_such_setting"' \
+        && pass "a setting pgraft does not define is reported" \
+        || fail "a setting pgraft does not define is not reported"
+    err=$(q 4 "SET pgraft.cipher_suites = 'x'" 2>&1)
+    grep -q 'invalid configuration parameter name "pgraft.cipher_suites"' <<< "$err" \
+        && pass "setting a removed setting in a session is an error" \
+        || fail "setting a removed setting in a session gave '$err'"
+    stop_node 4
+else
+    fail "the server does not start once the removed settings are gone"
+fi
 
 # ---------------------------------------------------------------------------
 log "shutting down"
