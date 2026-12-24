@@ -99,7 +99,7 @@ pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
 pgraft.listen_peer_urls = 'http://127.0.0.1:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/data/raft1'
 
 # Logging for debugging
@@ -126,7 +126,7 @@ pgraft.name = 'node2'
 pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
 pgraft.listen_peer_urls = 'http://127.0.0.1:7002'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/data/raft2'
 
 # Logging for debugging
@@ -153,7 +153,7 @@ pgraft.name = 'node3'
 pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
 pgraft.listen_peer_urls = 'http://127.0.0.1:7003'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/data/raft3'
 
 # Logging for debugging
@@ -291,7 +291,7 @@ pgraft.name = 'node4'
 pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003,node4=http://127.0.0.1:7004'
 pgraft.listen_peer_urls = 'http://127.0.0.1:7004'
 pgraft.initial_cluster_state = 'existing'
-pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # The token the cluster has
 pgraft.data_dir = '/data/raft4'
 ```
 

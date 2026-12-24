@@ -46,6 +46,8 @@ checks:
 - that every function taking arguments is `STRICT` and returns NULL for
   NULL input
 - privileges: what `PUBLIC` may call and read, and what it may not
+- that the cluster token is not shown by its setting, a view or a
+  function, and that `pgraft.cluster_info` works for an ordinary role
 - that every view can be selected
 - that the only voting member cannot be removed, and goes on working
 
@@ -80,12 +82,14 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - a node added to a cluster without writes, also when the leader changes
   before the node starts, while every snapshot is older than its addition
 - `remove_node` and `add_node` with a node rejoining as `existing`
-- rejection of a peer with the wrong `pgraft.initial_cluster_token`
+- rejection of a peer with the wrong `pgraft.initial_cluster_token`, and
+  that no server log holds a token
 - a key/value write whose store file cannot be written at first
 - a write that waits when the leader loses its majority: the leader stops
   reporting itself as leader, and the write is reported as unknown
 - the errors for a member that is not written correctly, and for a peer
   port that is in use
+- that raft runs with the default token, and warns about it once
 
 It needs no running server. The comment at the top of the script lists
 its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.

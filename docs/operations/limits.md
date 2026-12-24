@@ -60,8 +60,10 @@ file.
   record, is accepted if it holds only this member's files, and the
   record is added. A node whose copied state is refused must be added
   back as a new member, with an empty directory. If the cluster token is
-  changed on purpose, on every node, remove `pgraft_identity.json` on
-  each of them.
+  changed on purpose, follow
+  [Changing the Cluster Token](../user-guide/cluster-operations.md#changing-the-cluster-token).
+  A short token can be guessed from its digest, so keep the file, and
+  backups of it, as private as the token.
 - Put it on durable local storage. Raft's safety depends on a node never
   forgetting what it has acknowledged. A node that loses or rolls back
   this directory must not simply be restarted: remove it with
@@ -120,8 +122,9 @@ messages to find the cause.
   listener.
 - Peers authenticate each other with an HMAC handshake keyed by
   `pgraft.initial_cluster_token`; every node must use the same token.
-  Choose a token that is hard to guess and keep it out of world-readable
-  files.
+  Choose a long random token and keep it out of world-readable files.
+  Whoever can reach the peer port can start a handshake and test guesses
+  against the answer, so a short token does not protect the port.
 - Raft traffic is **not encrypted**. TLS is not implemented, and the
   `pgraft.*` TLS settings are accepted but ignored. Allow the peer port
   only from the cluster's own nodes with a firewall, or run the cluster

@@ -219,8 +219,8 @@ pgraft_init_from_gucs(void)
 	config.max_batch_delay = pgraft_max_batch_delay;
 	
 	/* Use etcd-compatible GUC variables */
-	cluster_id = pgraft_guc_initial_cluster_token;
-	if (!cluster_id || strlen(cluster_id) == 0) {
+	cluster_id = pstrdup(pgraft_get_cluster_token());
+	if (strlen(cluster_id) == 0) {
 		elog(ERROR, "pgraft: pgraft_guc_initial_cluster_token must be set");
 		return -1;
 	}

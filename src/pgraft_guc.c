@@ -12,6 +12,7 @@
 #include "../include/pgraft_guc.h"
 #include "utils/guc.h"
 #include "utils/elog.h"
+#include "miscadmin.h"
 #include <limits.h>
 #include <string.h>
 #include <ctype.h>
@@ -21,7 +22,7 @@ char	   *pgraft_guc_name = NULL;
 char	   *pgraft_guc_data_dir = NULL;
 char	   *pgraft_guc_initial_cluster = NULL;
 char	   *pgraft_guc_initial_cluster_state = NULL;
-char	   *pgraft_guc_initial_cluster_token = NULL;
+char	   *pgraft_guc_initial_cluster_token = NULL;	/* what SHOW prints */
 char	   *pgraft_guc_initial_advertise_peer_urls = NULL;
 char	   *pgraft_guc_advertise_client_urls = NULL;
 char	   *pgraft_guc_listen_client_urls = NULL;
@@ -70,6 +71,88 @@ char	   *pgraft_guc_go_library_path = "";
 int			pgraft_max_log_entries = 10000;
 int			pgraft_batch_size = 100;
 int			pgraft_max_batch_delay = 10;
+
+/* The cluster token; see pgraft_check_cluster_token() */
+static const char *pgraft_cluster_token = NULL;
+
+const char *
+pgraft_get_cluster_token(void)
+{
+	return pgraft_cluster_token ? pgraft_cluster_token : "";
+}
+
+/* Before PostgreSQL 16 the values of settings were plain malloc'd memory. */
+#if PG_VERSION_NUM >= 160000
+#define pgraft_guc_alloc(size)	guc_malloc(LOG, (size))
+#define pgraft_guc_release(ptr) guc_free(ptr)
+#else
+#define pgraft_guc_alloc(size)	malloc(size)
+#define pgraft_guc_release(ptr) free(ptr)
+#endif
+
+/*
+ * Check hook of pgraft.initial_cluster_token: put the token aside, for the
+ * assign hook, and leave a fixed text as the value of the setting.
+ *
+ * Marking the setting GUC_SUPERUSER_ONLY would hide the token too, but the
+ * view pgraft.cluster_info reads the setting as the role that queries it, and
+ * would fail for ordinary roles until its definition is replaced.  A show
+ * hook is not enough: pg_settings.reset_val is the stored value.
+ *
+ * This must not fail with the default message, which quotes the value.
+ */
+static bool
+pgraft_check_cluster_token(char **newval, void **extra, GucSource source)
+{
+	const char *shown = PGRAFT_TOKEN_HIDDEN;
+	char	   *token;
+	char	   *value;
+
+	(void) source;
+
+	if (*newval == NULL)
+		return true;
+
+	/*
+	 * A reload compares the shown values to find out whether the setting has
+	 * been changed and needs a restart, so show a changed token differently.
+	 * The value is only compared then, and never becomes the setting's.
+	 */
+	if ((*newval)[0] == '\0')
+		shown = "";
+	else if (!process_shared_preload_libraries_in_progress &&
+			 strcmp(*newval, pgraft_get_cluster_token()) != 0)
+		shown = "(hidden, changed)";
+
+	token = pgraft_guc_alloc(strlen(*newval) + 1);
+	value = pgraft_guc_alloc(strlen(shown) + 1);
+	if (token == NULL || value == NULL)
+	{
+		if (token != NULL)
+			pgraft_guc_release(token);
+		if (value != NULL)
+			pgraft_guc_release(value);
+		GUC_check_errcode(ERRCODE_OUT_OF_MEMORY);
+		GUC_check_errmsg("out of memory");
+		return false;
+	}
+	strcpy(token, *newval);
+	strcpy(value, shown);
+
+	pgraft_guc_release(*newval);
+	*newval = value;
+	*extra = token;
+	return true;
+}
+
+/* The token stays allocated for as long as the setting has this value. */
+static void
+pgraft_assign_cluster_token(const char *newval, void *extra)
+{
+	(void) newval;
+
+	pgraft_cluster_token = (const char *) extra;
+}
 
 /*
  * Register GUC variables
@@ -129,13 +212,13 @@ pgraft_register_guc_variables(void)
 
 	DefineCustomStringVariable("pgraft.initial_cluster_token",
 							   "Initial cluster token (same as etcd initial-cluster-token)",
-							   "Token to prevent accidental cross-cluster communication",
+							   "Shared secret with which the members authenticate each other; its value is not shown",
 							   &pgraft_guc_initial_cluster_token,
-							   "etcd-cluster",
+							   PGRAFT_DEFAULT_TOKEN,
 							   PGC_POSTMASTER,
 							   0,
-							   NULL,
-							   NULL,
+							   pgraft_check_cluster_token,
+							   pgraft_assign_cluster_token,
 							   NULL);
 
 	DefineCustomStringVariable("pgraft.initial_advertise_peer_urls",
@@ -618,10 +701,17 @@ void
 pgraft_validate_configuration(void)
 {
 	/* Validate core cluster configuration */
-	if (!pgraft_guc_initial_cluster_token || strlen(pgraft_guc_initial_cluster_token) == 0)
+	if (strlen(pgraft_get_cluster_token()) == 0)
 	{
 		elog(ERROR, "pgraft: initial_cluster_token must be set");
 	}
+
+	/* Somebody has copied what SHOW prints into the configuration. */
+	if (strcmp(pgraft_get_cluster_token(), PGRAFT_TOKEN_HIDDEN) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: initial_cluster_token is set to the text that is shown in its place"),
+				 errhint("Set pgraft.initial_cluster_token to the cluster's token.")));
 
 	if (!pgraft_guc_listen_peer_urls || strlen(pgraft_guc_listen_peer_urls) == 0)
 	{
@@ -752,9 +842,9 @@ pgraft_validate_configuration(void)
 	}
 
 	elog(INFO, "pgraft: configuration validation completed successfully");
-	elog(DEBUG1, "pgraft: name='%s', initial_cluster_token='%s', listen_peer_urls='%s'", 
+	/* The cluster token is a secret and is never logged. */
+	elog(DEBUG1, "pgraft: name='%s', listen_peer_urls='%s'",
 		 pgraft_guc_name ? pgraft_guc_name : "(null)",
-		 pgraft_guc_initial_cluster_token ? pgraft_guc_initial_cluster_token : "(null)",
 		 pgraft_guc_listen_peer_urls ? pgraft_guc_listen_peer_urls : "(null)");
 }
 
@@ -805,6 +895,21 @@ static const pgraft_unused_setting pgraft_unused_settings[] = {
 	{"pgraft.cors", "", true},
 	{"pgraft.host_whitelist", "", true},
 };
+
+/*
+ * Warn if the cluster token is the default, written out or not.  The token is
+ * what the members authenticate each other with, and this one is known to
+ * everyone.  Raft starts all the same, so that existing clusters keep working.
+ */
+void
+pgraft_warn_default_token(void)
+{
+	if (strcmp(pgraft_get_cluster_token(), PGRAFT_DEFAULT_TOKEN) == 0)
+		ereport(WARNING,
+				(errmsg("pgraft: initial_cluster_token has its default value, which protects nothing"),
+				 errdetail("Anyone who can reach the peer port can act as a member of the cluster."),
+				 errhint("Set pgraft.initial_cluster_token to a random value, such as the output of \"openssl rand -hex 32\", that is the same on every node.")));
+}
 
 /*
  * Warn about every setting that pgraft accepts but does not use and that is
@@ -1111,7 +1216,7 @@ pgraft_parse_configuration(pgraft_parsed_config_t *config)
 	/* Parse cluster configuration */
 	pgraft_parse_initial_cluster(pgraft_guc_initial_cluster, &config->cluster_members, &config->cluster_member_count);
 	config->cluster_state = pgraft_guc_initial_cluster_state ? pstrdup(pgraft_guc_initial_cluster_state) : NULL;
-	config->cluster_token = pgraft_guc_initial_cluster_token ? pstrdup(pgraft_guc_initial_cluster_token) : NULL;
+	config->cluster_token = pstrdup(pgraft_get_cluster_token());
 	
 	/* Parse URL lists */
 	pgraft_parse_url_list(pgraft_guc_listen_peer_urls, &config->peer_urls);

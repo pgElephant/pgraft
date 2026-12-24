@@ -515,6 +515,7 @@ log "10. peer authentication"
 term_before=$(q "$leader" "SELECT pgraft.get_term()")
 create_node 4
 configure 4 new wrong-token 4 2 3
+echo "log_min_messages = debug1" >> "$(datadir 4)/postgresql.conf"
 start_node 4
 sleep 5
 # The handshake is mutual, so whichever side checks the other's proof first
@@ -535,6 +536,13 @@ l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
     && pass "node$leader is still the leader" || fail "leadership changed to '$l'"
 [ "$(q "$leader" "SELECT pgraft.get_term()")" = "$term_before" ] \
     && pass "term unchanged" || fail "term changed"
+
+# The impostor logged at the debug level.
+if grep -F -q -e "$TOKEN" -e wrong-token "$WORKDIR"/node[1234].log; then
+    fail "a cluster token is in a server log"
+else
+    pass "no cluster token is in a server log"
+fi
 
 # ---------------------------------------------------------------------------
 log "11. write without a majority"
@@ -594,6 +602,24 @@ echo "pgraft.initial_cluster = 'node4=http://127.0.0.1:$(peerport 1)'" \
     >> "$(datadir 4)/postgresql.conf"
 refused "could not listen for peers on 127.0.0.1:$(peerport 1)" \
     "pgraft.listen_peer_urls = 'http://127.0.0.1:$(peerport 1)'"
+
+# The default token works, with one warning at the start.
+create_node 4
+configure 4 new "$TOKEN" 4
+sed -i.bak '/^pgraft.initial_cluster_token/d' "$(datadir 4)/postgresql.conf"
+: > "$WORKDIR/node4.log"
+start_node 4
+q 4 "CREATE EXTENSION pgraft" >/dev/null
+wait_for 30 "node4 to lead" is_leader 4 \
+    && pass "raft runs with the default token" || fail "raft does not run with the default token"
+r=$(grep -c "WARNING:.*initial_cluster_token has its default value" "$WORKDIR/node4.log")
+[ "$r" = 1 ] && pass "one warning about the default token" \
+             || fail "$r warnings about the default token"
+grep -q "etcd-cluster" "$WORKDIR/node4.log" \
+    && fail "the log shows the default token" || pass "the log does not show the default token"
+grep -q "initial_cluster_token has its default value" "$WORKDIR"/node[123].log \
+    && fail "a token of its own gives the warning too" || pass "no warning with a token of its own"
+stop_node 4
 
 # ---------------------------------------------------------------------------
 log "shutting down"

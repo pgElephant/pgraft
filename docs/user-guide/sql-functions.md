@@ -672,6 +672,9 @@ against etcd needs little or no translation.
 | `pgraft.endpoint_health` | `etcdctl endpoint health` |
 | `pgraft.cluster_info` | cluster identity, member count and current leader |
 
+`"clusterID"` in `pgraft.cluster_info` is always `(hidden)`: it was the
+cluster token, which is a secret.
+
 In `pgraft.endpoint_status` and `pgraft.cluster_info`, `"raftIndex"` is
 NULL: pgraft does not expose the last entry in the Raft log to SQL. Use
 `"raftAppliedIndex"` for the last entry applied locally. The `last_index`

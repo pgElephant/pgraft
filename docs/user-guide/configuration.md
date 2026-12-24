@@ -67,6 +67,16 @@ These parameters are used by pgraft and must be set on every node.
     handshake keyed by this token, so a node configured with a different
     token cannot exchange raft messages with the cluster. The token does
     not encrypt traffic.
+    Set a long random value, for example the output of
+    `openssl rand -hex 32`: the default is the same in every
+    installation and protects nothing, and a short token can be guessed.
+    With the default raft starts, and the server log has a warning at
+    every start. From 3.0 raft does not start with it.
+    `SHOW` and `pg_settings` print `(hidden)` in place of the token, for
+    superusers too; a superuser finds the value in the configuration file
+    or in `pg_file_settings`. Do not give it on the server's command
+    line, where every user of the machine can see it. To replace it, see
+    [Changing the Cluster Token](cluster-operations.md#changing-the-cluster-token).
 
 `pgraft.listen_peer_urls`
 :   The URL whose host and port the raft peer listener binds to, for
@@ -213,7 +223,7 @@ pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001'
 pgraft.listen_peer_urls = 'http://10.0.0.1:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'my-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/var/lib/pgraft'
 
 # Optional; these are the defaults

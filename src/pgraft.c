@@ -839,6 +839,7 @@ pgraft_main(Datum main_arg)
 
 	/* Say which settings are set but do nothing, before raft starts. */
 	pgraft_warn_unused_settings();
+	pgraft_warn_default_token();
 
 	/*
 	 * No delay is needed before starting raft: the worker is registered with

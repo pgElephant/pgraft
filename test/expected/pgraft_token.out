@@ -1,0 +1,125 @@
+--
+-- pgraft.initial_cluster_token is the secret with which the members
+-- authenticate each other.  Its value is shown to nobody, and the view that
+-- reads the setting still works for an ordinary role.
+--
+-- The token is taken from the configuration file.  \gset keeps it out of the
+-- output.  A setting nobody has defined is not listed in pg_settings, so the
+-- checks below can take it from there.
+SELECT setting AS token FROM pg_file_settings
+ WHERE name = 'pgraft.initial_cluster_token'
+ ORDER BY seqno DESC LIMIT 1 \gset
+SELECT set_config('regress.token', :'token', false) AS token \gset
+SELECT current_setting('regress.token') <> '' AS token_is_set;
+ token_is_set 
+--------------
+ t
+(1 row)
+
+CREATE ROLE regress_pgraft_token;
+SET ROLE regress_pgraft_token;
+-- The setting itself, in every form.
+SHOW pgraft.initial_cluster_token;
+ pgraft.initial_cluster_token 
+------------------------------
+ (hidden)
+(1 row)
+
+SELECT current_setting('pgraft.initial_cluster_token') AS current_setting;
+ current_setting 
+-----------------
+ (hidden)
+(1 row)
+
+SELECT setting, reset_val, boot_val FROM pg_settings
+ WHERE name = 'pgraft.initial_cluster_token';
+ setting  | reset_val |   boot_val   
+----------+-----------+--------------
+ (hidden) | (hidden)  | etcd-cluster
+(1 row)
+
+SELECT count(*) AS leaks FROM pg_settings
+ WHERE strpos(pg_settings::text, current_setting('regress.token')) > 0;
+ leaks 
+-------
+     0
+(1 row)
+
+-- Every view, and every function that needs no arguments.
+DO $$
+DECLARE
+    source text;
+    found_in bigint;
+BEGIN
+    FOR source IN
+        SELECT format('pgraft.%I', c.relname) FROM pg_class c
+         WHERE c.relnamespace = 'pgraft'::regnamespace AND c.relkind = 'v'
+        UNION ALL
+        SELECT format('pgraft.%I()', p.proname) FROM pg_proc p
+         WHERE p.pronamespace = 'pgraft'::regnamespace AND p.pronargs = 0
+           AND has_function_privilege(p.oid, 'EXECUTE')
+    LOOP
+        EXECUTE format('SELECT count(*) FROM %s AS s WHERE strpos(s::text, $1) > 0',
+                       source)
+           INTO found_in USING current_setting('regress.token');
+        IF found_in > 0 THEN
+            RAISE EXCEPTION '% shows the token', source;
+        END IF;
+    END LOOP;
+END
+$$;
+-- The view works.
+SELECT "clusterID", "memberCount" IS NOT NULL AS member_count
+  FROM pgraft.cluster_info;
+ clusterID | member_count 
+-----------+--------------
+ (hidden)  | t
+(1 row)
+
+-- A token cannot be guessed by trying to set it.
+SET pgraft.initial_cluster_token = 'guess';
+ERROR:  parameter "pgraft.initial_cluster_token" cannot be changed without restarting the server
+RESET ROLE;
+DROP ROLE regress_pgraft_token;
+-- A changed token is still noticed by a reload, and needs a restart.
+ALTER SYSTEM SET pgraft.initial_cluster_token = 'changed';
+SELECT pg_reload_conf();
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+
+SELECT pg_sleep(1);
+ pg_sleep 
+----------
+ 
+(1 row)
+
+SELECT setting, pending_restart FROM pg_settings
+ WHERE name = 'pgraft.initial_cluster_token';
+ setting  | pending_restart 
+----------+-----------------
+ (hidden) | t
+(1 row)
+
+ALTER SYSTEM RESET pgraft.initial_cluster_token;
+SELECT pg_reload_conf();
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+
+SELECT pg_sleep(1);
+ pg_sleep 
+----------
+ 
+(1 row)
+
+SELECT setting, pending_restart FROM pg_settings
+ WHERE name = 'pgraft.initial_cluster_token';
+ setting  | pending_restart 
+----------+-----------------
+ (hidden) | f
+(1 row)
+
+RESET regress.token;

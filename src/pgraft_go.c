@@ -400,9 +400,9 @@ pgraft_go_init_with_config(pgraft_go_config_t *config)
 	}
 	
 	elog(INFO, "pgraft: initializing with configuration");
-	elog(INFO, "pgraft: node_id=%d, cluster_id=%s, address=%s:%d",
+	/* config->cluster_id is the cluster token, a secret: do not log it. */
+	elog(INFO, "pgraft: node_id=%d, address=%s:%d",
 		 config->node_id,
-		 config->cluster_id ? config->cluster_id : "(null)",
 		 config->address ? config->address : "(null)",
 		 config->port);
 	elog(DEBUG1, "pgraft: data_dir=%s, election_timeout=%dms, heartbeat_interval=%dms",

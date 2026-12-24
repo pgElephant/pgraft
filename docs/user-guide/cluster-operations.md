@@ -41,7 +41,7 @@ pgraft.name = 'node4'
 pgraft.initial_cluster = 'node1=http://192.168.1.11:7001,node2=http://192.168.1.12:7001,node3=http://192.168.1.13:7001,node4=http://192.168.1.14:7001'
 pgraft.listen_peer_urls = 'http://192.168.1.14:7001'
 pgraft.initial_cluster_state = 'existing'
-pgraft.initial_cluster_token = 'production-cluster'   # Must match the cluster
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # The token the cluster has
 pgraft.data_dir = '/var/lib/pgraft'                   # Must be empty
 ```
 
@@ -227,6 +227,30 @@ pgraft reads them only when the background worker starts, so they too
 take effect only after a restart. Change raft timing on every node, one
 node at a time. See the [Configuration](configuration.md) reference for
 the context of each parameter.
+
+### Changing the Cluster Token
+
+`pgraft.initial_cluster_token` is read when the server starts, and nodes
+with different tokens do not exchange raft messages. It can still be
+changed one node at a time, without stopping all of them at once. There
+is no leader from the moment the running nodes with the old token are no
+longer a majority until those with the new one are. In a cluster of
+three or five that is while one node restarts, and an election.
+
+On each node in turn, followers first and the leader last:
+
+1. Stop PostgreSQL.
+2. Set the new token, such as the output of `openssl rand -hex 32`, in
+   `postgresql.conf`, the same on every node. `ALTER SYSTEM` would leave it
+   in the server log if statements are logged.
+3. Remove `pgraft_identity.json` from `pgraft.data_dir`, if it is there,
+   and nothing else. The file records the token the raft state was
+   written under, and the node refuses to start raft with another one.
+   Release 2.0 did not write it.
+4. Start PostgreSQL, and go on with the next node at once.
+
+Finally check that every node reports the same leader. Do not add or
+remove members in the meantime.
 
 ## Cluster Maintenance
 

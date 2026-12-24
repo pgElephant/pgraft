@@ -121,7 +121,8 @@ telnet 127.0.0.1 7002
 -- On each node, check configuration
 SHOW pgraft.name;                  -- Must be unique and appear in initial_cluster
 SHOW pgraft.initial_cluster;       -- Must be identical, in the same order, on all nodes
-SHOW pgraft.initial_cluster_token; -- Must be the same on all nodes
+-- As a superuser; must be the same on all nodes
+SELECT setting FROM pg_file_settings WHERE name = 'pgraft.initial_cluster_token';
 SHOW pgraft.listen_peer_urls;      -- This node's raft address (not the PostgreSQL port)
 ```
 
@@ -216,7 +217,8 @@ psql -c "SELECT pgraft.get_worker_state();"
 
 ```sql
 -- On the new node
-SHOW pgraft.initial_cluster_token; -- Must match the existing cluster
+-- As a superuser; must match the existing cluster
+SELECT setting FROM pg_file_settings WHERE name = 'pgraft.initial_cluster_token';
 SHOW pgraft.initial_cluster_state; -- Must be 'existing'
 SHOW pgraft.initial_cluster;       -- Position of this node gives the ID used in pgraft.add_node()
 SHOW pgraft.listen_peer_urls;      -- Host and port must match those used in pgraft.add_node()

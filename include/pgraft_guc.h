@@ -78,7 +78,7 @@ extern char	   *pgraft_guc_name;
 extern char	   *pgraft_guc_data_dir;
 extern char	   *pgraft_guc_initial_cluster;
 extern char	   *pgraft_guc_initial_cluster_state;
-extern char	   *pgraft_guc_initial_cluster_token;
+extern char	   *pgraft_guc_initial_cluster_token;	/* not the token; see below */
 extern char	   *pgraft_guc_initial_advertise_peer_urls;
 extern char	   *pgraft_guc_advertise_client_urls;
 extern char	   *pgraft_guc_listen_client_urls;
@@ -130,12 +130,25 @@ extern int		pgraft_max_log_entries;
 extern int		pgraft_batch_size;
 extern int		pgraft_max_batch_delay;
 
+/*
+ * pgraft.initial_cluster_token is the secret with which the members
+ * authenticate each other, and any role may look at the setting, so its
+ * variable holds this text instead.  The token itself is only here.
+ */
+#define PGRAFT_TOKEN_HIDDEN		"(hidden)"
+
+/* The default, which is the same in every installation */
+#define PGRAFT_DEFAULT_TOKEN	"etcd-cluster"
+
+extern const char *pgraft_get_cluster_token(void);
+
 /* GUC functions */
 void		pgraft_guc_init(void);
 void		pgraft_guc_shutdown(void);
 void		pgraft_register_guc_variables(void);
 void		pgraft_validate_configuration(void);
 void		pgraft_warn_unused_settings(void);
+void		pgraft_warn_default_token(void);
 
 /* Configuration parsing functions */
 void		pgraft_parse_configuration(pgraft_parsed_config_t *config);

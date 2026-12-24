@@ -1520,8 +1520,8 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 
 	// Note: currentNodeID will be set later to the Raft ID for consistency
 
-	logInfo("initializing node %d (name: %s, cluster: %s) at %s:%d",
-		nodeID, nodeName, clusterID, address, port)
+	// clusterID is the cluster token, a secret: it must not reach the log.
+	logInfo("initializing node %d (name: %s) at %s:%d", nodeID, nodeName, address, port)
 	logInfo("using etcd-style configuration: election_timeout=%dms, heartbeat_interval=%dms, snapshot_interval=%d, data_dir=%s",
 		electionTimeout, heartbeatInterval, snapshotInterval, dataDir)
 
@@ -1893,7 +1893,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	logInfo("INFO - Raft node initialized, goroutines will be started separately via pgraft_go_start()")
 
 	atomic.StoreInt32(&initialized, 1)
-	logInfo("Node %d initialized successfully with etcd-style configuration (cluster: %s)", nodeID, clusterID)
+	logInfo("Node %d initialized successfully with etcd-style configuration", nodeID)
 
 	return 0
 }

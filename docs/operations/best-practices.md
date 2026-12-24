@@ -156,6 +156,12 @@ pg_ctl stop -D /data/node4
 
 ### Upgrading
 
+Before an upgrade to 3.0, make sure that the cluster has a token of its
+own: from 3.0 raft does not start with the default
+`pgraft.initial_cluster_token`. The server log has a warning at every
+start of a node that uses it. See
+[Changing the Cluster Token](../user-guide/cluster-operations.md#changing-the-cluster-token).
+
 **Rolling upgrade procedure:**
 
 1. **Upgrade followers first:**
@@ -430,7 +436,7 @@ pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://10.0.1.11:7001,node2=http://10.0.1.12:7001,node3=http://10.0.1.13:7001,node4=http://10.0.1.14:7001,node5=http://10.0.1.15:7001'
 pgraft.listen_peer_urls = 'http://10.0.1.11:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'a-long-random-production-token'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/var/lib/pgraft'
 
 # Consensus settings (tuned for datacenter LAN)

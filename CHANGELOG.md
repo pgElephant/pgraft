@@ -67,6 +67,23 @@ version.
   known. A leader that is cut off also stops reporting itself as leader
   within about one election timeout while a write waits; it used to do so
   only after the wait (#102).
+- `pgraft.initial_cluster_token` is no longer shown. It is what the
+  members authenticate each other with, and any role could read it with
+  `SHOW`, in `pg_settings` and as `"clusterID"` in `pgraft.cluster_info`;
+  all three now say `(hidden)`, and the token is no longer written to the
+  server log. Installing the new library and restarting the server is
+  enough, and `ALTER EXTENSION` is not needed. Set a new token
+  afterwards or with the same restart; the operations guide describes
+  how.
+- A node whose `pgraft.initial_cluster_token` is the default,
+  `etcd-cluster`, logs a warning at every start. The notes on 2.0 below
+  say that the token is required, but only an empty one is refused, and
+  a cluster that does not set it runs with the default. Everyone knows
+  it, so such a cluster is open to anyone who can reach a peer port.
+  Change it as the operations guide describes; 3.0 does not start raft
+  with it.
+- `scripts/pgraft_cluster.py` gives each cluster it creates a random
+  token, and writes the files that hold it readable by their owner only.
 - A node that has stopped being the leader no longer passes on writes it
   still receives from other members. The new leader refused them and
   closed the connection between the two nodes (#99).

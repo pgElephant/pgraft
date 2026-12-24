@@ -35,7 +35,7 @@ pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001'
 pgraft.listen_peer_urls = 'http://10.0.0.1:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'my-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/var/lib/pgraft'
 ```
 
@@ -66,7 +66,9 @@ pgraft.listen_peer_urls = 'http://10.0.0.3:7001'
     - `pgraft.listen_peer_urls` is required. The peer port (7001 here) is
       used only for raft traffic between nodes; it is not the PostgreSQL
       port.
-    - `pgraft.initial_cluster_token` must be the same on every node.
+    - `pgraft.initial_cluster_token` must be the same on every node. It
+      is the secret the nodes authenticate each other with; generate it
+      once with `openssl rand -hex 32`.
 
 To try pgraft on a single machine, give each node its own PostgreSQL
 port and data directory, its own `pgraft.data_dir`, and its own peer

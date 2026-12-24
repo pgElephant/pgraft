@@ -132,7 +132,7 @@ pgraft.name = 'node1'
 # Cluster membership — identical on all nodes
 pgraft.initial_cluster = 'node1=http://10.0.1.11:7001,node2=http://10.0.1.12:7001,node3=http://10.0.1.13:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'pgraft-cluster-1'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 
 # Local Raft transport endpoint: this node's own address.  The peer port
 # carries raft traffic; keep it on a trusted network (see Security below).
@@ -149,6 +149,8 @@ pgraft.heartbeat_interval = 100    # milliseconds
 > [!IMPORTANT]
 > - `pgraft.name` must be unique and match a member name in `pgraft.initial_cluster`.
 > - `pgraft.initial_cluster` and `pgraft.initial_cluster_token` must be **identical** on all nodes.
+> - `pgraft.initial_cluster_token` is a secret. Generate it once with
+>   `openssl rand -hex 32`; the default protects nothing.
 > - Node IDs are assigned automatically from each member's position in `initial_cluster`.
 > - `shared_preload_libraries = 'pgraft'` is mandatory: raft runs only in the
 >   background worker, and pgraft refuses to load any other way. Changing it
