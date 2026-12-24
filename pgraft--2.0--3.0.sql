@@ -512,3 +512,16 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, big
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) TO PUBLIC;
+
+-- ---------------------------------------------------------------------------
+-- Removed functions
+--
+-- test(), set_debug() and replicate_entry() called into the raft layer, which
+-- only the background worker loads, so they never did anything in a session.
+-- pgraft.log_level replaces set_debug().  record_applied_index() overwrote a
+-- position that the worker keeps.
+-- ---------------------------------------------------------------------------
+DROP FUNCTION pgraft.test();
+DROP FUNCTION pgraft.set_debug(boolean);
+DROP FUNCTION pgraft.replicate_entry(text);
+DROP FUNCTION pgraft.record_applied_index(bigint);

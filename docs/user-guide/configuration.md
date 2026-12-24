@@ -56,6 +56,7 @@ These parameters are used by pgraft and, except for
     `node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001`.
     Each URL must start with `http://` or `https://` and include a port;
     the URL gives the host and port of that member's raft peer listener.
+    An IPv6 address is written in brackets, as in `http://[fd00::1]:7001`.
     The scheme does not turn TLS on or off: see
     [TLS for the Peer Transport](#tls-for-the-peer-transport).
     Every node must list the same members, with the same names and

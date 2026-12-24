@@ -50,6 +50,8 @@ typedef struct pgraft_go_stats
 	unsigned long long peer_send_failures;
 	unsigned long long commits_timed;
 	unsigned long long commit_time_us;
+	unsigned long long messages;	/* sent to and received from peers */
+	unsigned long long heartbeats_sent;
 
 	unsigned long long last_index;	/* last entry in this node's raft log */
 	int			is_leader;

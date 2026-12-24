@@ -80,14 +80,18 @@ pgraft_core_init(int32_t node_id, const char *address, int32_t port)
 }
 
 /*
- * Add node to cluster
+ * Add node to cluster.  A node that is listed already keeps its entry: raft
+ * accepts a repeated change without acting on it, and the worker may have
+ * refreshed the list since the change was applied.
  */
 int
-pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
+pgraft_core_add_node(int32_t node_id, const char *address, int32_t port,
+					 bool is_learner)
 {
 	pgraft_cluster_t *cluster;
 	pgraft_node_t *node;
 	int32_t		total_nodes;
+	int			i;
 
 	cluster = pgraft_core_get_shared_memory();
 	if (!cluster)
@@ -104,6 +108,16 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 		return -1;
 	}
 	
+	for (i = 0; i < cluster->num_nodes; i++)
+	{
+		if (cluster->nodes[i].id == node_id)
+		{
+			cluster->nodes[i].is_learner = is_learner;
+			SpinLockRelease(&cluster->mutex);
+			return 0;
+		}
+	}
+
 	if (cluster->num_nodes >= PGRAFT_MAX_NODES)
 	{
 		SpinLockRelease(&cluster->mutex);
@@ -117,7 +131,7 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	node->address[sizeof(node->address) - 1] = '\0';
 	node->port = port;
 	node->is_leader = false;
-	node->is_learner = false;
+	node->is_learner = is_learner;
 	node->match_index = -1;
 	
 	total_nodes = ++cluster->num_nodes;
@@ -127,6 +141,40 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	elog(INFO, "pgraft: added node %d at %s:%d", node_id, address, port);
 	elog(INFO, "pgraft: total nodes in cluster: %d", total_nodes);
 	return 0;
+}
+
+/*
+ * Record that a learner has become a voter.
+ */
+void
+pgraft_core_set_voter(int32_t node_id)
+{
+	pgraft_cluster_t *cluster = pgraft_core_get_shared_memory();
+	int			i;
+
+	SpinLockAcquire(&cluster->mutex);
+	for (i = 0; i < cluster->num_nodes; i++)
+	{
+		if (cluster->nodes[i].id == node_id)
+			cluster->nodes[i].is_learner = false;
+	}
+	SpinLockRelease(&cluster->mutex);
+}
+
+/*
+ * Add what the Go layer has counted since the last call to the totals of
+ * pgraft.get_cluster_status(), which run from the start of the server.
+ */
+void
+pgraft_core_count_activity(int64 messages, int64 heartbeats, int64 elections)
+{
+	pgraft_cluster_t *cluster = pgraft_core_get_shared_memory();
+
+	SpinLockAcquire(&cluster->mutex);
+	cluster->messages_processed += messages;
+	cluster->heartbeats_sent += heartbeats;
+	cluster->elections_triggered += elections;
+	SpinLockRelease(&cluster->mutex);
 }
 
 /*
@@ -532,21 +580,18 @@ pgraft_core_get_shared_memory(void)
 	return g_cluster;
 }
 
-/*
- * Only key/value commands set kv_client_id; in other commands the field may
- * still hold whatever an earlier command left in the reused queue slot.
- */
 #define PGRAFT_IS_KV_COMMAND(c)	PGRAFT_IS_KV_COMMAND_TYPE((c)->type)
 
 /* Commands whose kv_client_id is set by the caller and may be looked up */
 #define PGRAFT_HAS_CLIENT_ID(c) \
 	(PGRAFT_IS_KV_COMMAND(c) || PGRAFT_IS_MEMBERSHIP_COMMAND((c)->type) || \
+	 PGRAFT_IS_LOG_COMMAND((c)->type) || \
 	 (c)->type == COMMAND_TRANSFER_LEADERSHIP)
 
 /*
- * Find the most recent key/value or membership command whose kv_client_id
- * is client_id, looking at both the pending queue and the status buffer.
- * Copies it to *cmd and returns true if found.
+ * Find the most recent command whose kv_client_id is client_id, looking at
+ * both the pending queue and the status buffer.  Copies it to *cmd and returns
+ * true if found.
  */
 bool
 pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)

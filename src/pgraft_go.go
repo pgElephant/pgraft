@@ -284,10 +284,6 @@ const (
 // to the server's stderr, so log_min_messages does not filter them.
 var logLevel atomic.Int32
 
-// Debug logging control: pgraft.set_debug() turns debug messages on whatever
-// the level is.
-var debugEnabled atomic.Bool
-
 func init() {
 	logLevel.Store(logLevelInfo)
 }
@@ -1158,7 +1154,6 @@ var (
 	messagesProcessed   int64
 	logEntriesCommitted int64
 	heartbeatsSent      int64
-	electionsTriggered  int64
 
 	// Node and connection management
 	nodes         map[uint64]string
@@ -1237,19 +1232,11 @@ func getNetworkLatency() float64 {
 	return 1.0 // milliseconds
 }
 
-// debugLog logs at debug level: with pgraft.log_level = debug, or after
-// pgraft.set_debug(true).
+// debugLog logs at debug level.
 func debugLog(format string, args ...interface{}) {
-	if debugEnabled.Load() || logEnabled(logLevelDebug) {
+	if logEnabled(logLevelDebug) {
 		logMessage("DEBUG", format, args...)
 	}
-}
-
-// Set debug logging level
-//
-//export pgraft_go_set_debug
-func pgraft_go_set_debug(enabled C.int) {
-	debugEnabled.Store(enabled != 0)
 }
 
 // Set log output to a file
@@ -1573,12 +1560,6 @@ func pgraft_go_version() *C.char {
 	return C.CString(pgraftVersion)
 }
 
-//export pgraft_go_test
-func pgraft_go_test() C.int {
-	logInfo("INFO - Test function called")
-	return 0
-}
-
 // Replication state
 var (
 	replicationState struct {
@@ -1637,7 +1618,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		memberName := C.GoString(membersSlice[i].name)
 		peerHost := C.GoString(membersSlice[i].peer_host)
 		peerPort := int(membersSlice[i].peer_port)
-		peerAddr := fmt.Sprintf("%s:%d", peerHost, peerPort)
+		peerAddr := joinHostPort(peerHost, peerPort)
 
 		explicitID := uint64(0)
 		if membersSlice[i].member_id > 0 {
@@ -2174,10 +2155,19 @@ func pgraft_go_add_learner(nodeID C.int, address *C.char, port C.int) (rc C.int)
 	return addMember(uint64(nodeID), C.GoString(address), int(port), true)
 }
 
+// joinHostPort makes the peer address of a member.  An IPv6 address is put
+// in brackets, whether or not host has them already.
+func joinHostPort(host string, port int) string {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 // addMember proposes adding a member as a voter or as a learner and waits
 // until the change has been applied.
 func addMember(id uint64, host string, port int, learner bool) C.int {
-	nodeAddr := fmt.Sprintf("%s:%d", host, port)
+	nodeAddr := joinHostPort(host, port)
 	want, changeType := roleVoter, raftpb.ConfChangeAddNode
 	if learner {
 		want, changeType = roleLearner, raftpb.ConfChangeAddLearnerNode
@@ -6052,38 +6042,6 @@ func dropConn(id uint64, conn net.Conn) {
 // REPLICATION FUNCTIONS - Using etcd-io/raft patterns
 // ============================================================================
 
-//export pgraft_go_replicate_log_entry
-func pgraft_go_replicate_log_entry(data *C.char, dataLen C.int) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if raftNode == nil {
-		return C.int(0)
-	}
-
-	// Convert C data to Go
-	goData := C.GoBytes(unsafe.Pointer(data), dataLen)
-
-	if err := checkProposalSize(len(goData)); err != nil {
-		recordError(fmt.Errorf("cannot replicate log entry: %w", err))
-		return C.int(0)
-	}
-
-	// Propose the log entry for replication
-	ctx, cancel := context.WithTimeout(raftCtx, 5*time.Second)
-	defer cancel()
-
-	err := raftNode.Propose(ctx, goData)
-	countProposal(err)
-	if err != nil {
-		recordError(fmt.Errorf("failed to propose log entry: %w", err))
-		return C.int(0)
-	}
-
-	debugLog("proposed log entry for replication, size: %d bytes", len(goData))
-	return C.int(1)
-}
-
 //export pgraft_go_get_replication_status
 func pgraft_go_get_replication_status() *C.char {
 	raftMutex.RLock()
@@ -6303,6 +6261,8 @@ func pgraft_go_get_stats(out *C.pgraft_go_stats) (rc C.int) {
 	out.peer_send_failures = C.ulonglong(statPeerSendFailures.Load())
 	out.commits_timed = C.ulonglong(statCommitsTimed.Load())
 	out.commit_time_us = C.ulonglong(statCommitTimeUs.Load())
+	out.messages = C.ulonglong(atomic.LoadInt64(&messagesProcessed))
+	out.heartbeats_sent = C.ulonglong(atomic.LoadInt64(&heartbeatsSent))
 
 	status := node.Status()
 	out.is_leader = 0
@@ -6660,6 +6620,9 @@ func sendMessage(msg raftpb.Message) error {
 
 	managedConn.LastActivity = time.Now()
 	atomic.AddInt64(&messagesProcessed, 1)
+	if msg.Type == raftpb.MsgHeartbeat {
+		atomic.AddInt64(&heartbeatsSent, 1)
+	}
 	debugLog("Sent message to node %d (type=%s, from=%d, term=%d)", msg.To, msg.Type.String(), msg.From, msg.Term)
 	return nil
 }

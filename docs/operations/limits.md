@@ -176,15 +176,14 @@ full snapshot.
 
 ## Worker Restarts
 
-The background worker starts about 3 seconds after the server (about 8
-seconds on a standby, which first waits for hot standby to settle). If
-the worker exits with an error, PostgreSQL restarts it after
+The background worker starts raft as soon as the server has reached a
+consistent state, on a primary and on a hot standby. If the worker exits
+with an error, PostgreSQL restarts it after
 `pgraft.worker_restart_delay` (default 5 seconds), so a failed worker
-leaves the node out of the cluster for that long plus the startup
-delay. A worker that fails every time, because of a setting that is
-wrong for example, is restarted and logs its error at that interval
-until the cause is removed. Check the server log for `pgraft:` messages
-to find the cause.
+leaves the node out of the cluster for that long. A worker that fails
+every time, because of a setting that is wrong for example, is restarted
+and logs its error at that interval until the cause is removed. Check
+the server log for `pgraft:` messages to find the cause.
 
 ## Network and Security
 

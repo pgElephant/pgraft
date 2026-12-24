@@ -49,6 +49,21 @@ SELECT pgraft.add_node(9001, '127.0.0.1', 1023);
 SELECT pgraft.add_node(9001, '127.0.0.1', 65536);
 SELECT pgraft.add_learner(9001, '127.0.0.1', 1023);
 SELECT pgraft.add_learner(9001, '127.0.0.1', 65536);
+-- An address is a host name or an IP address, and nothing else.
+SELECT pgraft.add_node(9001, '127.0.0.1:7001', 7001);
+SELECT pgraft.add_learner(9001, 'http://127.0.0.1', 7001);
+SELECT pgraft.add_node(9001, '127.0.0.1/24', 7001);
+SELECT pgraft.add_learner(9001, '127.0.0', 7001);
+SELECT pgraft.add_node(9001, '256.0.0.1', 7001);
+SELECT pgraft.add_learner(9001, 'node 4', 7001);
+SELECT pgraft.add_node(9001, 'node4;', 7001);
+SELECT pgraft.add_learner(9001, '-node4', 7001);
+SELECT pgraft.add_node(9001, 'node4-', 7001);
+SELECT pgraft.add_learner(9001, 'node..4', 7001);
+SELECT pgraft.add_node(9001, '::1::', 7001);
+SELECT pgraft.add_learner(9001, '[::1', 7001);
+SELECT pgraft.add_node(9001, '[127.0.0.1]', 7001);
+SELECT pgraft.add_learner(9001, 'fe80::1%', 7001);
 -- None of these reached the worker.
 SELECT count(*) AS commands FROM pgraft.command_status WHERE command_id > :cmd0;
 -- Nobody else can lead, and naming the leader changes nothing.
@@ -58,6 +73,7 @@ SELECT pgraft.transfer_leadership(:self) = :self AS self, pgraft.is_leader() AS 
 -- Repeating a change that is already in effect succeeds; asking for the
 -- other role does not.
 SELECT pgraft.add_node(:self, :'address', :port) AS add_self;
+SELECT count(*) AS listed, min(role) AS role FROM pgraft.get_nodes();
 SELECT pg_temp.wait_members(1) AS one_member;
 SELECT pgraft.promote_learner(:self) AS promote_self;
 -- The warning names the ID of this node.
@@ -85,8 +101,12 @@ SELECT pgraft.kv_delete('regress_member') AS deleted;
 
 -- A learner at an address where nothing answers.
 SELECT pgraft.add_learner(9001, '127.0.0.1', 1024) AS add_learner;
+-- It is listed at once, and once only, as a learner; so it is when the change
+-- is repeated.
+SELECT count(*) AS listed, min(role) AS role FROM pgraft.get_nodes() WHERE node_id = 9001;
 SELECT pg_temp.wait_members(2) AS two_members;
 SELECT pgraft.add_learner(9001, '127.0.0.1', 1024) AS again;
+SELECT count(*) AS listed, min(role) AS role FROM pgraft.get_nodes() WHERE node_id = 9001;
 SELECT pg_temp.wait_members(2) AS two_members;
 SELECT node_id = :self AS self, role, is_leader, match_index IS NOT NULL AS tracked
   FROM pgraft.get_nodes()
@@ -111,11 +131,28 @@ SELECT pgraft.promote_learner(9001) AS promote;
 SELECT pg_temp.remove_self();
 SELECT pgraft.remove_node(9001) AS removed;
 SELECT pg_temp.wait_members(1) AS one_member;
+-- An IPv6 address is shown in brackets, given with them or without.
+SELECT pgraft.add_learner(9002, '::1', 1024) AS add_learner;
+SELECT address, port FROM pgraft.get_nodes() WHERE node_id = 9002;
+SELECT pg_temp.wait_members(2) AS two_members;
+SELECT pgraft.add_learner(9002, '[::1]', 1024) AS again;
+SELECT address, port FROM pgraft.get_nodes() WHERE node_id = 9002;
+SELECT m."peerURLs", l."peerURLs" AS legacy
+  FROM pgraft.member_list m JOIN pgraft.member_list_legacy l USING ("memberID")
+ WHERE "memberID" = '9002';
+SELECT pgraft.remove_node(9002) AS removed;
+SELECT pg_temp.wait_members(1) AS one_member;
 -- The outcome of each command can be looked up afterwards.
 SELECT command_type, status, client_id IS NOT NULL AS has_client_id, error_message
   FROM pgraft.command_status
  WHERE command_id > :cmd0 AND node_id = 9001
-   AND command_type <> 'transfer_leadership'
+ ORDER BY command_id;
+-- A transfer that names no node shows none, and one that was done its target.
+SELECT node_id IS NULL AS no_node, node_id = :self AS self, status,
+       client_id IS NOT NULL AS has_client_id
+  FROM pgraft.command_status
+ WHERE command_id > :cmd0 AND command_type = 'transfer_leadership'
+   AND node_id IS DISTINCT FROM 9001
  ORDER BY command_id;
 SELECT pgraft.is_leader() AS leader, "health" FROM pgraft.endpoint_health;
 DROP FUNCTION pg_temp.wait_members(int);

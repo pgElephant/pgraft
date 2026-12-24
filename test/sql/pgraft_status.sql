@@ -127,9 +127,8 @@ SELECT count(*) = count(DISTINCT command_id) AS distinct_ids,
        count(*) <= 100 AS bounded,
        count(*) = (SELECT count(*) FROM pgraft.get_command_status()) AS same_as_function
   FROM pgraft.command_status;
-SELECT count(*) = count(DISTINCT cmd_position) AS distinct_positions,
-       coalesce(min(cmd_position), 0) = 0 AS from_zero
-  FROM pgraft.get_queue_status();
+-- None of these commands is waiting any more.
+SELECT count(*) AS waiting FROM pgraft.get_queue_status();
 -- The counters of the key/value store, and the view on them.
 CREATE TEMP TABLE kv_before AS SELECT * FROM pgraft.kv_get_stats();
 SELECT pgraft.kv_put('regress_status', 'value') AS put;
@@ -172,16 +171,8 @@ SELECT pgraft.kv_put_local('regress_status', 'v');
 SELECT pgraft.kv_delete_local('regress_status');
 SELECT pgraft.kv_reset();
 SELECT pgraft.kv_exists('regress_status') AS written;
--- Recording the index that is already recorded changes nothing.
-DO $$
-DECLARE
-    before bigint := pgraft.get_applied_index();
-BEGIN
-    PERFORM pgraft.record_applied_index(before);
-    IF pgraft.get_applied_index() <> before THEN
-        RAISE EXCEPTION 'the applied index changed';
-    END IF;
-END
-$$;
-SELECT pgraft.set_debug(true) AS debug;
-SELECT pgraft.set_debug(false) IS NOT NULL AS answered;
+-- An election made this node the leader.  It counts the messages it exchanges
+-- with other members, heartbeats among them, and has nobody to send any to.
+SELECT elections_triggered > 0 AS elections, messages_processed AS messages,
+       heartbeats_sent AS heartbeats
+  FROM pgraft.get_cluster_status();

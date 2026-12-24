@@ -61,7 +61,8 @@ pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int po
 	/* Get pointer to next slot in circular buffer */
 	cmd = &state->commands[state->command_tail];
 
-	/* Initialize command */
+	/* Clear what an earlier command left in the slot */
+	memset(cmd, 0, sizeof(*cmd));
 	cmd->type = type;
 	cmd->node_id = node_id;
 	if (address) {
@@ -163,7 +164,8 @@ pgraft_queue_is_empty(void)
  * Add log command to queue (called by SQL log functions)
  */
 bool
-pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index)
+pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int64 log_index,
+						 const char *client_id)
 {
 	pgraft_worker_state_t *state;
 	pgraft_command_t *cmd;
@@ -186,7 +188,8 @@ pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index)
 	/* Get pointer to next slot in circular buffer */
 	cmd = &state->commands[state->command_tail];
 
-	/* Initialize command */
+	/* Clear what an earlier command left in the slot */
+	memset(cmd, 0, sizeof(*cmd));
 	cmd->type = type;
 	cmd->node_id = 0;  /* Not applicable for log commands */
 	cmd->address[0] = '\0';  /* Not applicable for log commands */
@@ -201,6 +204,7 @@ pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index)
 		cmd->log_data[0] = '\0';
 	}
 	cmd->log_index = log_index;
+	strlcpy(cmd->kv_client_id, client_id, sizeof(cmd->kv_client_id));
 
 	/* Initialize status tracking (unique, collision-free command id) */
 	cmd->status = COMMAND_STATUS_PENDING;
@@ -213,7 +217,8 @@ pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index)
 
 	SpinLockRelease(&state->mutex);
 
-	elog(LOG, "pgraft: log command %d queued (index=%d, count=%d)", type, log_index, command_count);
+	elog(LOG, "pgraft: log command %d queued (index=" INT64_FORMAT ", count=%d)",
+		 type, log_index, command_count);
 	return true;
 }
 
@@ -244,7 +249,8 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
 	/* Get pointer to next slot in circular buffer */
 	cmd = &state->commands[state->command_tail];
 
-	/* Initialize command */
+	/* Clear what an earlier command left in the slot */
+	memset(cmd, 0, sizeof(*cmd));
 	cmd->type = type;
 	cmd->node_id = 0;  /* Not applicable for KV commands */
 	cmd->address[0] = '\0';  /* Not applicable for KV commands */

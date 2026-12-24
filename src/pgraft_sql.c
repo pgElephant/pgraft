@@ -9,6 +9,9 @@
  */
 
 #include "postgres.h"
+
+#include <arpa/inet.h>
+
 #include "fmgr.h"
 #include "utils/elog.h"
 #include "utils/builtins.h"
@@ -53,8 +56,6 @@ PG_FUNCTION_INFO_V1(pgraft_get_queue_status);
 PG_FUNCTION_INFO_V1(pgraft_get_command_status_sql);
 PG_FUNCTION_INFO_V1(pgraft_get_apply_queue_stats);
 PG_FUNCTION_INFO_V1(pgraft_get_version);
-PG_FUNCTION_INFO_V1(pgraft_test);
-PG_FUNCTION_INFO_V1(pgraft_set_debug);
 
 /* Function info macros for log functions */
 PG_FUNCTION_INFO_V1(pgraft_log_append);
@@ -66,7 +67,6 @@ PG_FUNCTION_INFO_V1(pgraft_log_get_replication_status_table);
 
 /* Background worker functions - removed as they are now handled automatically */
 PG_FUNCTION_INFO_V1(pgraft_log_sync_with_leader_sql);
-PG_FUNCTION_INFO_V1(pgraft_replicate_entry_func);
 
 /* New function to get nodes from Go Raft layer (works on replicas) */
 PG_FUNCTION_INFO_V1(pgraft_get_nodes_from_raft);
@@ -379,6 +379,91 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 	return MEMBERSHIP_UNKNOWN;
 }
 
+/* The longest host name DNS allows */
+#define PGRAFT_MAX_HOST_LEN	253
+
+/*
+ * Whether name can be a host name: labels of up to 63 letters, digits,
+ * hyphens and underscores, separated by dots.  Digits and dots alone have to
+ * make an IPv4 address.
+ */
+static bool
+pgraft_valid_host_name(const char *name)
+{
+	const char *p;
+	int			label_len = 0;
+	struct in_addr v4;
+
+	if (strspn(name, "0123456789.") == strlen(name))
+		return inet_pton(AF_INET, name, &v4) == 1;
+
+	for (p = name; *p != '\0'; p++)
+	{
+		if (*p == '.')
+		{
+			if (label_len == 0 || p[-1] == '-')
+				return false;
+			label_len = 0;
+			continue;
+		}
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+			  (*p >= '0' && *p <= '9') || *p == '_' ||
+			  (*p == '-' && label_len > 0)))
+			return false;
+		if (++label_len > 63)
+			return false;
+	}
+	return p[-1] != '-';
+}
+
+/*
+ * Check the address of a new member, and return it in the form in which the
+ * member list shows it: an IPv6 address is in brackets, so that address and
+ * port can be joined with a colon.  Raises ERROR if it is neither a host
+ * name nor an IP address; a member at such an address could never be reached.
+ */
+static char *
+pgraft_check_member_address(const char *address)
+{
+	size_t		len = strlen(address);
+	char	   *host;
+	char	   *zone;
+	struct in6_addr v6;
+
+	if (len == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: address cannot be empty")));
+	if (len > PGRAFT_MAX_HOST_LEN)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: address is too long")));
+
+	if (pgraft_valid_host_name(address))
+		return pstrdup(address);
+
+	if (address[0] == '[' && address[len - 1] == ']')
+		host = pnstrdup(address + 1, len - 2);
+	else
+		host = pstrdup(address);
+
+	/* A link-local address may name its interface, as in fe80::1%eth0. */
+	zone = strchr(host, '%');
+	if (zone != NULL)
+		*zone++ = '\0';
+
+	if (inet_pton(AF_INET6, host, &v6) != 1 ||
+		(zone != NULL && (zone[0] == '\0' || !pgraft_valid_host_name(zone))))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid address \"%s\"", address),
+				 errhint("Give a host name or an IP address, without a URL scheme or a port.")));
+
+	if (zone != NULL)
+		return psprintf("[%s%%%s]", host, zone);
+	return psprintf("[%s]", host);
+}
+
 /*
  * Add a node to the cluster as a voter (COMMAND_ADD_NODE) or as a learner
  * (COMMAND_ADD_LEARNER).  Must be run on the leader; the change reaches
@@ -406,14 +491,7 @@ pgraft_add_member(FunctionCallInfo fcinfo, COMMAND_TYPE type)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("pgraft: invalid node_id %d, must be at least 1", node_id)));
-	if (address[0] == '\0')
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("pgraft: address cannot be empty")));
-	if (strlen(address) >= sizeof(((pgraft_command_t *) NULL)->address))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("pgraft: address is too long")));
+	address = pgraft_check_member_address(address);
 	if (port < 1024 || port > 65535)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -741,7 +819,7 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 	}
 	
 	/* Return all nodes from shared memory */
-	for (int i = 0; i < cluster_state.num_nodes && i < 16; i++)
+	for (int i = 0; i < cluster_state.num_nodes && i < PGRAFT_MAX_NODES; i++)
 	{
 		pgraft_node_t *node = &cluster_state.nodes[i];
 		Datum		values[6];
@@ -888,42 +966,71 @@ pgraft_get_version(PG_FUNCTION_ARGS)
 }
 
 /*
- * Test pgraft functionality
+ * Functions that 3.0 no longer has.  The scripts that install 1.0 and 2.0
+ * still create them on the way to 3.0, and CREATE FUNCTION wants the symbol
+ * to exist.  They are reached only while the extension has not been updated.
  */
-Datum
-pgraft_test(PG_FUNCTION_ARGS)
-{
-    if (pgraft_go_is_loaded()) {
-        pgraft_go_test_func test_func = pgraft_go_get_test_func();
-        if (test_func && test_func() == 0) {
-            PG_RETURN_BOOL(true);
-        }
-    }
-
-    PG_RETURN_BOOL(false);
+#define PGRAFT_REMOVED_FUNCTION(symbol, sqlname) \
+PG_FUNCTION_INFO_V1(symbol); \
+Datum \
+symbol(PG_FUNCTION_ARGS) \
+{ \
+	ereport(ERROR, \
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
+			 errmsg("%s was removed in pgraft 3.0", sqlname), \
+			 errhint("Run ALTER EXTENSION pgraft UPDATE."))); \
+	PG_RETURN_NULL(); \
 }
 
+PGRAFT_REMOVED_FUNCTION(pgraft_test, "pgraft.test()")
+PGRAFT_REMOVED_FUNCTION(pgraft_set_debug, "pgraft.set_debug()")
+PGRAFT_REMOVED_FUNCTION(pgraft_replicate_entry_func, "pgraft.replicate_entry()")
+PGRAFT_REMOVED_FUNCTION(pgraft_record_applied_index_func, "pgraft.record_applied_index()")
+
 /*
- * Set debug mode
+ * The log of pgraft.log_append(), kept in shared memory on this node only.
+ * raft has its own log and uses nothing of this one.
+ *
+ * Hand a command on it to the background worker and wait for the outcome:
+ * true if it was carried out, false with a warning if it was not, and NULL
+ * if no outcome was reported within pgraft.write_timeout.
  */
-Datum
-pgraft_set_debug(PG_FUNCTION_ARGS)
+static Datum
+pgraft_run_log_command(FunctionCallInfo fcinfo, COMMAND_TYPE type,
+					   const char *data, int64 index)
 {
-    bool debug_enabled = PG_GETARG_BOOL(0);
-    
-    if (pgraft_go_is_loaded()) {
-        pgraft_go_set_debug_func set_debug_func = pgraft_go_get_set_debug_func();
-        if (set_debug_func) {
-            set_debug_func(debug_enabled ? 1 : 0);
-        }
-    }
+	static uint64 call_counter = 0;
+	char		client_id[64];
+	pgraft_command_t cmd;
 
-    PG_RETURN_BOOL(true);
+	snprintf(client_id, sizeof(client_id), "pg_%d_l" UINT64_FORMAT,
+			 MyProcPid, ++call_counter);
+
+	if (!pgraft_queue_log_command(type, data, index, client_id))
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("pgraft: could not queue the log command"),
+				 errhint("The command queue is full; try again later.")));
+
+	switch (pgraft_wait_for_command(client_id, pgraft_wait_event_log_command(), &cmd))
+	{
+		case PGRAFT_WAIT_APPLIED:
+			PG_RETURN_BOOL(true);
+		case PGRAFT_WAIT_FAILED:
+			ereport(WARNING, (errmsg("pgraft: %s", cmd.error_message)));
+			PG_RETURN_BOOL(false);
+		case PGRAFT_WAIT_TIMED_OUT:
+			break;
+	}
+
+	ereport(WARNING,
+			(errmsg("pgraft: log command was not confirmed within %d ms",
+					pgraft_write_timeout),
+			 errdetail("It may still take effect later."),
+			 errhint("Check pgraft.command_status for client_id \"%s\".",
+					 client_id)));
+	PG_RETURN_NULL();
 }
-
-/*
- * Log replication functions
- */
 
 /*
  * Append log entry
@@ -953,13 +1060,7 @@ pgraft_log_append(PG_FUNCTION_ARGS)
                  errmsg("pgraft: log entry data is too long (%zu bytes, maximum %zu)",
                         strlen(data), sizeof(((pgraft_log_entry_t *) 0)->data) - 1)));
 
-    /* Queue LOG_APPEND command for worker to process */
-    if (!pgraft_queue_log_command(COMMAND_LOG_APPEND, data, (int)term)) {
-        elog(ERROR, "pgraft: failed to queue LOG_APPEND command");
-        PG_RETURN_BOOL(false);
-    }
-
-    PG_RETURN_BOOL(true);
+    return pgraft_run_log_command(fcinfo, COMMAND_LOG_APPEND, data, term);
 }
 
 /*
@@ -968,16 +1069,7 @@ pgraft_log_append(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_commit(PG_FUNCTION_ARGS)
 {
-    int64_t index = PG_GETARG_INT64(0);
-    
-    
-    /* Queue LOG_COMMIT command for worker to process */
-    if (!pgraft_queue_log_command(COMMAND_LOG_COMMIT, NULL, (int)index)) {
-        elog(ERROR, "pgraft: failed to queue LOG_COMMIT command");
-        PG_RETURN_BOOL(false);
-    }
-
-    PG_RETURN_BOOL(true);
+    return pgraft_run_log_command(fcinfo, COMMAND_LOG_COMMIT, NULL, PG_GETARG_INT64(0));
 }
 
 /*
@@ -986,16 +1078,7 @@ pgraft_log_commit(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_apply(PG_FUNCTION_ARGS)
 {
-    int64_t index = PG_GETARG_INT64(0);
-    
-    
-    /* Queue LOG_APPLY command for worker to process */
-    if (!pgraft_queue_log_command(COMMAND_LOG_APPLY, NULL, (int)index)) {
-        elog(ERROR, "pgraft: failed to queue LOG_APPLY command");
-        PG_RETURN_BOOL(false);
-    }
-
-    PG_RETURN_BOOL(true);
+    return pgraft_run_log_command(fcinfo, COMMAND_LOG_APPLY, NULL, PG_GETARG_INT64(0));
 }
 
 /*
@@ -1103,7 +1186,9 @@ pgraft_log_get_replication_status_table(PG_FUNCTION_ARGS)
 
 
 /*
- * Get command queue status
+ * pgraft.get_queue_status()
+ *
+ * The commands waiting for the background worker, the next one first.
  */
 Datum
 pgraft_get_queue_status(PG_FUNCTION_ARGS)
@@ -1137,9 +1222,9 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 	MemoryContextSwitchTo(oldcontext);
 
 	/*
-	 * Copy what we report out of the status buffer under its lock, then
-	 * build the result without it.  Reading the ring unlocked raced with the
-	 * worker and with backends queueing commands.
+	 * Copy what we report out of the queue under its lock, then build the
+	 * result without it.  Reading the ring unlocked raced with the worker and
+	 * with backends queueing commands.
 	 */
 	state = pgraft_worker_get_state();
 	{
@@ -1156,10 +1241,10 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 		int			i;
 
 		SpinLockAcquire(&state->mutex);
-		nrows = state->status_count;
+		nrows = state->command_count;
 		for (i = 0; i < nrows; i++)
 		{
-			pgraft_command_t *cmd = &state->status_commands[(state->status_head + i) % MAX_COMMANDS];
+			pgraft_command_t *cmd = &state->commands[(state->command_head + i) % MAX_COMMANDS];
 
 			rows[i].type = (int32) cmd->type;
 			rows[i].node_id = cmd->node_id;
@@ -1209,56 +1294,6 @@ pgraft_log_sync_with_leader_sql(PG_FUNCTION_ARGS)
     }
 
     PG_RETURN_BOOL(true);
-}
-
-/*
- * Replicate entry via Raft leader
- */
-Datum
-pgraft_replicate_entry_func(PG_FUNCTION_ARGS)
-{
-	text *data_text;
-	char *data;
-	int data_len;
-	pgraft_go_replicate_log_entry_func replicate_func;
-	int result;
-	
-	/* Declared STRICT; guard anyway in case of an older declaration. */
-	if (PG_ARGISNULL(0))
-		PG_RETURN_NULL();
-
-	data_text = PG_GETARG_TEXT_PP(0);
-	data = text_to_cstring(data_text);
-	data_len = strlen(data);
-	
-	
-	if (pgraft_go_is_loaded())
-	{
-		replicate_func = pgraft_go_get_replicate_log_entry_func();
-		if (replicate_func)
-		{
-			result = replicate_func(data, data_len);
-			if (result == 1)
-			{
-				PG_RETURN_BOOL(true);
-			}
-			else
-			{
-				elog(WARNING, "pgraft: failed to replicate log entry");
-				PG_RETURN_BOOL(false);
-			}
-		}
-		else
-		{
-			elog(ERROR, "pgraft: replicate function not available");
-			PG_RETURN_BOOL(false);
-		}
-	}
-	else
-	{
-		elog(ERROR, "pgraft: go library not loaded");
-		PG_RETURN_BOOL(false);
-	}
 }
 
 /* Network worker functions removed - handled automatically by background worker */
@@ -1459,7 +1494,9 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 		values[2] = CStringGetTextDatum(pgraft_command_status_name(cmd->status));
 		values[3] = BoolGetDatum(cmd->queued);
 
-		if (PGRAFT_IS_MEMBERSHIP_COMMAND(cmd->type))
+		/* A transfer that leaves the choice to raft has no node until done. */
+		if (PGRAFT_IS_MEMBERSHIP_COMMAND(cmd->type) ||
+			(cmd->type == COMMAND_TRANSFER_LEADERSHIP && cmd->node_id > 0))
 			values[4] = Int32GetDatum(cmd->node_id);
 		else
 			nulls[4] = true;
@@ -1469,9 +1506,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 		else
 			nulls[5] = true;
 
-		/* Membership changes carry one too; a caller looks them up by it. */
-		if ((is_kv || PGRAFT_IS_MEMBERSHIP_COMMAND(cmd->type)) &&
-			cmd->kv_client_id[0] != '\0')
+		if (cmd->kv_client_id[0] != '\0')
 			values[6] = CStringGetTextDatum(cmd->kv_client_id);
 		else
 			nulls[6] = true;

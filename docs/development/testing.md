@@ -141,8 +141,8 @@ pgraft writes its messages to the PostgreSQL server log, prefixed with
 grep 'pgraft:' /data/node*/logfile
 ```
 
-`SELECT pgraft.set_debug(true);` enables more detailed pgraft logging
-(superuser, or a role granted EXECUTE on it).
+Set `pgraft.log_level = 'debug'` and reload for the messages of the raft
+layer at debug level.
 
 ## Reporting Issues
 

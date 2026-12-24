@@ -215,8 +215,40 @@ maintained on the `V2_STABLE` branch.
     - `pgraft.cors`
     - `pgraft.host_whitelist`
 
+- `pgraft.test()`, `pgraft.set_debug(boolean)`,
+  `pgraft.replicate_entry(text)` and `pgraft.record_applied_index(bigint)`.
+  The first three needed the raft layer, which only the background worker
+  loads, so in a session the first always returned false, the second did
+  nothing and the third always failed. Set `pgraft.log_level` to `debug`
+  for debug messages, and use `pgraft.kv_put()` to replicate data.
+  `pgraft.record_applied_index()` replaced a position the worker keeps
+  with any number it was given. Drop views and functions of your own that
+  use one of these before `ALTER EXTENSION pgraft UPDATE`, which fails
+  while a view depends on one (#101).
+
 ### Fixed
 
+- Status functions report what they are documented to report (#101):
+    - `pgraft.get_nodes()` lists up to 64 members; it stopped at 16.
+    - A member is listed once after `pgraft.add_node()` is repeated, and a
+      new learner is listed as a learner from the start.
+    - `messages_processed`, `heartbeats_sent` and `elections_triggered` of
+      `pgraft.get_cluster_status()` are counted; they were always 0.
+    - `pgraft.get_applied_index()` is right after a restart; it was 0
+      until the next write.
+    - `pgraft.get_queue_status()` lists the commands that are waiting. It
+      listed processed ones, and could show the data of an earlier log
+      command with a later command of another kind.
+    - `pgraft.command_status` shows the node and the client ID of
+      leadership transfers.
+- `pgraft.log_append()`, `pgraft.log_commit()` and `pgraft.log_apply()`
+  wait for the background worker and return false, with a warning, when it
+  refuses the change; they returned true as soon as it was queued. Terms
+  and indexes are no longer cut to 32 bits (#101).
+- `pgraft.add_node()` and `pgraft.add_learner()` refuse an address that is
+  neither a host name nor an IP address, such as one with a URL scheme or
+  a port. IPv6 addresses work there, in `pgraft.initial_cluster` and in
+  `pgraft.listen_peer_urls`, where they are written in brackets (#101).
 - `pgraft.remove_node()` refuses to remove the only voting member of the
   cluster, with an error, whether or not there are learners. The
   removal used to be committed, and applying it stopped the background

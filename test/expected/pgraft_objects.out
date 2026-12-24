@@ -72,12 +72,8 @@ SELECT object
  function pgraft.log_sync_with_leader()
  function pgraft.member_id(text)
  function pgraft.promote_learner(integer)
- function pgraft.record_applied_index(bigint)
  function pgraft.remove_node(integer)
- function pgraft.replicate_entry(text)
- function pgraft.set_debug(boolean)
  function pgraft.stats_reset()
- function pgraft.test()
  function pgraft.transfer_leadership()
  function pgraft.transfer_leadership(integer)
  view pgraft.apply_queue_status
@@ -96,7 +92,7 @@ SELECT object
  view pgraft.peer_stats
  view pgraft.stats
  view pgraft.worker_status
-(75 rows)
+(71 rows)
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside

@@ -156,7 +156,7 @@ psql -c "SELECT pgraft.get_worker_state();"
 
 ```bash
 # Enable debug logging
-psql -c "SELECT pgraft.set_debug(true);"
+psql -c "ALTER SYSTEM SET pgraft.log_level = 'debug'" -c "SELECT pg_reload_conf()"
 
 # Check logs
 tail -f $PGDATA/log/postgresql-*.log | grep pgraft:

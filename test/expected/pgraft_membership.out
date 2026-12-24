@@ -68,6 +68,49 @@ SELECT pgraft.add_learner(9001, '127.0.0.1', 1023);
 ERROR:  pgraft: invalid port 1023, must be between 1024 and 65535
 SELECT pgraft.add_learner(9001, '127.0.0.1', 65536);
 ERROR:  pgraft: invalid port 65536, must be between 1024 and 65535
+-- An address is a host name or an IP address, and nothing else.
+SELECT pgraft.add_node(9001, '127.0.0.1:7001', 7001);
+ERROR:  pgraft: invalid address "127.0.0.1:7001"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_learner(9001, 'http://127.0.0.1', 7001);
+ERROR:  pgraft: invalid address "http://127.0.0.1"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_node(9001, '127.0.0.1/24', 7001);
+ERROR:  pgraft: invalid address "127.0.0.1/24"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_learner(9001, '127.0.0', 7001);
+ERROR:  pgraft: invalid address "127.0.0"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_node(9001, '256.0.0.1', 7001);
+ERROR:  pgraft: invalid address "256.0.0.1"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_learner(9001, 'node 4', 7001);
+ERROR:  pgraft: invalid address "node 4"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_node(9001, 'node4;', 7001);
+ERROR:  pgraft: invalid address "node4;"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_learner(9001, '-node4', 7001);
+ERROR:  pgraft: invalid address "-node4"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_node(9001, 'node4-', 7001);
+ERROR:  pgraft: invalid address "node4-"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_learner(9001, 'node..4', 7001);
+ERROR:  pgraft: invalid address "node..4"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_node(9001, '::1::', 7001);
+ERROR:  pgraft: invalid address "::1::"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_learner(9001, '[::1', 7001);
+ERROR:  pgraft: invalid address "[::1"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_node(9001, '[127.0.0.1]', 7001);
+ERROR:  pgraft: invalid address "[127.0.0.1]"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
+SELECT pgraft.add_learner(9001, 'fe80::1%', 7001);
+ERROR:  pgraft: invalid address "fe80::1%"
+HINT:  Give a host name or an IP address, without a URL scheme or a port.
 -- None of these reached the worker.
 SELECT count(*) AS commands FROM pgraft.command_status WHERE command_id > :cmd0;
  commands 
@@ -92,6 +135,12 @@ SELECT pgraft.add_node(:self, :'address', :port) AS add_self;
  add_self 
 ----------
  t
+(1 row)
+
+SELECT count(*) AS listed, min(role) AS role FROM pgraft.get_nodes();
+ listed | role  
+--------+-------
+      1 | voter
 (1 row)
 
 SELECT pg_temp.wait_members(1) AS one_member;
@@ -167,6 +216,14 @@ SELECT pgraft.add_learner(9001, '127.0.0.1', 1024) AS add_learner;
  t
 (1 row)
 
+-- It is listed at once, and once only, as a learner; so it is when the change
+-- is repeated.
+SELECT count(*) AS listed, min(role) AS role FROM pgraft.get_nodes() WHERE node_id = 9001;
+ listed |  role   
+--------+---------
+      1 | learner
+(1 row)
+
 SELECT pg_temp.wait_members(2) AS two_members;
  two_members 
 -------------
@@ -177,6 +234,12 @@ SELECT pgraft.add_learner(9001, '127.0.0.1', 1024) AS again;
  again 
 -------
  t
+(1 row)
+
+SELECT count(*) AS listed, min(role) AS role FROM pgraft.get_nodes() WHERE node_id = 9001;
+ listed |  role   
+--------+---------
+      1 | learner
 (1 row)
 
 SELECT pg_temp.wait_members(2) AS two_members;
@@ -271,22 +334,88 @@ SELECT pg_temp.wait_members(1) AS one_member;
  t
 (1 row)
 
+-- An IPv6 address is shown in brackets, given with them or without.
+SELECT pgraft.add_learner(9002, '::1', 1024) AS add_learner;
+ add_learner 
+-------------
+ t
+(1 row)
+
+SELECT address, port FROM pgraft.get_nodes() WHERE node_id = 9002;
+ address | port 
+---------+------
+ [::1]   | 1024
+(1 row)
+
+SELECT pg_temp.wait_members(2) AS two_members;
+ two_members 
+-------------
+ t
+(1 row)
+
+SELECT pgraft.add_learner(9002, '[::1]', 1024) AS again;
+ again 
+-------
+ t
+(1 row)
+
+SELECT address, port FROM pgraft.get_nodes() WHERE node_id = 9002;
+ address | port 
+---------+------
+ [::1]   | 1024
+(1 row)
+
+SELECT m."peerURLs", l."peerURLs" AS legacy
+  FROM pgraft.member_list m JOIN pgraft.member_list_legacy l USING ("memberID")
+ WHERE "memberID" = '9002';
+  peerURLs  |   legacy   
+------------+------------
+ [::1]:1024 | [::1]:1024
+(1 row)
+
+SELECT pgraft.remove_node(9002) AS removed;
+ removed 
+---------
+ t
+(1 row)
+
+SELECT pg_temp.wait_members(1) AS one_member;
+ one_member 
+------------
+ t
+(1 row)
+
 -- The outcome of each command can be looked up afterwards.
 SELECT command_type, status, client_id IS NOT NULL AS has_client_id, error_message
   FROM pgraft.command_status
  WHERE command_id > :cmd0 AND node_id = 9001
-   AND command_type <> 'transfer_leadership'
  ORDER BY command_id;
-  command_type   | status  | has_client_id |                          error_message                           
------------------+---------+---------------+------------------------------------------------------------------
- remove_node     | applied | t             | 
- promote_learner | failed  | t             | Node 9001 is not a member of the cluster
- add_learner     | applied | t             | 
- add_learner     | applied | t             | 
- add_node        | failed  | t             | Node 9001 is a learner; promote it with pgraft.promote_learner()
- promote_learner | failed  | t             | Node 9001 has not caught up with the leader and was not promoted
- remove_node     | applied | t             | 
-(7 rows)
+    command_type     | status  | has_client_id |                          error_message                           
+---------------------+---------+---------------+------------------------------------------------------------------
+ transfer_leadership | failed  | t             | cannot transfer leadership: node 9001 is not a voting member
+ remove_node         | applied | t             | 
+ promote_learner     | failed  | t             | Node 9001 is not a member of the cluster
+ add_learner         | applied | t             | 
+ add_learner         | applied | t             | 
+ transfer_leadership | failed  | t             | cannot transfer leadership: node 9001 is not a voting member
+ add_node            | failed  | t             | Node 9001 is a learner; promote it with pgraft.promote_learner()
+ promote_learner     | failed  | t             | Node 9001 has not caught up with the leader and was not promoted
+ remove_node         | applied | t             | 
+(9 rows)
+
+-- A transfer that names no node shows none, and one that was done its target.
+SELECT node_id IS NULL AS no_node, node_id = :self AS self, status,
+       client_id IS NOT NULL AS has_client_id
+  FROM pgraft.command_status
+ WHERE command_id > :cmd0 AND command_type = 'transfer_leadership'
+   AND node_id IS DISTINCT FROM 9001
+ ORDER BY command_id;
+ no_node | self | status  | has_client_id 
+---------+------+---------+---------------
+ t       |      | failed  | t
+ f       | t    | applied | t
+ t       |      | failed  | t
+(3 rows)
 
 SELECT pgraft.is_leader() AS leader, "health" FROM pgraft.endpoint_health;
  leader | health 

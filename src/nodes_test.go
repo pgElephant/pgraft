@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -217,5 +219,61 @@ func TestPassedOn(t *testing.T) {
 		if got := passedOn(c.msg, 1); got != c.want {
 			t.Errorf("passedOn(%s from %d) = %v, want %v", c.msg.Type, c.msg.From, got, c.want)
 		}
+	}
+}
+
+func TestJoinHostPort(t *testing.T) {
+	for _, c := range []struct{ host, want string }{
+		{"10.0.0.1", "10.0.0.1:7001"},
+		{"node1.example", "node1.example:7001"},
+		{"::1", "[::1]:7001"},
+		{"[::1]", "[::1]:7001"},
+		{"fe80::1%eth0", "[fe80::1%eth0]:7001"},
+	} {
+		got := joinHostPort(c.host, 7001)
+		if got != c.want {
+			t.Errorf("joinHostPort(%q) = %q, want %q", c.host, got, c.want)
+		}
+		if _, _, err := net.SplitHostPort(got); err != nil {
+			t.Errorf("joinHostPort(%q): %v", c.host, err)
+		}
+	}
+}
+
+// Every message sent to a peer is counted, and heartbeats are counted apart.
+// One that cannot be sent is not.
+func TestSentMessagesAreCounted(t *testing.T) {
+	isolateNodeListFixture(t)
+	oldConfig, oldConns := raftConfig, connections
+	t.Cleanup(func() { raftConfig, connections = oldConfig, oldConns })
+
+	ours, theirs := net.Pipe()
+	defer ours.Close()
+	defer theirs.Close()
+	go io.Copy(io.Discard, theirs)
+
+	raftConfig = &raft.Config{ID: 1}
+	nodes = map[uint64]string{2: "127.0.0.1:7002"}
+	connections = map[uint64]*ManagedConnection{2: {Conn: ours}}
+
+	messages, heartbeats := atomic.LoadInt64(&messagesProcessed), atomic.LoadInt64(&heartbeatsSent)
+	for _, c := range []struct {
+		to   uint64
+		kind raftpb.MessageType
+		sent bool
+	}{
+		{2, raftpb.MsgHeartbeat, true},
+		{2, raftpb.MsgApp, true},
+		{3, raftpb.MsgHeartbeat, false},
+	} {
+		if err := sendMessage(raftpb.Message{Type: c.kind, From: 1, To: c.to}); (err == nil) != c.sent {
+			t.Fatalf("sending %s to node %d: %v", c.kind, c.to, err)
+		}
+	}
+	if n := atomic.LoadInt64(&messagesProcessed) - messages; n != 2 {
+		t.Errorf("%d messages counted, want 2", n)
+	}
+	if n := atomic.LoadInt64(&heartbeatsSent) - heartbeats; n != 1 {
+		t.Errorf("%d heartbeats counted, want 1", n)
 	}
 }

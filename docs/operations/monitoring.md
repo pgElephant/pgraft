@@ -277,13 +277,15 @@ tail -f /path/to/postgresql/log/postgresql-*.log | grep pgraft
 Enable debug logging:
 
 ```sql
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET pgraft.log_level = 'debug';
+SELECT pg_reload_conf();
 ```
 
 Disable debug logging:
 
 ```sql
-SELECT pgraft.set_debug(false);
+ALTER SYSTEM RESET pgraft.log_level;
+SELECT pg_reload_conf();
 ```
 
 ### Important Log Messages

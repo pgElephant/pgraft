@@ -57,9 +57,9 @@ static int pgraft_add_node_system(int node_id, const char *address, int port,
 static int pgraft_promote_learner_system(int node_id);
 static int pgraft_remove_node_system(int node_id);
 static int pgraft_transfer_leadership_system(int node_id, char *reason, size_t reason_size);
-static int pgraft_log_append_system(const char *log_data, int log_index);
-static int pgraft_log_commit_system(int log_index);
-static int pgraft_log_apply_system(int log_index);
+static int pgraft_log_append_system(const char *log_data, int64 term);
+static int pgraft_log_commit_system(int64 log_index);
+static int pgraft_log_apply_system(int64 log_index);
 static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
 static void pgraft_worker_apply_committed(void);
 static void pgraft_worker_report_drops(pgraft_worker_state_t *state);
@@ -492,11 +492,11 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
 				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to append log entry at index %d", cmd->log_index);
+						"Could not append the log entry");
 			}
 			else
 			{
-				cmd->status = COMMAND_STATUS_COMPLETED;
+				cmd->status = COMMAND_STATUS_APPLIED;
 			}
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
@@ -506,11 +506,12 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
 				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to commit log entry at index %d", cmd->log_index);
+						"Could not commit log entry " INT64_FORMAT ": it is not in the log",
+						cmd->log_index);
 			}
 			else
 			{
-				cmd->status = COMMAND_STATUS_COMPLETED;
+				cmd->status = COMMAND_STATUS_APPLIED;
 			}
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
@@ -520,11 +521,12 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
 				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to apply log entry at index %d", cmd->log_index);
+						"Could not apply log entry " INT64_FORMAT ": it is not in the log or not committed",
+						cmd->log_index);
 			}
 			else
 			{
-				cmd->status = COMMAND_STATUS_COMPLETED;
+				cmd->status = COMMAND_STATUS_APPLIED;
 			}
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
@@ -875,6 +877,20 @@ pgraft_wait_event_leadership_transfer(void)
 #endif
 }
 
+uint32
+pgraft_wait_event_log_command(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftLogCommand");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
 /*
  * The settings the running raft node was last given.  They can be changed
  * with a reload, and differ from the GUC variables while a reload has asked
@@ -1107,6 +1123,8 @@ pgraft_main(Datum main_arg)
 	(void) pgraft_check_data_dir(ERROR);
 
 	pgraft_kv_startup();
+	/* Everything the saved store holds has been applied. */
+	pgraft_record_applied_index((uint64) pgraft_kv_get_last_applied_index());
 	before_shmem_exit(pgraft_worker_save_kv, (Datum) 0);
 
 	pgraft_warn_force_new_cluster();
@@ -1772,7 +1790,7 @@ pgraft_add_node_system(int node_id, const char *address, int port, bool learner)
 		return rc;
 	}
 
-	if (pgraft_core_add_node(node_id, (char *) address, port) != 0)
+	if (pgraft_core_add_node(node_id, address, port, learner) != 0)
 		elog(WARNING, "pgraft: node %d was added but could not be recorded locally", node_id);
 
 	elog(LOG, "pgraft: node %d added to the cluster%s", node_id,
@@ -1805,6 +1823,7 @@ pgraft_promote_learner_system(int node_id)
 		return rc;
 	}
 
+	pgraft_core_set_voter(node_id);
 	elog(LOG, "pgraft: node %d promoted to a voter", node_id);
 	return 0;
 }
@@ -1912,45 +1931,25 @@ pgraft_transfer_leadership_system(int node_id, char *reason, size_t reason_size)
 }
 
 /*
- * Append log entry to pgraft system
+ * The commands of pgraft.log_append() and its companions.  The functions of
+ * pgraft_log.c say in the server log why they refuse something.
  */
 static int
-pgraft_log_append_system(const char *log_data, int log_index)
+pgraft_log_append_system(const char *log_data, int64 term)
 {
-	if (pgraft_log_append_entry((int64_t)log_index, log_data, strlen(log_data)) != 0) {
-		elog(WARNING, "pgraft: failed to append log entry at index %d", log_index);
-		return -1;
-	}
-	elog(INFO, "pgraft: log entry at index %d appended", log_index);
-	return 0;
+	return pgraft_log_append_entry(term, log_data, (int32_t) strlen(log_data));
 }
 
-/*
- * Commit log entry in pgraft system
- */
 static int
-pgraft_log_commit_system(int log_index)
+pgraft_log_commit_system(int64 log_index)
 {
-	if (pgraft_log_commit_entry((int64_t)log_index) != 0) {
-		elog(WARNING, "pgraft: failed to commit log entry at index %d", log_index);
-		return -1;
-	}
-	elog(INFO, "pgraft: log entry at index %d committed", log_index);
-	return 0;
+	return pgraft_log_commit_entry(log_index);
 }
 
-/*
- * Apply log entry in pgraft system
- */
 static int
-pgraft_log_apply_system(int log_index)
+pgraft_log_apply_system(int64 log_index)
 {
-	if (pgraft_log_apply_entry((int64_t)log_index) != 0) {
-		elog(WARNING, "pgraft: failed to apply log entry at index %d", log_index);
-		return -1;
-	}
-	elog(INFO, "pgraft: log entry at index %d applied", log_index);
-	return 0;
+	return pgraft_log_apply_entry(log_index);
 }
 
 /*
@@ -2023,20 +2022,6 @@ pgraft_get_applied_index_func(PG_FUNCTION_ARGS)
 	last_applied = pgraft_get_applied_index();
 	
 	PG_RETURN_INT64((int64) last_applied);
-}
-
-/*
- * Record applied index
- */
-PG_FUNCTION_INFO_V1(pgraft_record_applied_index_func);
-Datum
-pgraft_record_applied_index_func(PG_FUNCTION_ARGS)
-{
-	int64		index = PG_GETARG_INT64(0);
-	
-	pgraft_record_applied_index((uint64) index);
-	
-	PG_RETURN_VOID();
 }
 
 /*

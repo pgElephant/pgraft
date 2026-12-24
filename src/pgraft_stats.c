@@ -27,6 +27,7 @@
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 
+#include "../include/pgraft_core.h"
 #include "../include/pgraft_stats.h"
 
 /* Totals since the last reset, and the peers as last reported. */
@@ -155,6 +156,11 @@ pgraft_stats_collect(void)
 	if (npeers > 0)
 		memcpy(stats->peers, cur.peers, npeers * sizeof(pgraft_go_peer_stats));
 	SpinLockRelease(&stats->mutex);
+
+	/* These are shown by pgraft.get_cluster_status(), which is never reset. */
+	pgraft_core_count_activity((int64) counter_delta(cur.messages, prev.messages),
+							   (int64) counter_delta(cur.heartbeats_sent, prev.heartbeats_sent),
+							   (int64) counter_delta(cur.elections, prev.elections));
 
 	prev = cur;
 }

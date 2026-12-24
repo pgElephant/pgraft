@@ -63,22 +63,6 @@ func TestLogLevelFiltersMessages(t *testing.T) {
 	}
 }
 
-// pgraft.set_debug(true) shows debug messages whatever the level is.
-func TestSetDebugOverridesLogLevel(t *testing.T) {
-	debugEnabled.Store(true)
-	defer debugEnabled.Store(false)
-	out := captureLog(t, logLevelError, func() {
-		debugLog("a debug message")
-		logInfo("an info message")
-	})
-	if !strings.Contains(out, "a debug message") {
-		t.Errorf("debug message not logged with debugging on:\n%s", out)
-	}
-	if strings.Contains(out, "an info message") {
-		t.Errorf("info message logged at level error:\n%s", out)
-	}
-}
-
 // A level the C side should never send does not silence the log.
 func TestLogLevelOutOfRangeIsInfo(t *testing.T) {
 	old := logLevel.Load()

@@ -136,21 +136,13 @@ RETURNS text
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_version';
 
--- Test pgraft functionality
-CREATE OR REPLACE FUNCTION pgraft.test()
-RETURNS boolean
-LANGUAGE C
-AS 'pgraft', 'pgraft_test';
-
--- Set debug mode
-CREATE OR REPLACE FUNCTION pgraft.set_debug(enabled boolean)
-RETURNS boolean
-LANGUAGE C
-STRICT
-AS 'pgraft', 'pgraft_set_debug';
-
 -- ============================================================================
--- Log Replication Functions
+-- Log Functions
+--
+-- A log of their own in this node's shared memory, separate from the raft
+-- log and not replicated.  log_append(), log_commit() and log_apply() return
+-- true once done, false (with a WARNING) if refused, and NULL (with a
+-- WARNING) if the worker did not answer within pgraft.write_timeout.
 -- ============================================================================
 
 -- Append log entry
@@ -229,7 +221,7 @@ RETURNS bigint
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_term';
 
--- Command queue inspection function
+-- Commands waiting in the worker's queue, the next one first
 CREATE OR REPLACE FUNCTION pgraft.get_queue_status()
 RETURNS TABLE(
     cmd_position integer,
@@ -245,8 +237,8 @@ AS 'pgraft', 'pgraft_get_queue_status';
 -- Commands waiting in the worker's queue (queued = true) and the commands it
 -- processed most recently, with their outcome.  status is one of pending,
 -- processing, proposed (handed to raft), applied (committed and applied on
--- this node) or failed.  key is set for kv_put and kv_delete, client_id for
--- those and for add_node and remove_node.
+-- this node) or failed.  key is set for key/value commands, node_id for
+-- membership changes and leadership transfers.
 CREATE OR REPLACE FUNCTION pgraft.get_command_status()
 RETURNS TABLE(
     command_id bigint,
@@ -590,13 +582,6 @@ FROM pgraft.kv_get_stats() s;
 
 
 
--- Replicate a log entry via the Raft leader
-CREATE OR REPLACE FUNCTION pgraft.replicate_entry(entry_data text)
-RETURNS boolean
-LANGUAGE C
-STRICT
-AS 'pgraft', 'pgraft_replicate_entry_func';
-
 -- Local KV operations: change only this node's store, bypassing raft.  For
 -- offline repair only; refused while raft is running on this node.
 CREATE OR REPLACE FUNCTION pgraft.kv_put_local(key text, value text)
@@ -611,17 +596,11 @@ LANGUAGE C
 STRICT
 AS 'pgraft', 'pgraft_kv_delete_local_func';
 
--- Applied index tracking functions
+-- Raft index of the last key/value entry applied on this node
 CREATE OR REPLACE FUNCTION pgraft.get_applied_index()
 RETURNS bigint
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_applied_index_func';
-
-CREATE OR REPLACE FUNCTION pgraft.record_applied_index(index bigint)
-RETURNS void
-LANGUAGE C
-STRICT
-AS 'pgraft', 'pgraft_record_applied_index_func';
 
 -- ============================================================================
 -- Status Views
@@ -806,9 +785,8 @@ ORDER BY m."memberID"::int;
 --
 -- PostgreSQL grants EXECUTE on a new function to PUBLIC by default, which left
 -- every one of these callable by any logged-in role: cluster membership could
--- be rewritten with pgraft.remove_node(), arbitrary payloads pushed into the
--- replicated log with pgraft.replicate_entry(), and the key/value store
--- rewritten at will.  Revoke the lot, then grant back only the read-only
+-- be rewritten with pgraft.remove_node(), and the key/value store rewritten at
+-- will.  Revoke the lot, then grant back only the read-only
 -- introspection functions.
 -- ---------------------------------------------------------------------------
 
@@ -819,13 +797,10 @@ REVOKE ALL ON FUNCTION pgraft.transfer_leadership(integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.transfer_leadership() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.add_learner(integer, text, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.promote_learner(integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.set_debug(boolean) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.test() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_append(bigint, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_commit(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_apply(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_sync_with_leader() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.replicate_entry(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_put(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_delete(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_put_local(text, text) FROM PUBLIC;
@@ -836,7 +811,6 @@ REVOKE ALL ON FUNCTION pgraft.kv_put_if(text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_delete_if(text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_txn(jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_delete_prefix(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.record_applied_index(bigint) FROM PUBLIC;
 
 -- Read-only introspection: revoke the default grant, then hand it back
 -- explicitly so the intent is recorded rather than inherited.

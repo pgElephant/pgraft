@@ -11,7 +11,6 @@ SELECT p.oid::regprocedure::text AS not_strict
 SELECT pgraft.add_node(NULL, NULL, NULL) IS NULL AS add_node,
        pgraft.add_node(4, NULL, 7001) IS NULL AS add_node_address,
        pgraft.remove_node(NULL) IS NULL AS remove_node,
-       pgraft.set_debug(NULL) IS NULL AS set_debug,
        pgraft.transfer_leadership(NULL) IS NULL AS transfer_leadership;
 
 SELECT pgraft.add_learner(NULL, NULL, NULL) IS NULL AS add_learner,
@@ -21,9 +20,7 @@ SELECT pgraft.add_learner(NULL, NULL, NULL) IS NULL AS add_learner,
 SELECT pgraft.log_append(NULL, NULL) IS NULL AS log_append,
        pgraft.log_commit(NULL) IS NULL AS log_commit,
        pgraft.log_apply(NULL) IS NULL AS log_apply,
-       pgraft.log_get_entry(NULL) IS NULL AS log_get_entry,
-       pgraft.replicate_entry(NULL) IS NULL AS replicate_entry,
-       pgraft.record_applied_index(NULL) IS NULL AS record_applied_index;
+       pgraft.log_get_entry(NULL) IS NULL AS log_get_entry;
 
 SELECT pgraft.kv_put(NULL, 'v') IS NULL AS kv_put_key,
        pgraft.kv_put('k', NULL) IS NULL AS kv_put_value,

@@ -26,8 +26,6 @@ Datum		pgraft_get_term(PG_FUNCTION_ARGS);
 Datum		pgraft_is_leader(PG_FUNCTION_ARGS);
 Datum		pgraft_get_nodes_table(PG_FUNCTION_ARGS);
 Datum		pgraft_get_version(PG_FUNCTION_ARGS);
-Datum		pgraft_test(PG_FUNCTION_ARGS);
-Datum		pgraft_set_debug(PG_FUNCTION_ARGS);
 Datum		pgraft_get_worker_state(PG_FUNCTION_ARGS);
 Datum		pgraft_get_queue_status(PG_FUNCTION_ARGS);
 

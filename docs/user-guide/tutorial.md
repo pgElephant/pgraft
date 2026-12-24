@@ -636,14 +636,16 @@ Enable debug mode for troubleshooting:
 
 ```sql
 -- Enable debug logging
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET pgraft.log_level = 'debug';
+SELECT pg_reload_conf();
 
 -- Perform operations and check logs
 SELECT pgraft.get_worker_state();
 SELECT * FROM pgraft.get_queue_status();
 
 -- Disable debug logging
-SELECT pgraft.set_debug(false);
+ALTER SYSTEM RESET pgraft.log_level;
+SELECT pg_reload_conf();
 ```
 
 ### Log Analysis

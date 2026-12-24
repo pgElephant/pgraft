@@ -263,7 +263,8 @@ SELECT * FROM pgraft.get_cluster_status();
 ### Enable Debug Output
 
 ```sql
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET pgraft.log_level = 'debug';
+SELECT pg_reload_conf();
 ```
 
 ### Check Logs

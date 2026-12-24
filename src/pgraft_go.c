@@ -57,13 +57,10 @@ static pgraft_go_append_poll_func pgraft_go_append_poll_ptr = NULL;
 static pgraft_go_get_nodes_func pgraft_go_get_nodes_ptr = NULL;
 static pgraft_go_log_replicate_func pgraft_go_log_replicate_ptr = NULL;
 static pgraft_go_version_func pgraft_go_version_ptr = NULL;
-static pgraft_go_test_func pgraft_go_test_ptr = NULL;
-static pgraft_go_set_debug_func pgraft_go_set_debug_ptr = NULL;
 static pgraft_go_start_network_server_func pgraft_go_start_network_server_ptr = NULL;
 static pgraft_go_trigger_heartbeat_func pgraft_go_trigger_heartbeat_ptr = NULL;
 static pgraft_go_free_string_func pgraft_go_free_string_ptr = NULL;
 static pgraft_go_update_cluster_state_func pgraft_go_update_cluster_state_ptr = NULL;
-static pgraft_go_replicate_log_entry_func pgraft_go_replicate_log_entry_ptr = NULL;
 
 /* Resolved lazily on first tick; cleared by pgraft_go_reset_symbols(). */
 typedef int (*pgraft_go_tick_func) (void);
@@ -110,13 +107,10 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_get_nodes_ptr = NULL;
 	pgraft_go_log_replicate_ptr = NULL;
 	pgraft_go_version_ptr = NULL;
-	pgraft_go_test_ptr = NULL;
-	pgraft_go_set_debug_ptr = NULL;
 	pgraft_go_start_network_server_ptr = NULL;
 	pgraft_go_trigger_heartbeat_ptr = NULL;
 	pgraft_go_free_string_ptr = NULL;
 	pgraft_go_update_cluster_state_ptr = NULL;
-	pgraft_go_replicate_log_entry_ptr = NULL;
 	pgraft_go_tick_ptr = NULL;
 	pgraft_go_get_stats_ptr = NULL;
 	pgraft_go_apply_settings_ptr = NULL;
@@ -381,18 +375,6 @@ pgraft_go_get_version_func(void)
 	return pgraft_go_version_ptr;
 }
 
-pgraft_go_test_func
-pgraft_go_get_test_func(void)
-{
-	return pgraft_go_test_ptr;
-}
-
-pgraft_go_set_debug_func
-pgraft_go_get_set_debug_func(void)
-{
-	return pgraft_go_set_debug_ptr;
-}
-
 pgraft_go_start_network_server_func
 pgraft_go_get_start_network_server_func(void)
 {
@@ -409,12 +391,6 @@ pgraft_go_update_cluster_state_func
 pgraft_go_get_update_cluster_state_func(void)
 {
 	return pgraft_go_update_cluster_state_ptr;
-}
-
-pgraft_go_replicate_log_entry_func
-pgraft_go_get_replicate_log_entry_func(void)
-{
-	return pgraft_go_replicate_log_entry_ptr;
 }
 
 /*
@@ -735,12 +711,6 @@ pgraft_go_load_symbols(void)
 	}
 	
 	dlerror(); /* Clear error */
-	pgraft_go_test_ptr = (pgraft_go_test_func) dlsym(go_lib_handle, "pgraft_go_test");
-	
-	dlerror(); /* Clear error */
-	pgraft_go_set_debug_ptr = (pgraft_go_set_debug_func) dlsym(go_lib_handle, "pgraft_go_set_debug");
-	
-	dlerror(); /* Clear error */
 	pgraft_go_start_network_server_ptr = (pgraft_go_start_network_server_func) dlsym(go_lib_handle, "pgraft_go_start_network_server");
 	
 	dlerror(); /* Clear error */
@@ -751,9 +721,6 @@ pgraft_go_load_symbols(void)
 	
 	dlerror(); /* Clear error */
 	pgraft_go_update_cluster_state_ptr = (pgraft_go_update_cluster_state_func) dlsym(go_lib_handle, "pgraft_go_update_cluster_state");
-	
-	dlerror(); /* Clear error */
-	pgraft_go_replicate_log_entry_ptr = (pgraft_go_replicate_log_entry_func) dlsym(go_lib_handle, "pgraft_go_replicate_log_entry");
 	
    	elog(LOG, "pgraft: all go library symbols loaded successfully");
 	return 0;

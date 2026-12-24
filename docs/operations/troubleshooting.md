@@ -26,8 +26,7 @@ reports whether the worker has initialized it.
 
 If pgraft is preloaded, look in the server log for `pgraft:` messages
 from the worker. When the worker fails, PostgreSQL restarts it after
-`pgraft.worker_restart_delay` (default 5 seconds), plus the worker's
-own startup delay of a few seconds.
+`pgraft.worker_restart_delay` (default 5 seconds).
 
 ### Solution
 
@@ -500,7 +499,8 @@ See [Split-Brain Protection](../concepts/split-brain.md) for detailed explanatio
 ### Enable Debug Logging
 
 ```sql
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET pgraft.log_level = 'debug';
+SELECT pg_reload_conf();
 ```
 
 This will log detailed information about:
@@ -518,7 +518,8 @@ tail -f /path/to/postgresql/log/postgresql-*.log | grep "pgraft:"
 ### Disable Debug Logging
 
 ```sql
-SELECT pgraft.set_debug(false);
+ALTER SYSTEM RESET pgraft.log_level;
+SELECT pg_reload_conf();
 ```
 
 ---
@@ -543,10 +544,12 @@ SELECT pgraft.get_worker_state();
 
 3. **Enable debug mode and reproduce the issue:**
 ```sql
-SELECT pgraft.set_debug(true);
+ALTER SYSTEM SET pgraft.log_level = 'debug';
+SELECT pg_reload_conf();
 -- Reproduce the problem
 -- Copy relevant logs
-SELECT pgraft.set_debug(false);
+ALTER SYSTEM RESET pgraft.log_level;
+SELECT pg_reload_conf();
 ```
 
 4. **Report the issue** on the GitHub repository with:
