@@ -31,6 +31,11 @@ PG_FUNCTION_INFO_V1(pgraft_kv_delete_if_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_txn_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_get_entry_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_revision_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_range_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_get_prefix_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_count_range_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_count_prefix_sql);
+PG_FUNCTION_INFO_V1(pgraft_kv_delete_prefix_sql);
 
 /* Outcome of a replicated key/value operation */
 typedef enum
@@ -622,4 +627,257 @@ Datum
 pgraft_kv_revision_sql(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_INT64(pgraft_kv_get_revision());
+}
+
+/*
+ * Set *range to the keys from start_key up to, but not including, end_key.
+ * An empty end_key leaves the end open.
+ */
+static void
+set_key_range(pgraft_kv_range_t *range, text *start_key, text *end_key)
+{
+	char	   *end = text_to_cstring(end_key);
+
+	range->start = text_to_cstring(start_key);
+	range->start_len = strlen(range->start);
+	range->end = (end[0] != '\0') ? end : NULL;
+	range->end_len = strlen(end);
+}
+
+/* Set *range to the keys that start with prefix. */
+static void
+set_prefix_range(pgraft_kv_range_t *range, text *prefix)
+{
+	char	   *str = text_to_cstring(prefix);
+
+	pgraft_kv_range_prefix(range, str, strlen(str));
+}
+
+/*
+ * Read a range for one of the functions below.  All of them read the store
+ * here and nowhere else.
+ */
+static void
+read_range(const pgraft_kv_range_t *range,
+		   const pgraft_kv_range_options_t *options,
+		   pgraft_kv_range_result_t *result)
+{
+	if (options->limit < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: max_keys cannot be negative"),
+				 errhint("Pass 0 to read without a limit.")));
+	if (options->revision < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: at_revision cannot be negative"),
+				 errhint("Pass 0 to read the current revision.")));
+
+	switch (pgraft_kv_read_range(range, options, result))
+	{
+		case PGRAFT_KV_FUTURE_REVISION:
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("pgraft_kv: this node has not reached revision " INT64_FORMAT,
+							options->revision),
+					 errdetail("The store is at revision " INT64_FORMAT ".",
+							   result->revision)));
+			break;
+		case PGRAFT_KV_PAST_REVISION:
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("pgraft_kv: revision " INT64_FORMAT " is no longer available",
+							options->revision),
+					 errdetail("The store is at revision " INT64_FORMAT " and keeps only the current one.",
+							   result->revision)));
+			break;
+		default:
+			break;
+	}
+}
+
+/*
+ * Return the keys of a range as rows.  The arguments from argno on are those
+ * kv_range() and kv_get_prefix() have in common: max_keys, keys_only,
+ * start_after and at_revision.
+ */
+static Datum
+return_range(FunctionCallInfo fcinfo, pgraft_kv_range_t *range, int argno)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	pgraft_kv_range_options_t options;
+	pgraft_kv_range_result_t result;
+	char	   *start_after = text_to_cstring(PG_GETARG_TEXT_PP(argno + 2));
+	int64_t		i;
+
+	memset(&options, 0, sizeof(options));
+	options.limit = PG_GETARG_INT64(argno);
+	options.keys_only = PG_GETARG_BOOL(argno + 1);
+	options.revision = PG_GETARG_INT64(argno + 3);
+	if (start_after[0] != '\0')
+		pgraft_kv_range_after(range, start_after);
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	read_range(range, &options, &result);
+
+	for (i = 0; i < result.nitems; i++)
+	{
+		pgraft_kv_item_t *item = &result.items[i];
+		Datum		values[8];
+		bool		nulls[8];
+
+		CHECK_FOR_INTERRUPTS();
+
+		memset(nulls, 0, sizeof(nulls));
+		values[0] = PointerGetDatum(cstring_to_text_with_len(item->key, item->key_len));
+		if (item->value != NULL)
+			values[1] = PointerGetDatum(cstring_to_text_with_len(item->value,
+																 item->value_len));
+		else
+		{
+			values[1] = (Datum) 0;
+			nulls[1] = true;
+		}
+		values[2] = Int64GetDatum(item->create_revision);
+		values[3] = Int64GetDatum(item->mod_revision);
+		values[4] = Int64GetDatum(item->version);
+		values[5] = BoolGetDatum(result.more);
+		values[6] = Int64GetDatum(result.count);
+		values[7] = Int64GetDatum(result.revision);
+
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+
+		/* The range may be large; do not keep three copies of it. */
+		pfree(DatumGetPointer(values[0]));
+		pfree(item->key);
+		if (item->value != NULL)
+		{
+			pfree(DatumGetPointer(values[1]));
+			pfree(item->value);
+		}
+	}
+
+	return (Datum) 0;
+}
+
+/* Return (count, revision) for a range. */
+static Datum
+return_count(FunctionCallInfo fcinfo, const pgraft_kv_range_t *range,
+			 int64 at_revision)
+{
+	pgraft_kv_range_options_t options;
+	pgraft_kv_range_result_t result;
+	TupleDesc	tupdesc;
+	Datum		values[2];
+	bool		nulls[2] = {false, false};
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "pgraft_kv: return type must be a row type");
+
+	memset(&options, 0, sizeof(options));
+	options.count_only = true;
+	options.revision = at_revision;
+	read_range(range, &options, &result);
+
+	values[0] = Int64GetDatum(result.count);
+	values[1] = Int64GetDatum(result.revision);
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * RANGE - read the keys from start_key up to end_key, in key order
+ * Usage: SELECT * FROM pgraft.kv_range('a', 'b');
+ */
+Datum
+pgraft_kv_range_sql(PG_FUNCTION_ARGS)
+{
+	pgraft_kv_range_t range;
+
+	set_key_range(&range, PG_GETARG_TEXT_PP(0), PG_GETARG_TEXT_PP(1));
+	return return_range(fcinfo, &range, 2);
+}
+
+/*
+ * GET PREFIX - read the keys that start with a prefix, in key order
+ * Usage: SELECT * FROM pgraft.kv_get_prefix('config/');
+ */
+Datum
+pgraft_kv_get_prefix_sql(PG_FUNCTION_ARGS)
+{
+	pgraft_kv_range_t range;
+
+	set_prefix_range(&range, PG_GETARG_TEXT_PP(0));
+	return return_range(fcinfo, &range, 1);
+}
+
+/*
+ * COUNT RANGE, COUNT PREFIX - the number of keys, without reading them
+ * Usage: SELECT * FROM pgraft.kv_count_prefix('config/');
+ */
+Datum
+pgraft_kv_count_range_sql(PG_FUNCTION_ARGS)
+{
+	pgraft_kv_range_t range;
+
+	set_key_range(&range, PG_GETARG_TEXT_PP(0), PG_GETARG_TEXT_PP(1));
+	return return_count(fcinfo, &range, PG_GETARG_INT64(2));
+}
+
+Datum
+pgraft_kv_count_prefix_sql(PG_FUNCTION_ARGS)
+{
+	pgraft_kv_range_t range;
+
+	set_prefix_range(&range, PG_GETARG_TEXT_PP(0));
+	return return_count(fcinfo, &range, PG_GETARG_INT64(1));
+}
+
+/*
+ * DELETE PREFIX - delete every key that starts with a prefix
+ * Usage: SELECT * FROM pgraft.kv_delete_prefix('config/');
+ *
+ * A transaction with one operation, so it is one raft entry and at most one
+ * revision.  Returns (deleted, revision), both NULL if the outcome is not
+ * known.
+ */
+Datum
+pgraft_kv_delete_prefix_sql(PG_FUNCTION_ARGS)
+{
+	pgraft_kv_txn_t txn;
+	pgraft_kv_txn_op_t op;
+	TupleDesc	tupdesc;
+	Datum		values[2] = {(Datum) 0, (Datum) 0};
+	bool		nulls[2] = {true, true};
+	bool		succeeded = false;
+	int64_t		revision = 0;
+	char	   *response = NULL;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "pgraft_kv: return type must be a row type");
+
+	memset(&op, 0, sizeof(op));
+	op.type = PGRAFT_KV_DELETE;
+	op.key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	op.span = PGRAFT_KV_SPAN_PREFIX;
+
+	/* Too easily an unset variable to be taken as "delete everything". */
+	if (op.key[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: the prefix to delete cannot be empty"),
+				 errhint("To delete every key, use pgraft.kv_txn() with a delete that has \"key\": \"\" and \"from_key\": true.")));
+
+	memset(&txn, 0, sizeof(txn));
+	txn.nsuccess = 1;
+	txn.success = &op;
+
+	if (replicate_kv_txn(&txn, &succeeded, &revision, &response) == KV_OUTCOME_APPLIED)
+	{
+		values[0] = Int64GetDatum(pgraft_json_get_txn_deleted(response));
+		values[1] = Int64GetDatum(revision);
+		nulls[0] = nulls[1] = false;
+	}
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }

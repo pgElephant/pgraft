@@ -159,7 +159,7 @@ typedef struct pgraft_kv_counters
 	int64_t		total_bytes;
 } pgraft_kv_counters_t;
 
-/* A copy of one entry, as returned by pgraft_kv_scan() */
+/* A copy of one entry, as returned by pgraft_kv_read_range() */
 typedef struct pgraft_kv_item
 {
 	char	   *key;			/* NUL-terminated copy */
@@ -172,6 +172,44 @@ typedef struct pgraft_kv_item
 	int64_t		mod_revision;
 	int64_t		lease_id;
 } pgraft_kv_item_t;
+
+/*
+ * A range of keys, with etcd's meaning: every key with start <= key < end,
+ * compared bytewise.  An empty start is before every key, and a NULL end is
+ * after every key.  The bounds are given by length and may hold any bytes,
+ * whether or not a key can.  start is never NULL.
+ */
+typedef struct pgraft_kv_range
+{
+	const char *start;
+	size_t		start_len;
+	const char *end;
+	size_t		end_len;
+} pgraft_kv_range_t;
+
+/* How to read a range; all zero reads everything as it stands now */
+typedef struct pgraft_kv_range_options
+{
+	int64_t		limit;			/* most items to return; 0: no limit */
+	bool		keys_only;		/* leave out the values */
+	bool		count_only;		/* return no items, only their number */
+
+	/*
+	 * Store revision to read at, or 0 for the current one.  Only the current
+	 * state is kept, so any other revision is refused.
+	 */
+	int64_t		revision;
+} pgraft_kv_range_options_t;
+
+/* What a read of a range found, all in one state of the store */
+typedef struct pgraft_kv_range_result
+{
+	int64_t		revision;		/* store revision of that state */
+	int64_t		count;			/* keys in the range, whatever the limit */
+	bool		more;			/* the limit left some of them out */
+	int64_t		nitems;
+	pgraft_kv_item_t *items;	/* in key order; NULL if there are none */
+} pgraft_kv_range_result_t;
 
 /*
  * A transaction, with the shape of etcd's Txn: if every compare holds the
@@ -209,12 +247,32 @@ typedef struct pgraft_kv_compare
 	int64_t		number;			/* for the other targets */
 } pgraft_kv_compare_t;
 
-/* PGRAFT_KV_PUT, PGRAFT_KV_DELETE or PGRAFT_KV_GET (a read of one key) */
+/* The keys an operation of a transaction covers */
+typedef enum pgraft_kv_span
+{
+	PGRAFT_KV_SPAN_KEY = 0,		/* key alone */
+	PGRAFT_KV_SPAN_RANGE,		/* key <= k < range_end */
+	PGRAFT_KV_SPAN_PREFIX,		/* every key that starts with key */
+	PGRAFT_KV_SPAN_FROM_KEY		/* key and every key after it */
+} pgraft_kv_span_t;
+
+/*
+ * PGRAFT_KV_PUT, PGRAFT_KV_DELETE or PGRAFT_KV_GET.  A put takes one key.  The
+ * raft entry holds the span as it was given, not the end of a prefix, which
+ * need not be valid text.
+ */
 typedef struct pgraft_kv_txn_op
 {
 	int			type;
 	char	   *key;
 	char	   *value;			/* PGRAFT_KV_PUT only */
+	int			span;			/* pgraft_kv_span_t */
+	char	   *range_end;		/* PGRAFT_KV_SPAN_RANGE only */
+
+	/* PGRAFT_KV_GET only, as in pgraft_kv_range_options */
+	int64_t		limit;
+	bool		keys_only;
+	bool		count_only;
 } pgraft_kv_txn_op_t;
 
 typedef struct pgraft_kv_txn
@@ -234,8 +292,9 @@ typedef struct pgraft_kv_txn
 typedef struct pgraft_kv_txn_response
 {
 	int			type;			/* as in pgraft_kv_txn_op_t */
-	int64_t		count;			/* keys deleted, or keys read */
-	pgraft_kv_item_t item;		/* PGRAFT_KV_GET with count 1: the key */
+	int64_t		deleted;		/* PGRAFT_KV_DELETE: keys deleted */
+	bool		keys_only;		/* PGRAFT_KV_GET: values were left out */
+	pgraft_kv_range_result_t range; /* PGRAFT_KV_GET; revision is not set */
 } pgraft_kv_txn_response_t;
 
 typedef struct pgraft_kv_txn_result
@@ -258,6 +317,10 @@ typedef struct pgraft_kv_txn_result
 #define PGRAFT_KV_REJECTED			(-2)
 #define PGRAFT_KV_PERSIST_FAILED	(-3)
 #define PGRAFT_KV_NO_MEMORY			(-4)
+
+/* A read asked for a revision this node does not have */
+#define PGRAFT_KV_FUTURE_REVISION	(-5)	/* not reached yet */
+#define PGRAFT_KV_PAST_REVISION		(-6)	/* no longer kept */
 
 /* Key/Value store functions */
 void		pgraft_kv_init_shared_memory(void);
@@ -293,14 +356,28 @@ bool		pgraft_kv_get_entry(const char *key, pgraft_kv_item_t *item,
 int64_t		pgraft_kv_get_revision(void);
 
 /*
- * Copy the entries with start_key <= key < end_key, in key order, out of one
- * state of the store.  A NULL start_key or end_key leaves that end open, and
- * a limit of 0 means no limit.  Returns the number of items; *items and what
- * it points to are palloc'd.
+ * Set *range to every key that starts with prefix.  The range ends at the
+ * prefix's successor: the prefix with its last byte that is not 0xff raised
+ * by one and what follows it dropped.  A prefix that is empty or all 0xff has
+ * no successor, and its range is open ended.  The end is palloc'd.
  */
-int64_t		pgraft_kv_scan(const char *start_key, const char *end_key,
-						   int64_t limit, bool keys_only,
-						   pgraft_kv_item_t **items);
+void		pgraft_kv_range_prefix(pgraft_kv_range_t *range,
+								   const char *prefix, size_t prefix_len);
+
+/*
+ * Leave out of *range every key up to and including key, a NUL-terminated
+ * string that must outlive the range.
+ */
+void		pgraft_kv_range_after(pgraft_kv_range_t *range, const char *key);
+
+/*
+ * Read a range out of one state of the store.  Returns PGRAFT_KV_OK and fills
+ * *result, whose items are palloc'd, or returns PGRAFT_KV_FUTURE_REVISION or
+ * PGRAFT_KV_PAST_REVISION with only result->revision, the store's own, set.
+ */
+int			pgraft_kv_read_range(const pgraft_kv_range_t *range,
+								 const pgraft_kv_range_options_t *options,
+								 pgraft_kv_range_result_t *result);
 
 /* Key/Value persistence */
 int			pgraft_kv_save_to_disk(const char *path);
@@ -341,14 +418,15 @@ int			pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, co
  * pgraft_kv_queue_operation(), raising the same errors.
  *
  * pgraft_kv_txn_apply() applies a committed transaction and fills *result,
- * whose contents are palloc'd.  Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED for
- * a transaction every node refuses alike, or PGRAFT_KV_NO_MEMORY, in which
- * case nothing was changed.
+ * whose contents are palloc'd.  Unless want_items is set its reads are
+ * skipped, and the result is marked incomplete if it has any.
+ * Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED for a transaction every node
+ * refuses alike, or PGRAFT_KV_NO_MEMORY, in which case nothing was changed.
  */
 char	   *pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn);
 int			pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id);
 int			pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
-								pgraft_kv_txn_result_t *result);
+								bool want_items, pgraft_kv_txn_result_t *result);
 
 /*
  * Leave the outcome of the transaction queued under client_id for the

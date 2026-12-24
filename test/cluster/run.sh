@@ -16,6 +16,12 @@
 #                        others is applied whole or not at all, and every
 #                        node ends up with the same values and revisions,
 #                        also after a snapshot, a restart and a crash
+#      ranges            kv_get_prefix returns exactly the prefix, in order,
+#                        on the leader and on a follower; reads that run
+#                        while transactions rewrite the prefix never see
+#                        part of one; kv_delete_prefix removes the same keys
+#                        on every node, and they stay removed over a restart
+#                        and a crash
 #   3. follower writes   refused, naming the leader
 #   4. failover          the leader stops promptly, a new one is elected, and
 #                        the old leader catches up when it returns
@@ -337,6 +343,11 @@ kv_same_everywhere() {
             || fail "node$n: $(kv_digest "$n"), leader: $digest ($what)"
     done
 }
+# kv_rows NODE PREFIX: the keys under PREFIX with their values, in the order
+# kv_get_prefix returns them.
+kv_rows() { q "$1" "SELECT string_agg(key || '=' || value, ' ') FROM pgraft.kv_get_prefix('$2')"; }
+# shellcheck disable=SC2329  # called through wait_for
+kv_rows_are() { [ "$(kv_rows "$1" "$2")" = "$3" ]; }
 # stat NODE EXPRESSION: evaluate EXPRESSION over the node's pgraft.stats.
 stat() { q "$1" "SELECT $2 FROM pgraft.stats"; }
 # shellcheck disable=SC2329  # called through wait_for
@@ -575,6 +586,117 @@ for n in 1 2 3; do
 done
 kv_same_everywhere "after conditional writes" 1 2 3
 
+# Ranges.  The neighbours of the prefix must not show up in it, and the keys
+# are written in another order than they sort in.
+q "$leader" "SELECT pgraft.kv_put(k, 'v' || n)
+             FROM unnest(ARRAY['rng/b', 'rng0', 'rng/a/2', 'rng', 'rng/c', 'rng/a/1', 'other/a'])
+                  WITH ORDINALITY AS t(k, n)" >/dev/null
+rng_rows='rng/a/1=v6 rng/a/2=v3 rng/b=v1 rng/c=v5'
+rng_rev=$(q "$leader" "SELECT pgraft.kv_revision()")
+follower=$(others "$leader" | awk '{print $1}')
+for n in "$leader" "$follower"; do
+    wait_for 15 "the prefix on node$n" kv_rows_are "$n" rng/ "$rng_rows" \
+        && pass "node$n returns exactly the prefix, in order" \
+        || fail "node$n returns '$(kv_rows "$n" rng/)' for the prefix, not '$rng_rows'"
+    r=$(q "$n" "SELECT string_agg(concat_ws('|', key, more, count, revision), ' ')
+                FROM pgraft.kv_range('rng/a/2', 'rng/c', 1)")
+    [ "$r" = "rng/a/2|t|2|$rng_rev" ] && pass "node$n limits a range and reports what is left" \
+        || fail "node$n returned '$r' for a limited range at revision $rng_rev"
+    r=$(q "$n" "SELECT count, revision FROM pgraft.kv_count_prefix('rng/')")
+    [ "$r" = "4|$rng_rev" ] && pass "node$n counts the prefix" \
+        || fail "node$n counts '$r' under the prefix at revision $rng_rev"
+done
+
+# A writer replaces five keys at a time, and sometimes deletes them all, while
+# the leader and a follower are read.  Every read must find all five keys with
+# one value, or none.
+mix_writer=$(cat <<'EOF'
+DO $body$
+DECLARE
+    stop timestamptz := clock_timestamp() + interval '8 seconds';
+    i int := 0;
+BEGIN
+    WHILE clock_timestamp() < stop LOOP
+        i := i + 1;
+        IF i % 5 = 0 THEN
+            PERFORM pgraft.kv_delete_prefix('mix/');
+        ELSE
+            PERFORM pgraft.kv_txn(jsonb_build_object('success',
+                (SELECT jsonb_agg(jsonb_build_object('op', 'put', 'key', 'mix/' || k, 'value', i::text))
+                   FROM generate_series(1, 5) k)));
+        END IF;
+    END LOOP;
+END
+$body$
+EOF
+)
+mix_reader=$(cat <<'EOF'
+DO $body$
+DECLARE
+    stop timestamptz := clock_timestamp() + interval '6 seconds';
+    r record;
+    torn int := 0;
+    states int := 0;
+    last_revision bigint := 0;
+BEGIN
+    WHILE clock_timestamp() < stop LOOP
+        SELECT count(*) AS n, count(DISTINCT value) AS vals,
+               count(DISTINCT mod_revision) AS revs,
+               coalesce(max(revision), 0) AS revision
+          INTO r FROM pgraft.kv_get_prefix('mix/');
+        IF NOT ((r.n = 5 AND r.vals = 1 AND r.revs = 1) OR r.n = 0) THEN
+            torn := torn + 1;
+        END IF;
+        IF r.revision > last_revision THEN
+            states := states + 1;
+            last_revision := r.revision;
+        END IF;
+    END LOOP;
+    RAISE NOTICE 'torn=% several_states=%', torn, states > 5;
+END
+$body$
+EOF
+)
+q "$leader" "$mix_writer" > "$WORKDIR/mix.writer" 2>&1 &
+sleep 1
+for n in "$leader" "$follower"; do
+    q "$n" "$mix_reader" > "$WORKDIR/mix.$n" 2>&1 &
+done
+wait
+for n in "$leader" "$follower"; do
+    grep -q "torn=0 several_states=t" "$WORKDIR/mix.$n" \
+        && pass "reads of a prefix on node$n never saw part of a write" \
+        || fail "reads during writes on node$n: $(cat "$WORKDIR/mix.$n" "$WORKDIR/mix.writer")"
+done
+
+# One entry deletes the prefix on every node, and nothing else.
+r=$(q "$leader" "SELECT deleted, revision - pgraft.kv_revision() FROM pgraft.kv_delete_prefix('rng/')")
+[ "$r" = "4|0" ] && pass "kv_delete_prefix deleted the four keys" \
+                 || fail "kv_delete_prefix returned '$r'"
+for n in 1 2 3; do
+    wait_for 15 "the deleted prefix on node$n" kv_rows_are "$n" rng "rng=v4 rng0=v2" \
+        && pass "node$n deleted the prefix and kept its neighbours" \
+        || fail "node$n has '$(kv_rows "$n" rng)' after the delete"
+done
+kv_same_everywhere "after deleting a prefix" 1 2 3
+# Straight after another one, one follower is restarted and the other crashes.
+q "$leader" "SELECT pgraft.kv_put('gone/' || k, 'x') FROM generate_series(1, 20) k" >/dev/null
+r=$(q "$leader" "SELECT deleted FROM pgraft.kv_delete_prefix('gone/')")
+[ "$r" = 20 ] && pass "kv_delete_prefix deleted 20 keys" || fail "kv_delete_prefix deleted '$r' of 20 keys"
+"$bindir/pg_ctl" -D "$(datadir "$follower")" -m immediate -w stop >/dev/null
+start_node "$follower"
+kv_same_everywhere "after a crash that followed a prefix delete" "$follower"
+other=$(others "$leader" | awk '{print $2}')
+stop_node "$other"
+start_node "$other"
+kv_same_everywhere "after a restart that followed a prefix delete" "$other"
+for n in "$follower" "$other"; do
+    r=$(q "$n" "SELECT count FROM pgraft.kv_count_prefix('gone/')")
+    [ "$r" = 0 ] && pass "the deleted prefix did not come back on node$n" \
+                 || fail "node$n has $r keys of the deleted prefix"
+done
+leader=$(wait_leader 60 1 2 3) || fail "no leader agreed by all three nodes"
+
 # ---------------------------------------------------------------------------
 log "3. writes on a follower"
 follower=$(others "$leader" | awk '{print $1}')
@@ -584,6 +706,9 @@ if grep -q "only allowed on the leader" <<< "$err" && grep -q "node $leader" <<<
 else
     fail "follower kv_put: $err"
 fi
+err=$(q "$follower" "SELECT pgraft.kv_delete_prefix('nope')" 2>&1)
+grep -q "only allowed on the leader" <<< "$err" \
+    && pass "follower refuses kv_delete_prefix" || fail "follower kv_delete_prefix: $err"
 err=$(q "$follower" "SELECT pgraft.add_node(9, '127.0.0.1', 7999)" 2>&1)
 grep -q "only allowed on the leader" <<< "$err" \
     && pass "follower refuses add_node" || fail "follower add_node: $err"

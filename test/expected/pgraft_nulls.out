@@ -62,6 +62,15 @@ SELECT pgraft.kv_put_if(NULL, 'v', 0) IS NULL AS kv_put_if_key,
  t             | t                  | t            | t      | t
 (1 row)
 
+SELECT (SELECT count(*) FROM pgraft.kv_range(NULL, 'b')) AS kv_range,
+       (SELECT count(*) FROM pgraft.kv_get_prefix(NULL)) AS kv_get_prefix,
+       pgraft.kv_count_range('a', NULL) IS NULL AS kv_count_range,
+       pgraft.kv_count_prefix(NULL) IS NULL AS kv_count_prefix,
+       pgraft.kv_delete_prefix(NULL) IS NULL AS kv_delete_prefix;
+ kv_range | kv_get_prefix | kv_count_range | kv_count_prefix | kv_delete_prefix 
+----------+---------------+----------------+-----------------+------------------
+        0 |             0 | t              | t               | t
+(1 row)
 
 -- A node ID out of range is refused before anything else is looked at.
 SELECT pgraft.transfer_leadership(0);
@@ -74,7 +83,6 @@ SELECT pgraft.promote_learner(0);
 ERROR:  pgraft: invalid node_id 0, must be at least 1
 SELECT pgraft.add_node(0, '127.0.0.1', 7001);
 ERROR:  pgraft: invalid node_id 0, must be at least 1
-
 -- The member ID derived from a name does not depend on anything else, and
 -- is always in the upper half of the range, clear of explicit IDs.
 SELECT pgraft.member_id(NULL) IS NULL AS member_id;

@@ -217,7 +217,8 @@ to find the cause.
   Look up the client ID from the timeout warning or the error context in
   `pgraft.command_status` before deciding whether to retry.
 - Reads (`pgraft.kv_get()`, `pgraft.kv_exists()`,
-  `pgraft.kv_list_keys()`) return the state applied on the node you ask.
+  `pgraft.kv_list_keys()`, `pgraft.kv_range()`, `pgraft.kv_get_prefix()`
+  and the counts) return the state applied on the node you ask.
   On a follower that can lag behind the leader, so reads may be stale.
 - Keys are up to **255 bytes** long, and may not be empty or contain a
   tab, a newline or a carriage return. Keys and values are text.
@@ -232,20 +233,28 @@ to find the cause.
   key; `total_bytes` in `pgraft.kv_store_status` shows the current size.
   A write that would grow a full store fails with an error. Both limits
   are applied by the leader, so set them alike on every node.
-- Conditional writes (`pgraft.kv_put_if()`, `pgraft.kv_delete_if()`)
-  and transactions (`pgraft.kv_txn()`) run only on the leader, and wait
-  and time out like the other writes. After a timeout the result is
-  `NULL` and it is not known which branch was taken, or whether the
-  write was applied at all; read the keys before retrying.
+- A range read copies the keys and values it returns into the session's
+  memory, and writes wait while it does. Read a large range in pages with
+  `max_keys`, or without values with `keys_only`.
+- Conditional writes (`pgraft.kv_put_if()`, `pgraft.kv_delete_if()`),
+  `pgraft.kv_delete_prefix()` and transactions (`pgraft.kv_txn()`) run
+  only on the leader, and wait and time out like the other writes. After
+  a timeout the result is `NULL` and it is not known which branch was
+  taken, or whether the write was applied at all; read the keys before
+  retrying.
 - A transaction takes at most **128** compares and **128** operations in
-  each branch, and may not write the same key twice in one branch. Each
-  compare and each operation names one key; ranges of keys are not
-  accepted. The whole transaction is one raft entry, so it must fit in
+  each branch, and may not put a key twice in one branch, or put a key
+  that the branch also deletes. A compare names one key; a delete or a
+  read may cover a range. What the reads of a transaction return is one
+  `jsonb` value, which cannot hold more than 256 MB. Beyond that the
+  transaction still takes effect, but the caller gets an error instead of
+  the result. The whole transaction is one raft entry, so it must fit in
   `pgraft.max_request_bytes`, and the store must have room for the puts
   of either branch.
 - The store keeps the current value of each key and its revisions, not
   the earlier values. A read cannot ask for the store as it was at an
-  earlier revision, and there are no change notifications.
+  earlier revision: `at_revision` accepts only the current one. There
+  are no change notifications either.
 - `pgraft.kv_put()` and `pgraft.kv_delete()` do not report the revision
   they produced. `pgraft.kv_put_local()`, `pgraft.kv_delete_local()` and
   `pgraft.kv_reset()` change one node's store only, revisions included,

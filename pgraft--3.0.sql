@@ -425,6 +425,97 @@ LANGUAGE C
 STRICT
 AS 'pgraft', 'pgraft_kv_txn_sql';
 
+-- Range operations.
+--
+-- A range is every key from start_key up to, but not including, end_key, in
+-- byte order; an empty start_key or end_key leaves that end open.  A prefix
+-- is the range of the keys that start with it.  Each read is taken from one
+-- state of the store on this node.
+
+-- RANGE operation - read the keys of a range, in byte order, one row each.
+-- max_keys limits the number of rows (0: no limit), keys_only leaves value
+-- NULL, and start_after skips the keys up to and including the one given,
+-- to read the next page.  at_revision is the store revision to read at (0:
+-- the current one); any other than the current one is an error.  On every
+-- row, count is the number of keys in the range from start_after on,
+-- whatever max_keys says, more says whether max_keys left some of them out,
+-- and revision is the store revision of the read.
+CREATE OR REPLACE FUNCTION pgraft.kv_range(
+    start_key text,
+    end_key text,
+    max_keys bigint DEFAULT 0,
+    keys_only boolean DEFAULT false,
+    start_after text DEFAULT '',
+    at_revision bigint DEFAULT 0,
+    OUT key text,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT more boolean,
+    OUT count bigint,
+    OUT revision bigint)
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_range_sql';
+
+-- GET PREFIX operation - the same for the keys that start with prefix
+CREATE OR REPLACE FUNCTION pgraft.kv_get_prefix(
+    prefix text,
+    max_keys bigint DEFAULT 0,
+    keys_only boolean DEFAULT false,
+    start_after text DEFAULT '',
+    at_revision bigint DEFAULT 0,
+    OUT key text,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT more boolean,
+    OUT count bigint,
+    OUT revision bigint)
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_get_prefix_sql';
+
+-- COUNT operations - the number of keys in a range, without reading them,
+-- and the store revision of the read.  Always one row.
+CREATE OR REPLACE FUNCTION pgraft.kv_count_range(
+    start_key text,
+    end_key text,
+    at_revision bigint DEFAULT 0,
+    OUT count bigint,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_count_range_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.kv_count_prefix(
+    prefix text,
+    at_revision bigint DEFAULT 0,
+    OUT count bigint,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_count_prefix_sql';
+
+-- DELETE PREFIX operation - delete every key that starts with prefix, as
+-- one raft entry and one store revision.  deleted is the number of keys
+-- deleted, revision the store revision afterwards.  Both are NULL (with a
+-- WARNING) if the outcome was not confirmed within pgraft.write_timeout.
+CREATE OR REPLACE FUNCTION pgraft.kv_delete_prefix(
+    prefix text,
+    OUT deleted bigint,
+    OUT revision bigint)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_delete_prefix_sql';
+
 -- ============================================================================
 -- Key/Value Store Views
 -- ============================================================================
@@ -695,6 +786,7 @@ REVOKE ALL ON FUNCTION pgraft.kv_reset() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_put_if(text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_delete_if(text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_txn(jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_delete_prefix(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.record_applied_index(bigint) FROM PUBLIC;
 
 -- Read-only introspection: revoke the default grant, then hand it back
@@ -721,6 +813,10 @@ REVOKE ALL ON FUNCTION pgraft.kv_list_keys() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get_stats() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get_entry(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_revision() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_count_range(text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_count_prefix(text, bigint) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pgraft.get_cluster_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_nodes() TO PUBLIC;
@@ -744,6 +840,10 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_stats() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_revision() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint) TO PUBLIC;
 
 -- The schema itself must be usable for any of the grants below to matter.
 -- CREATE EXTENSION creates it from the control file with no privileges for

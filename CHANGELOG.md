@@ -13,6 +13,21 @@ maintained on the `V2_STABLE` branch.
 
 ### Added
 
+- The key/value store can be read and deleted by range.
+  `pgraft.kv_range(start_key, end_key)` and
+  `pgraft.kv_get_prefix(prefix)` return the keys with their values and
+  revisions as rows in byte order, all from one state of the store.
+  `max_keys` limits the rows, `start_after` reads the next page and
+  `keys_only` leaves out the values; every row reports the number of keys
+  in the range, whether more are left and the store revision of the read.
+  `at_revision` makes a read fail unless the store is at that revision.
+  `pgraft.kv_count_range()` and `pgraft.kv_count_prefix()` return only
+  the number of keys and the revision.
+  `pgraft.kv_delete_prefix(prefix)` deletes every key under a prefix as
+  one raft entry and one revision. The deletes and reads of
+  `pgraft.kv_txn()` accept ranges as well, with `range_end`, `prefix` or
+  `from_key`, and its reads take `limit`, `keys_only` and `count_only`
+  (#90).
 - The key/value store has revisions, conditional writes and
   transactions, with the meaning etcd gives them. The store has a
   revision that starts at 1 and grows by one with every write that

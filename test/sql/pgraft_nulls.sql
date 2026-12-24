@@ -39,6 +39,12 @@ SELECT pgraft.kv_put_if(NULL, 'v', 0) IS NULL AS kv_put_if_key,
        pgraft.kv_txn(NULL) IS NULL AS kv_txn,
        pgraft.kv_get_entry(NULL) IS NULL AS kv_get_entry;
 
+SELECT (SELECT count(*) FROM pgraft.kv_range(NULL, 'b')) AS kv_range,
+       (SELECT count(*) FROM pgraft.kv_get_prefix(NULL)) AS kv_get_prefix,
+       pgraft.kv_count_range('a', NULL) IS NULL AS kv_count_range,
+       pgraft.kv_count_prefix(NULL) IS NULL AS kv_count_prefix,
+       pgraft.kv_delete_prefix(NULL) IS NULL AS kv_delete_prefix;
+
 -- A node ID out of range is refused before anything else is looked at.
 SELECT pgraft.transfer_leadership(0);
 SELECT pgraft.transfer_leadership(-1);

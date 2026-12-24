@@ -503,22 +503,33 @@ pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
 }
 
 /*
- * Remove the entry at pos and free its memory.  The caller holds the store
- * lock exclusively and sets the store's revision.
+ * Remove n entries, the first of them at pos, and free their memory.  Every
+ * delete goes through here.  The caller holds the store lock exclusively and
+ * sets the store's revision.  Nothing here can fail.
  */
 static void
-pgraft_kv_remove_entry_locked(pgraft_kv_store_t *store, int64_t pos)
+pgraft_kv_remove_entries_locked(pgraft_kv_store_t *store, int64_t pos, int64_t n)
 {
 	dsa_pointer *index = pgraft_kv_index(store);
-	pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[pos]);
+	int64_t		i;
 
-	store->total_bytes -= PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
-	dsa_free(kv_area, index[pos]);
-	memmove(&index[pos], &index[pos + 1],
-			(size_t) (store->num_entries - pos - 1) * sizeof(dsa_pointer));
-	store->num_entries--;
-	store->deletes++;
-	store->total_operations++;
+	if (n <= 0)
+		return;
+
+	for (i = pos; i < pos + n; i++)
+	{
+		pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[i]);
+
+		store->total_bytes -= PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
+		dsa_free(kv_area, index[i]);
+	}
+
+	/* Close the gap once, not once per entry. */
+	memmove(&index[pos], &index[pos + n],
+			(size_t) (store->num_entries - pos - n) * sizeof(dsa_pointer));
+	store->num_entries -= n;
+	store->deletes += n;
+	store->total_operations += n;
 }
 
 /*
@@ -756,7 +767,7 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	if (found)
 	{
 		/* Deleting a key that is not there changes nothing: no revision. */
-		pgraft_kv_remove_entry_locked(store, pos);
+		pgraft_kv_remove_entries_locked(store, pos, 1);
 		store->revision++;
 
 		/* Shrinking is optional, so its failure does not matter. */
@@ -860,51 +871,159 @@ pgraft_kv_get_revision(void)
 }
 
 /*
- * Copy a range of entries, in key order, out of one state of the store.
- *
- * The store lock is held shared from the first entry to the last, so no
- * write falls between two of the entries returned.
+ * Set *range to the keys that start with prefix (see pgraft_kv.h).
  */
-int64_t
-pgraft_kv_scan(const char *start_key, const char *end_key, int64_t limit,
-			   bool keys_only, pgraft_kv_item_t **items)
+void
+pgraft_kv_range_prefix(pgraft_kv_range_t *range, const char *prefix,
+					   size_t prefix_len)
 {
-	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	pgraft_kv_item_t *result;
-	dsa_pointer *index;
-	int64_t		first;
-	int64_t		last;
-	int64_t		n;
-	int64_t		i;
+	size_t		end_len = prefix_len;
+	char	   *end;
+
+	range->start = prefix;
+	range->start_len = prefix_len;
+	range->end = NULL;
+	range->end_len = 0;
+
+	/* 0xff cannot be raised: the successor is that of the bytes before it. */
+	while (end_len > 0 && (unsigned char) prefix[end_len - 1] == 0xff)
+		end_len--;
+	if (end_len == 0)
+		return;
+
+	end = palloc(end_len);
+	memcpy(end, prefix, end_len);
+	end[end_len - 1] = (char) ((unsigned char) end[end_len - 1] + 1);
+	range->end = end;
+	range->end_len = end_len;
+}
+
+/*
+ * Make *range start after key (see pgraft_kv.h).
+ */
+void
+pgraft_kv_range_after(pgraft_kv_range_t *range, const char *key)
+{
+	/* The first string after key is key and a zero byte: its terminator. */
+	size_t		len = strlen(key) + 1;
+
+	if (pgraft_kv_bytes_cmp(range->start, range->start_len, key, len) < 0)
+	{
+		range->start = key;
+		range->start_len = len;
+	}
+}
+
+static bool
+pgraft_kv_range_contains(const pgraft_kv_range_t *range, const char *key)
+{
+	size_t		key_len = strlen(key);
+
+	return pgraft_kv_bytes_cmp(range->start, range->start_len, key, key_len) <= 0 &&
+		(range->end == NULL ||
+		 pgraft_kv_bytes_cmp(key, key_len, range->end, range->end_len) < 0);
+}
+
+/*
+ * Find the entries of a range: *first is the position of the first one.
+ * Returns how many there are, 0 also for a range that ends before it starts.
+ * Caller holds the store lock.
+ */
+static int64_t
+pgraft_kv_locate_range_locked(pgraft_kv_store_t *store,
+							  const pgraft_kv_range_t *range, int64_t *first)
+{
+	int64_t		last = store->num_entries;
 	bool		found;
 
-	*items = NULL;
-	if (!store)
-		return 0;
+	*first = pgraft_kv_search(store, range->start, range->start_len, &found);
+	if (range->end != NULL)
+		last = pgraft_kv_search(store, range->end, range->end_len, &found);
 
+	return Max(last - *first, 0);
+}
+
+/*
+ * Fill *result, but for its revision, from the entries of a range.  flags
+ * are for palloc_extended(); with MCXT_ALLOC_NO_OOM, returns false if memory
+ * runs out.  Caller holds the store lock.
+ */
+static bool
+pgraft_kv_collect_range_locked(pgraft_kv_store_t *store,
+							   const pgraft_kv_range_t *range,
+							   int64_t limit, bool keys_only, bool count_only,
+							   int flags, pgraft_kv_range_result_t *result)
+{
+	dsa_pointer *index;
+	int64_t		first;
+	int64_t		n;
+
+	result->count = pgraft_kv_locate_range_locked(store, range, &first);
+	result->more = false;
+	result->nitems = 0;
+	result->items = NULL;
+
+	n = result->count;
+	if (count_only || n == 0)
+		return true;
+	if (limit > 0 && n > limit)
+	{
+		n = limit;
+		result->more = true;
+	}
+
+	result->items = palloc_extended((Size) n * sizeof(pgraft_kv_item_t),
+									flags | MCXT_ALLOC_HUGE);
+	if (result->items == NULL)
+		return false;
+
+	index = pgraft_kv_index(store);
+	while (result->nitems < n)
+	{
+		if (!pgraft_kv_copy_item(pgraft_kv_entry_at(index[first + result->nitems]),
+								 &result->items[result->nitems], keys_only, flags))
+			return false;
+		result->nitems++;
+	}
+	return true;
+}
+
+/*
+ * Read a range of entries, in key order, out of one state of the store.
+ *
+ * The store lock is held shared from the first entry to the last, so no
+ * write falls between two of the entries returned, and the revision is that
+ * of the state they were read from.
+ */
+int
+pgraft_kv_read_range(const pgraft_kv_range_t *range,
+					 const pgraft_kv_range_options_t *options,
+					 pgraft_kv_range_result_t *result)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int			rc = PGRAFT_KV_OK;
+
+	memset(result, 0, sizeof(*result));
+
+	/* Raises an ERROR if there is no store. */
 	(void) pgraft_kv_attach();
 
 	LWLockAcquire(store->lock, LW_SHARED);
-
-	first = start_key ? pgraft_kv_search(store, start_key, strlen(start_key), &found) : 0;
-	last = end_key ? pgraft_kv_search(store, end_key, strlen(end_key), &found) : store->num_entries;
-	n = (last > first) ? last - first : 0;
-	if (limit > 0 && n > limit)
-		n = limit;
-
-	result = palloc_extended((Size) Max(n, 1) * sizeof(pgraft_kv_item_t),
-							 MCXT_ALLOC_HUGE);
-	index = pgraft_kv_index(store);
-	for (i = 0; i < n; i++)
-	{
-		(void) pgraft_kv_copy_item(pgraft_kv_entry_at(index[first + i]),
-								   &result[i], keys_only, 0);
-	}
-
+	result->revision = store->revision;
+	if (options->revision > store->revision)
+		rc = PGRAFT_KV_FUTURE_REVISION;
+	else if (options->revision > 0 && options->revision < store->revision)
+		rc = PGRAFT_KV_PAST_REVISION;
+	else
+		(void) pgraft_kv_collect_range_locked(store, range, options->limit,
+											  options->keys_only,
+											  options->count_only, 0, result);
 	LWLockRelease(store->lock);
 
-	*items = result;
-	return n;
+	if (rc == PGRAFT_KV_OK)
+		pg_atomic_fetch_add_u64(&store->gets, 1);
+
+	return rc;
 }
 
 /*
@@ -1575,12 +1694,15 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 char *
 pgraft_kv_list_keys(void)
 {
-	pgraft_kv_item_t *items;
-	int64_t		nitems;
+	pgraft_kv_range_t range = {"", 0, NULL, 0};
+	pgraft_kv_range_options_t options;
+	pgraft_kv_range_result_t result;
 	char	   *keys_json;
 
-	nitems = pgraft_kv_scan(NULL, NULL, 0, true, &items);
-	keys_json = pgraft_json_create_key_list(items, nitems);
+	memset(&options, 0, sizeof(options));
+	options.keys_only = true;
+	(void) pgraft_kv_read_range(&range, &options, &result);
+	keys_json = pgraft_json_create_key_list(result.items, result.nitems);
 
 	if (keys_json == NULL)
 		ereport(ERROR,
@@ -1821,26 +1943,116 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 }
 
 /*
+ * Set *range to the keys an operation of a transaction covers.  Uses the
+ * operation's own strings, except for the end of a prefix, which is palloc'd.
+ */
+static void
+pgraft_kv_op_range(const pgraft_kv_txn_op_t *op, pgraft_kv_range_t *range)
+{
+	range->start = op->key;
+	range->start_len = strlen(op->key);
+
+	switch (op->span)
+	{
+		case PGRAFT_KV_SPAN_RANGE:
+			range->end = op->range_end;
+			range->end_len = strlen(op->range_end);
+			break;
+		case PGRAFT_KV_SPAN_PREFIX:
+			pgraft_kv_range_prefix(range, op->key, strlen(op->key));
+			break;
+		case PGRAFT_KV_SPAN_FROM_KEY:
+			range->end = NULL;
+			range->end_len = 0;
+			break;
+		default:
+			/* The first string after key is key and its terminator. */
+			range->end = op->key;
+			range->end_len = range->start_len + 1;
+			break;
+	}
+}
+
+/* Whether an operation's key may be empty: only as the start of a range. */
+static bool
+pgraft_kv_op_allows_empty_key(const pgraft_kv_txn_op_t *op)
+{
+	return op->span == PGRAFT_KV_SPAN_RANGE || op->span == PGRAFT_KV_SPAN_FROM_KEY;
+}
+
+/* What is wrong with a key of a transaction (palloc'd), or NULL. */
+static char *
+pgraft_kv_validate_key(const char *key, bool allow_empty)
+{
+	size_t		key_len = strlen(key);
+
+	if (key_len == 0 && !allow_empty)
+		return pstrdup("a key cannot be empty");
+	if (key_len > PGRAFT_KV_MAX_KEY_LEN)
+		return psprintf("a key is %zu bytes long; the limit is %d",
+						key_len, PGRAFT_KV_MAX_KEY_LEN);
+	if (strpbrk(key, "\r\n\t"))
+		return psprintf("key \"%s\" contains a newline, tab or carriage return", key);
+	return NULL;
+}
+
+/*
+ * What is wrong with one branch of a transaction (palloc'd), or NULL.
+ *
+ * As in etcd, a branch may not put a key twice, or put a key that it also
+ * deletes, alone or in a range, so that a key changes at most once per
+ * revision.  Deletes may overlap: the later one finds nothing left to delete.
+ */
+static char *
+pgraft_kv_validate_branch(const pgraft_kv_txn_op_t *ops, int nops,
+						  const char *branch)
+{
+	pgraft_kv_range_t *ranges = palloc(sizeof(pgraft_kv_range_t) * Max(nops, 1));
+	int			i;
+	int			j;
+
+	for (i = 0; i < nops; i++)
+	{
+		char	   *err = pgraft_kv_validate_key(ops[i].key,
+												 pgraft_kv_op_allows_empty_key(&ops[i]));
+
+		if (err != NULL)
+			return err;
+		pgraft_kv_op_range(&ops[i], &ranges[i]);
+	}
+
+	for (i = 0; i < nops; i++)
+	{
+		if (ops[i].type != PGRAFT_KV_PUT)
+			continue;
+		for (j = 0; j < nops; j++)
+		{
+			if (j == i || ops[j].type == PGRAFT_KV_GET ||
+				!pgraft_kv_range_contains(&ranges[j], ops[i].key))
+				continue;
+			if (ops[j].span == PGRAFT_KV_SPAN_KEY)
+				return psprintf("key \"%s\" is written more than once in the \"%s\" branch",
+								ops[i].key, branch);
+			return psprintf("key \"%s\" is put and is in a range deleted in the \"%s\" branch",
+							ops[i].key, branch);
+		}
+	}
+
+	return NULL;
+}
+
+/*
  * Check a transaction against the rules for proposing one.
  *
  * These are applied where the transaction is proposed and not where it is
  * applied: a node applies every committed entry.  Keys follow the rules of
- * pgraft.kv_put().  As in etcd, one branch may not write the same key twice,
- * so that a key changes at most once per revision.
+ * pgraft.kv_put().
  */
 char *
 pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn)
 {
-	const pgraft_kv_txn_op_t *branches[2];
-	int			nops[2];
-	int			b;
+	char	   *err;
 	int			i;
-	int			j;
-
-	branches[0] = txn->success;
-	nops[0] = txn->nsuccess;
-	branches[1] = txn->failure;
-	nops[1] = txn->nfailure;
 
 	if (txn->ncompares > PGRAFT_KV_TXN_MAX_OPS ||
 		txn->nsuccess > PGRAFT_KV_TXN_MAX_OPS ||
@@ -1848,54 +2060,21 @@ pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn)
 		return psprintf("a transaction takes at most %d compares and %d operations in each branch",
 						PGRAFT_KV_TXN_MAX_OPS, PGRAFT_KV_TXN_MAX_OPS);
 
-	for (i = 0; i < txn->ncompares + txn->nsuccess + txn->nfailure; i++)
-	{
-		const char *key;
-		size_t		key_len;
-
-		if (i < txn->ncompares)
-			key = txn->compares[i].key;
-		else if (i < txn->ncompares + txn->nsuccess)
-			key = txn->success[i - txn->ncompares].key;
-		else
-			key = txn->failure[i - txn->ncompares - txn->nsuccess].key;
-
-		key_len = strlen(key);
-		if (key_len == 0)
-			return pstrdup("a key cannot be empty");
-		if (key_len > PGRAFT_KV_MAX_KEY_LEN)
-			return psprintf("a key is %zu bytes long; the limit is %d",
-							key_len, PGRAFT_KV_MAX_KEY_LEN);
-		if (strpbrk(key, "\r\n\t"))
-			return psprintf("key \"%s\" contains a newline, tab or carriage return", key);
-	}
-
 	for (i = 0; i < txn->ncompares; i++)
 	{
+		err = pgraft_kv_validate_key(txn->compares[i].key, false);
+		if (err != NULL)
+			return err;
 		if (txn->compares[i].target != PGRAFT_KV_TARGET_VALUE &&
 			txn->compares[i].number < 0)
 			return psprintf("the compare of key \"%s\" is with a negative number",
 							txn->compares[i].key);
 	}
 
-	for (b = 0; b < 2; b++)
-	{
-		for (i = 0; i < nops[b]; i++)
-		{
-			if (branches[b][i].type == PGRAFT_KV_GET)
-				continue;
-			for (j = 0; j < i; j++)
-			{
-				if (branches[b][j].type != PGRAFT_KV_GET &&
-					strcmp(branches[b][i].key, branches[b][j].key) == 0)
-					return psprintf("key \"%s\" is written more than once in the \"%s\" branch",
-									branches[b][i].key,
-									b == 0 ? "success" : "failure");
-			}
-		}
-	}
-
-	return NULL;
+	err = pgraft_kv_validate_branch(txn->success, txn->nsuccess, "success");
+	if (err == NULL)
+		err = pgraft_kv_validate_branch(txn->failure, txn->nfailure, "failure");
+	return err;
 }
 
 /*
@@ -2015,10 +2194,14 @@ pgraft_kv_txn_keys_ok(const pgraft_kv_txn_t *txn)
 			&txn->success[i] : &txn->failure[i - txn->nsuccess];
 		size_t		key_len;
 
-		if (op->key == NULL || (op->type == PGRAFT_KV_PUT && op->value == NULL))
+		if (op->key == NULL ||
+			(op->type == PGRAFT_KV_PUT &&
+			 (op->value == NULL || op->span != PGRAFT_KV_SPAN_KEY)) ||
+			(op->span == PGRAFT_KV_SPAN_RANGE && op->range_end == NULL))
 			return false;
 		key_len = strlen(op->key);
-		if (key_len == 0 || key_len > PGRAFT_KV_MAX_KEY_LEN)
+		if (key_len > PGRAFT_KV_MAX_KEY_LEN ||
+			(key_len == 0 && !pgraft_kv_op_allows_empty_key(op)))
 			return false;
 	}
 	return true;
@@ -2043,14 +2226,16 @@ pgraft_kv_txn_keys_ok(const pgraft_kv_txn_t *txn)
  */
 int
 pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
-					pgraft_kv_txn_result_t *result)
+					bool want_items, pgraft_kv_txn_result_t *result)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	const pgraft_kv_txn_op_t *ops;
+	pgraft_kv_range_t *ranges;
 	dsa_pointer *newdp;
 	int64_t		timestamp = GetCurrentTimestamp();
 	int64_t		revision;
 	int64_t		pos;
+	int64_t		n;
 	int			maxops;
 	int			nops;
 	int			nputs = 0;
@@ -2075,6 +2260,12 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	maxops = Max(Max(txn->nsuccess, txn->nfailure), 1);
 	newdp = palloc(sizeof(dsa_pointer) * maxops);
 	result->responses = palloc0(sizeof(pgraft_kv_txn_response_t) * maxops);
+	ranges = palloc(sizeof(pgraft_kv_range_t) *
+					Max(txn->nsuccess + txn->nfailure, 1));
+	for (i = 0; i < txn->nsuccess; i++)
+		pgraft_kv_op_range(&txn->success[i], &ranges[i]);
+	for (i = 0; i < txn->nfailure; i++)
+		pgraft_kv_op_range(&txn->failure[i], &ranges[txn->nsuccess + i]);
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 
@@ -2083,6 +2274,8 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 
 	ops = succeeded ? txn->success : txn->failure;
 	nops = succeeded ? txn->nsuccess : txn->nfailure;
+	if (!succeeded)
+		ranges += txn->nsuccess;
 
 	/* Allocate before changing anything, so a failure changes nothing. */
 	for (i = 0; i < nops; i++)
@@ -2121,38 +2314,41 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 		pgraft_kv_txn_response_t *resp = &result->responses[i];
 
 		resp->type = ops[i].type;
-		pos = pgraft_kv_search(store, ops[i].key, strlen(ops[i].key), &found);
 
 		switch (ops[i].type)
 		{
 			case PGRAFT_KV_PUT:
+				pos = pgraft_kv_search(store, ops[i].key, strlen(ops[i].key), &found);
 				pgraft_kv_place_entry_locked(store, pos, found, newdp[i],
 											 revision, log_index, timestamp);
 				changed = true;
 				break;
 			case PGRAFT_KV_DELETE:
-				if (found)
+				n = pgraft_kv_locate_range_locked(store, &ranges[i], &pos);
+				if (n > 0)
 				{
-					pgraft_kv_remove_entry_locked(store, pos);
-					resp->count = 1;
+					pgraft_kv_remove_entries_locked(store, pos, n);
+					resp->deleted = n;
 					changed = true;
 					shrink = true;
 				}
 				break;
 			case PGRAFT_KV_GET:
-				if (found)
-				{
-					resp->count = 1;
 
-					/*
-					 * Without memory for the copy the store is still right;
-					 * only this node's answer to the caller is lost.
-					 */
-					if (!pgraft_kv_copy_item(pgraft_kv_entry_at(pgraft_kv_index(store)[pos]),
-											 &resp->item, false,
-											 MCXT_ALLOC_NO_OOM))
-						result->incomplete = true;
-				}
+				/*
+				 * Without the copy, for want of memory or of anyone to give
+				 * it to, the store is still right; only this node's answer
+				 * is lost.
+				 */
+				resp->keys_only = ops[i].keys_only;
+				if (!want_items ||
+					!pgraft_kv_collect_range_locked(store, &ranges[i],
+													ops[i].limit,
+													ops[i].keys_only,
+													ops[i].count_only,
+													MCXT_ALLOC_NO_OOM,
+													&resp->range))
+					result->incomplete = true;
 				break;
 			default:
 				/* Not an operation; every node skips it alike. */

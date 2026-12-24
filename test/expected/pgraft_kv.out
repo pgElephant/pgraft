@@ -344,9 +344,9 @@ SELECT r->'succeeded' AS succeeded, (r->>'revision')::bigint - :rev0 AS revision
     "success": [{"op": "put", "key": "regress_rev/b", "value": "wrong branch"}],
     "failure": [{"op": "range", "key": "regress_rev/b"},
                 {"op": "range", "key": "regress_rev/none"}]}') AS r;
- succeeded | revision |  value   | modified |                missing                 
------------+----------+----------+----------+----------------------------------------
- false     |        7 | from txn |        7 | {"op": "range", "kvs": [], "count": 0}
+ succeeded | revision |  value   | modified |                        missing                        
+-----------+----------+----------+----------+-------------------------------------------------------
+ false     |        7 | from txn |        7 | {"op": "range", "kvs": [], "more": false, "count": 0}
 (1 row)
 
 -- A key that does not exist compares as revision 0, and no compare of its
@@ -383,8 +383,6 @@ SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "lease", "cmp": "=", "
 ERROR:  pgraft_kv: invalid transaction: "compare" element 1 needs a "target": "value", "version", "create_revision" or "mod_revision"
 SELECT pgraft.kv_txn('{"compare": [{"key": "k", "target": "version", "cmp": "=", "value": "1"}]}');
 ERROR:  pgraft_kv: invalid transaction: "compare" element 1 compares a version, so its "value" must be a whole number
-SELECT pgraft.kv_txn('{"success": [{"op": "range", "key": "a", "range_end": "b"}]}');
-ERROR:  pgraft_kv: invalid transaction: "success" element 1 has "range_end"; an operation takes one key
 SELECT pgraft.kv_txn('{"failure": [{"op": "put", "key": "", "value": "v"}]}');
 ERROR:  pgraft_kv: invalid transaction: a key cannot be empty
 SELECT pgraft.kv_exists('regress_rev/x') AS x_exists,
@@ -400,5 +398,252 @@ SELECT bool_and(pgraft.kv_delete(k)) AS deleted
  deleted 
 ---------
  t
+(1 row)
+
+--
+-- Ranges and prefixes.  Written in another order than the keys sort in, with
+-- a key on either side of the prefix that is not part of it.
+--
+SELECT pgraft.kv_revision() AS rng0 \gset
+SELECT bool_and(pgraft.kv_put(k, 'v' || n)) AS put
+  FROM unnest(ARRAY['regress_rng/b', 'regress_rng/a', 'regress_rng/c/1',
+                    'regress_rng/c/2', 'regress_rng/d', 'regress_rnga',
+                    'regress_rng']) WITH ORDINALITY AS t(k, n);
+ put 
+-----
+ t
+(1 row)
+
+-- One prefix and nothing else, in byte order, with the revision of the read.
+SELECT key, value, create_revision - :rng0 AS created,
+       mod_revision - :rng0 AS modified, version, more, count,
+       revision - :rng0 AS revision
+  FROM pgraft.kv_get_prefix('regress_rng/');
+       key       | value | created | modified | version | more | count | revision 
+-----------------+-------+---------+----------+---------+------+-------+----------
+ regress_rng/a   | v2    |       2 |        2 |       1 | f    |     5 |        7
+ regress_rng/b   | v1    |       1 |        1 |       1 | f    |     5 |        7
+ regress_rng/c/1 | v3    |       3 |        3 |       1 | f    |     5 |        7
+ regress_rng/c/2 | v4    |       4 |        4 |       1 | f    |     5 |        7
+ regress_rng/d   | v5    |       5 |        5 |       1 | f    |     5 |        7
+(5 rows)
+
+-- The end of a range is not part of it.
+SELECT key, value, count FROM pgraft.kv_range('regress_rng/b', 'regress_rng/d');
+       key       | value | count 
+-----------------+-------+-------
+ regress_rng/b   | v1    |     3
+ regress_rng/c/1 | v3    |     3
+ regress_rng/c/2 | v4    |     3
+(3 rows)
+
+SELECT (SELECT count(*) FROM pgraft.kv_range('regress_rng/b', 'regress_rng/b')) AS empty,
+       (SELECT count(*) FROM pgraft.kv_range('regress_rng/d', 'regress_rng/a')) AS backwards,
+       (SELECT count(*) FROM pgraft.kv_get_prefix('regress_rng/none')) AS no_match;
+ empty | backwards | no_match 
+-------+-----------+----------
+     0 |         0 |        0
+(1 row)
+
+-- An empty bound leaves that end open.
+SELECT (SELECT count(*) FROM pgraft.kv_range('', '')) =
+       (SELECT num_entries FROM pgraft.kv_get_stats()) AS all_keys,
+       (SELECT key FROM pgraft.kv_range('regress_rng/d', '', 1)) AS from_key,
+       (SELECT count(*) FROM pgraft.kv_range('', 'regress_rng/a')
+         WHERE key >= 'regress_rng/a' COLLATE "C") AS past_end;
+ all_keys |   from_key    | past_end 
+----------+---------------+----------
+ t        | regress_rng/d |        0
+(1 row)
+
+-- In pages of two.  count is that of the keys not yet read.
+SELECT key, more, count FROM pgraft.kv_get_prefix('regress_rng/', 2);
+      key      | more | count 
+---------------+------+-------
+ regress_rng/a | t    |     5
+ regress_rng/b | t    |     5
+(2 rows)
+
+SELECT key, more, count
+  FROM pgraft.kv_get_prefix('regress_rng/', 2, start_after => 'regress_rng/b');
+       key       | more | count 
+-----------------+------+-------
+ regress_rng/c/1 | t    |     3
+ regress_rng/c/2 | t    |     3
+(2 rows)
+
+SELECT key, more, count
+  FROM pgraft.kv_get_prefix('regress_rng/', 2, start_after => 'regress_rng/c/2');
+      key      | more | count 
+---------------+------+-------
+ regress_rng/d | f    |     1
+(1 row)
+
+SELECT key, more, count
+  FROM pgraft.kv_range('regress_rng/a', 'regress_rng/d', 2, start_after => 'regress_rng/b');
+       key       | more | count 
+-----------------+------+-------
+ regress_rng/c/1 | f    |     2
+ regress_rng/c/2 | f    |     2
+(2 rows)
+
+-- Keys without their values.
+SELECT key, value IS NULL AS no_value, version
+  FROM pgraft.kv_get_prefix('regress_rng/c/', keys_only => true);
+       key       | no_value | version 
+-----------------+----------+---------
+ regress_rng/c/1 | t        |       1
+ regress_rng/c/2 | t        |       1
+(2 rows)
+
+-- Only the count, which reports the revision even if there are no keys.
+SELECT count, revision - :rng0 AS revision FROM pgraft.kv_count_prefix('regress_rng/');
+ count | revision 
+-------+----------
+     5 |        7
+(1 row)
+
+SELECT count, revision - :rng0 AS revision FROM pgraft.kv_count_prefix('regress_rng/none');
+ count | revision 
+-------+----------
+     0 |        7
+(1 row)
+
+SELECT count, revision - :rng0 AS revision
+  FROM pgraft.kv_count_range('regress_rng/a', 'regress_rng/c');
+ count | revision 
+-------+----------
+     2 |        7
+(1 row)
+
+-- A read at the current revision is a read of the store as it is; no other
+-- revision can be read.
+SELECT (SELECT count(*) FROM pgraft.kv_get_prefix('regress_rng/', at_revision => :rng0 + 7)) AS rows,
+       (SELECT count FROM pgraft.kv_count_prefix('regress_rng/', :rng0 + 7)) AS count;
+ rows | count 
+------+-------
+    5 |     5
+(1 row)
+
+DO $$
+DECLARE
+    delta int;
+BEGIN
+    FOREACH delta IN ARRAY ARRAY[-1, 1] LOOP
+        BEGIN
+            PERFORM pgraft.kv_get_prefix('regress_rng/', at_revision => pgraft.kv_revision() + delta);
+        EXCEPTION
+            WHEN object_not_in_prerequisite_state THEN
+                RAISE NOTICE '%', regexp_replace(SQLERRM, '[0-9]+', 'N');
+        END;
+    END LOOP;
+END
+$$;
+NOTICE:  pgraft_kv: revision N is no longer available
+NOTICE:  pgraft_kv: this node has not reached revision N
+SELECT * FROM pgraft.kv_get_prefix('regress_rng/', -1);
+ERROR:  pgraft_kv: max_keys cannot be negative
+HINT:  Pass 0 to read without a limit.
+SELECT * FROM pgraft.kv_count_prefix('regress_rng/', -1);
+ERROR:  pgraft_kv: at_revision cannot be negative
+HINT:  Pass 0 to read the current revision.
+-- The successor of this prefix is not valid text.
+SELECT pgraft.kv_put('regress_rng/' || chr(255) || 'x', 'v8') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT value FROM pgraft.kv_get_prefix('regress_rng/' || chr(255));
+ value 
+-------
+ v8
+(1 row)
+
+SELECT deleted, revision - :rng0 AS revision
+  FROM pgraft.kv_delete_prefix('regress_rng/' || chr(255));
+ deleted | revision 
+---------+----------
+       1 |        9
+(1 row)
+
+-- Deleting a prefix is one revision however many keys it covers, and none if
+-- it covers no key.
+SELECT deleted, revision - :rng0 AS revision FROM pgraft.kv_delete_prefix('regress_rng/c/');
+ deleted | revision 
+---------+----------
+       2 |       10
+(1 row)
+
+SELECT deleted, revision - :rng0 AS revision FROM pgraft.kv_delete_prefix('regress_rng/c/');
+ deleted | revision 
+---------+----------
+       0 |       10
+(1 row)
+
+SELECT key FROM pgraft.kv_get_prefix('regress_rng');
+      key      
+---------------
+ regress_rng
+ regress_rng/a
+ regress_rng/b
+ regress_rng/d
+ regress_rnga
+(5 rows)
+
+SELECT * FROM pgraft.kv_delete_prefix('');
+ERROR:  pgraft_kv: the prefix to delete cannot be empty
+HINT:  To delete every key, use pgraft.kv_txn() with a delete that has "key": "" and "from_key": true.
+-- Ranges in a transaction.  The last read sees the delete and the put.
+SELECT (r->>'revision')::bigint - :rng0 AS revision,
+       r #>> '{responses,0,kvs,0,key}' AS first_key,
+       r #> '{responses,0,kvs,0}' ? 'value' AS has_value,
+       r #> '{responses,0,more}' AS more,
+       r #> '{responses,0,count}' AS count,
+       r #> '{responses,1}' AS deleted,
+       r #> '{responses,3}' AS counted
+  FROM pgraft.kv_txn('{"success": [
+    {"op": "range", "key": "regress_rng/", "prefix": true, "limit": 1, "keys_only": true},
+    {"op": "delete", "key": "regress_rng/a", "range_end": "regress_rng/c"},
+    {"op": "put", "key": "regress_rng/e", "value": "new"},
+    {"op": "range", "key": "regress_rng/", "prefix": true, "count_only": true}]}') AS r;
+ revision |   first_key   | has_value | more | count |            deleted             |                        counted                        
+----------+---------------+-----------+------+-------+--------------------------------+-------------------------------------------------------
+       11 | regress_rng/a | f         | true | 3     | {"op": "delete", "deleted": 2} | {"op": "range", "kvs": [], "more": false, "count": 2}
+(1 row)
+
+SELECT r #>> '{responses,0,kvs,0,value}' AS value
+  FROM pgraft.kv_txn('{"success": [{"op": "range", "key": "regress_rng/e", "from_key": true, "limit": 1}]}') AS r;
+ value 
+-------
+ new
+(1 row)
+
+-- Deletes may overlap; a put may not fall into a range that is deleted.
+SELECT (r->>'revision')::bigint - :rng0 AS revision, r->'responses' AS responses
+  FROM pgraft.kv_txn('{"success": [{"op": "delete", "key": "regress_rng/", "prefix": true},
+                                   {"op": "delete", "key": "regress_rng/d"}]}') AS r;
+ revision |                            responses                             
+----------+------------------------------------------------------------------
+       12 | [{"op": "delete", "deleted": 2}, {"op": "delete", "deleted": 0}]
+(1 row)
+
+SELECT pgraft.kv_txn('{"success": [{"op": "put", "key": "regress_rng/x", "value": "1"},
+                                   {"op": "delete", "key": "regress_rng/", "prefix": true}]}');
+ERROR:  pgraft_kv: invalid transaction: key "regress_rng/x" is put and is in a range deleted in the "success" branch
+SELECT pgraft.kv_txn('{"success": [{"op": "put", "key": "a", "value": "1", "range_end": "b"}]}');
+ERROR:  pgraft_kv: invalid transaction: "success" element 1 is a put with "range_end"; a put takes one key
+SELECT pgraft.kv_txn('{"success": [{"op": "delete", "key": "a", "range_end": "b", "prefix": true}]}');
+ERROR:  pgraft_kv: invalid transaction: "success" element 1 has more than one of "range_end", "prefix" and "from_key"
+SELECT pgraft.kv_txn('{"success": [{"op": "delete", "key": "a", "range_end": ""}]}');
+ERROR:  pgraft_kv: invalid transaction: "success" element 1 has a "range_end" that is empty or not a string; use "from_key" for a range without an end
+SELECT pgraft.kv_txn('{"success": [{"op": "delete", "key": "a", "limit": 1}]}');
+ERROR:  pgraft_kv: invalid transaction: "success" element 1 has "limit", which only a range takes
+SELECT pgraft.kv_txn('{"success": [{"op": "delete", "key": "", "prefix": true}]}');
+ERROR:  pgraft_kv: invalid transaction: a key cannot be empty
+SELECT deleted, revision - :rng0 AS revision FROM pgraft.kv_delete_prefix('regress_rng');
+ deleted | revision 
+---------+----------
+       2 |       13
 (1 row)
 

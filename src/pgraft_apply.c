@@ -396,24 +396,33 @@ pgraft_apply_shutdown(void)
 }
 
 /*
- * Leave the outcome of a transaction for the backend that is waiting for it.
+ * Whether a transaction was sent to this node.
  *
  * Every node works out the same outcome from the raft entry, but only the
  * node the transaction was sent to has a backend waiting, and only that node
- * has a command queued under the entry's client id.  The outcome must be in
- * place before the command is marked applied, which is what wakes the
- * backend.
+ * has a command queued under the entry's client id.
+ */
+static bool
+pgraft_apply_txn_is_ours(const char *client_id)
+{
+	pgraft_command_t cmd;
+
+	return client_id != NULL &&
+		pgraft_find_command_by_client_id(client_id, &cmd) &&
+		cmd.type == COMMAND_KV_TXN;
+}
+
+/*
+ * Leave the outcome of a transaction for the backend that is waiting for it.
+ *
+ * The outcome must be in place before the command is marked applied, which is
+ * what wakes the backend.
  */
 static void
 pgraft_apply_post_txn_result(const char *client_id,
 							 const pgraft_kv_txn_result_t *txn_result)
 {
-	pgraft_command_t cmd;
 	char	   *response;
-
-	if (!pgraft_find_command_by_client_id(client_id, &cmd) ||
-		cmd.type != COMMAND_KV_TXN)
-		return;
 
 	/* Without the responses the backend reports that it does not know. */
 	if (txn_result->incomplete)
@@ -478,8 +487,12 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 		}
 		else
 		{
-			kv_result = pgraft_kv_txn_apply(&txn, (int64_t) raft_index, &txn_result);
-			if (kv_result == PGRAFT_KV_OK && client_id)
+			/* What it read is copied only where somebody waits for it. */
+			bool		ours = pgraft_apply_txn_is_ours(client_id);
+
+			kv_result = pgraft_kv_txn_apply(&txn, (int64_t) raft_index, ours,
+											&txn_result);
+			if (kv_result == PGRAFT_KV_OK && ours)
 				pgraft_apply_post_txn_result(client_id, &txn_result);
 		}
 		goto finish;

@@ -54,6 +54,10 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_get_stats()` | `PUBLIC` |
 | `pgraft.kv_get_entry(text)` | `PUBLIC` |
 | `pgraft.kv_revision()` | `PUBLIC` |
+| `pgraft.kv_range(text, text, bigint, boolean, text, bigint)` | `PUBLIC` |
+| `pgraft.kv_get_prefix(text, bigint, boolean, text, bigint)` | `PUBLIC` |
+| `pgraft.kv_count_range(text, text, bigint)` | `PUBLIC` |
+| `pgraft.kv_count_prefix(text, bigint)` | `PUBLIC` |
 | `pgraft.init()` | superuser, or granted roles |
 | `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
 | `pgraft.remove_node(integer)` | superuser, or granted roles |
@@ -73,6 +77,7 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_put_if(text, text, bigint)` | superuser, or granted roles |
 | `pgraft.kv_delete_if(text, bigint)` | superuser, or granted roles |
 | `pgraft.kv_txn(jsonb)` | superuser, or granted roles |
+| `pgraft.kv_delete_prefix(text)` | superuser, or granted roles |
 | `pgraft.kv_put_local(text, text)` | superuser, or granted roles |
 | `pgraft.kv_delete_local(text)` | superuser, or granted roles |
 | `pgraft.kv_compact()` | superuser, or granted roles |
@@ -678,6 +683,132 @@ SELECT pgraft.kv_revision();
 
 ---
 
+### `pgraft.kv_range(start_key text, end_key text, ...)`
+### `pgraft.kv_get_prefix(prefix text, ...)`
+Read many keys at once: those from `start_key` up to, but not including,
+`end_key`, or those that start with `prefix`.
+
+```sql
+SELECT key, value, mod_revision, revision FROM pgraft.kv_get_prefix('members/');
+--     key     |    value    | mod_revision | revision
+-- ------------+-------------+--------------+----------
+--  members/n1 | 10.0.0.1    |           14 |       31
+--  members/n2 | 10.0.0.2    |           27 |       31
+
+SELECT key, value FROM pgraft.kv_range('config/a', 'config/m');
+```
+
+An empty `start_key` begins at the first key and an empty `end_key` goes on
+to the last, so `pgraft.kv_range('k', '')` reads `k` and every key after
+it. An empty `prefix` covers every key. A range that ends before it starts
+is empty. Keys compare byte by byte, whatever the collation of the
+database.
+
+Both functions take the same optional arguments:
+
+| Argument      | Default | Description |
+|---------------|---------|-------------|
+| `max_keys`    | `0`     | Most rows to return; `0` for no limit |
+| `keys_only`   | `false` | Leave `value` `NULL`, for when only the keys are wanted |
+| `start_after` | `''`    | Skip every key up to and including this one |
+| `at_revision` | `0`     | Store revision to read at; `0` for the current one |
+
+**Returns:** one row for each key, in byte order.
+
+| Column          | Type    | Description |
+|-----------------|---------|-------------|
+| key             | text    | The key |
+| value           | text    | The value; `NULL` with `keys_only` |
+| create_revision | bigint  | See [Revisions](#revisions) |
+| mod_revision    | bigint  | Likewise |
+| version         | bigint  | Likewise |
+| more            | boolean | Whether `max_keys` left keys out; the same on every row |
+| count           | bigint  | Keys in the range, after `start_after`, whatever `max_keys` says; the same on every row |
+| revision        | bigint  | Store revision the read saw; the same on every row |
+
+The rows are one state of the store: no write falls between two of them,
+and all of them belong to `revision`. A range without keys gives no rows,
+and so no revision; `pgraft.kv_count_range()` and
+`pgraft.kv_count_prefix()` always report it. Like the other reads these
+functions show what this node has applied, which on a follower can be a
+little behind the leader.
+
+To read a large prefix in pages, pass the last key of one page as the
+`start_after` of the next, until `more` is false:
+
+```sql
+SELECT key, more, revision FROM pgraft.kv_get_prefix('members/', 100);
+SELECT key, more, revision
+  FROM pgraft.kv_get_prefix('members/', 100, start_after => 'members/n100');
+```
+
+Each page is a read of its own, and writes may come between them. Pass the
+`revision` of the first page as `at_revision` to the others to be told: a
+page can then only be read while the store is still at that revision, and
+fails with an error once it has changed, in which case start again. pgraft
+keeps no earlier revisions, so a past revision cannot be read, and neither
+can one that this node has not reached.
+
+A negative `max_keys` or `at_revision` is an error.
+
+---
+
+### `pgraft.kv_count_range(start_key text, end_key text, at_revision bigint)`
+### `pgraft.kv_count_prefix(prefix text, at_revision bigint)`
+Count the keys of a range or a prefix without reading them. `at_revision`
+is optional; the arguments are those of `pgraft.kv_range()` and
+`pgraft.kv_get_prefix()`.
+
+```sql
+SELECT * FROM pgraft.kv_count_prefix('members/');
+--  count | revision
+-- -------+----------
+--      2 |       31
+```
+
+**Returns:** always one row.
+
+| Column   | Type   | Description |
+|----------|--------|-------------|
+| count    | bigint | Keys in the range; `0` if there are none |
+| revision | bigint | Store revision the read saw |
+
+---
+
+### `pgraft.kv_delete_prefix(prefix text)`
+Delete every key that starts with `prefix` (Raft-replicated).
+
+```sql
+SELECT * FROM pgraft.kv_delete_prefix('members/');
+--  deleted | revision
+-- ---------+----------
+--        2 |       32
+```
+
+**Returns:** one row.
+
+| Column   | Type   | Description |
+|----------|--------|-------------|
+| deleted  | bigint | Keys deleted; `0` if none started with `prefix` |
+| revision | bigint | Store revision afterwards. It is one more than before if any key was deleted, however many, and unchanged otherwise |
+
+The delete is one raft entry that names the prefix, not the keys, so its
+size does not depend on how many there are. Every node removes the same
+keys at the same point of the log, and a reader sees all of them or none.
+
+An empty prefix is refused, because it is more often a mistake than a wish
+to delete everything. To do that, or to delete a range that is not a
+prefix, use a delete in [`pgraft.kv_txn()`](#pgraftkv_txntxn-jsonb).
+
+Both columns are `NULL`, with a warning, when the outcome was not confirmed
+within `pgraft.write_timeout`; the delete may still take effect. See
+[Waiting for a commit](#waiting-for-a-commit).
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
 ### `pgraft.kv_put_if(key text, value text, expected_revision bigint)`
 Store a value only if the key's `mod_revision` is `expected_revision`
 (Raft-replicated). An `expected_revision` of `0` means that the key must
@@ -778,12 +909,26 @@ left out:
     | Operation | Members | Effect |
     |-----------|---------|--------|
     | `{"op": "put", "key": ..., "value": ...}` | `value` is a string | Stores the value |
-    | `{"op": "delete", "key": ...}` | | Deletes the key, if it exists |
-    | `{"op": "range", "key": ...}` | | Reads the key |
+    | `{"op": "delete", "key": ...}` | A range of keys, below | Deletes the key or the range, if there is anything to delete |
+    | `{"op": "range", "key": ...}` | A range of keys, `limit`, `keys_only`, `count_only` | Reads the key or the range |
+
+    A delete or a range covers `key` alone, or a range of keys if it has
+    one of these members:
+
+    | Member | Keys covered |
+    |--------|--------------|
+    | `"range_end": "k"` | From `key` up to, but not including, `k` |
+    | `"prefix": true`   | Those that start with `key` |
+    | `"from_key": true` | `key` and every key after it |
+
+    `key` may be empty with `range_end` and `from_key`, to begin at the
+    first key. In a range, `"limit": n` returns at most `n` keys,
+    `"keys_only": true` leaves out the values, and `"count_only": true`
+    returns only the number of keys.
 
     Operations run in the order given, and each sees the ones before it.
-    A branch may not write (put or delete) the same key twice. An operation
-    takes one key; a range of keys is not accepted.
+    A branch may not put the same key twice, nor put a key that it also
+    deletes, alone or in a range. Deletes may overlap.
 
 A member that is not listed here is an error, so that a misspelt name is
 not taken for an empty list.
@@ -794,7 +939,7 @@ not taken for an empty list.
 {"succeeded": false,
  "revision": 21,
  "responses": [
-     {"op": "range", "count": 1,
+     {"op": "range", "count": 1, "more": false,
       "kvs": [{"key": "leader", "value": "node2",
                "create_revision": 5, "mod_revision": 17, "version": 3}]}
  ]}
@@ -804,7 +949,7 @@ not taken for an empty list.
 |-------------|-------------|
 | `succeeded` | Whether every compare held, that is which branch was applied |
 | `revision`  | Store revision after the transaction. It is one more than before if the transaction changed anything, and unchanged otherwise. Every key the transaction wrote has it as its `mod_revision` |
-| `responses` | One element for each operation of the branch applied, in order. A put reports `{"op": "put"}`, a delete `{"op": "delete", "deleted": n}` with the number of keys deleted, and a range `{"op": "range", "count": n, "kvs": [...]}` with the key as `pgraft.kv_get_entry()` reports it |
+| `responses` | One element for each operation of the branch applied, in order. A put reports `{"op": "put"}`, a delete `{"op": "delete", "deleted": n}` with the number of keys deleted, and a range `{"op": "range", "count": n, "more": false, "kvs": [...]}` with the keys it read, in byte order. `count` is the number of keys in the range whatever the limit, and `more` whether the limit left some out |
 
 The whole transaction is one raft entry and is applied in one step. Every
 node takes the same branch at the same point of the log, no other write
@@ -902,10 +1047,10 @@ SELECT pgraft.kv_reset();
 ## Waiting for a Commit
 
 `pgraft.kv_put()`, `pgraft.kv_delete()`, `pgraft.kv_put_if()`,
-`pgraft.kv_delete_if()`, `pgraft.kv_txn()`, `pgraft.add_node()` and
-`pgraft.remove_node()` hand their change to the background worker and wait
-until it has been committed and applied on the leader. The wait is the
-same for all of them:
+`pgraft.kv_delete_if()`, `pgraft.kv_delete_prefix()`, `pgraft.kv_txn()`,
+`pgraft.add_node()` and `pgraft.remove_node()` hand their change to the
+background worker and wait until it has been committed and applied on the
+leader. The wait is the same for all of them:
 
 - **Timeout.** `pgraft.write_timeout` is the longest the function waits,
   in milliseconds. The default is `10000`, any role can change it, and `0`
@@ -1027,7 +1172,7 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | Column        | Type    | Description |
 |---------------|---------|-------------|
 | command_id    | bigint  | Unique id of the command |
-| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, `kv_txn` (also for `kv_put_if` and `kv_delete_if`), ... |
+| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, `kv_txn` (also for `kv_put_if`, `kv_delete_if` and `kv_delete_prefix`), ... |
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
 | node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied) |

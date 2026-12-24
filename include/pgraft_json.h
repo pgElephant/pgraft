@@ -40,6 +40,9 @@ char *pgraft_json_create_kv_txn(const pgraft_kv_txn_t *txn, const char *client_i
 								size_t *json_len);
 char *pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res);
 
+/* The keys deleted by the first operation, from such a document; -1 if none */
+int64_t pgraft_json_get_txn_deleted(const char *response);
+
 /* Return a palloc'd copy of a string member of a JSON object, or NULL */
 char *pgraft_json_get_string_field(const char *json_data, const char *field);
 

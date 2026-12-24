@@ -513,6 +513,10 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
  *                {"op": "delete", "key": "c"}],
  *    "failure": [{"op": "range", "key": "a"}]}
  *
+ * A delete or a range covers one key, or with one of "range_end": "k",
+ * "prefix": true and "from_key": true a range of them; see pgraft_kv_span_t.
+ * A range may also have "limit", "keys_only" and "count_only".
+ *
  * The raft entry adds "type": "kv_txn", "timestamp" and "client_id".
  */
 static const char *const kv_txn_targets[] = {
@@ -604,12 +608,95 @@ kv_txn_array_member(json_object *root, const char *field, json_object **arr,
 	return true;
 }
 
+/* The boolean member "field" of obj; false if it is there but not a boolean. */
+static bool
+kv_txn_bool_member(json_object *obj, const char *field, bool *result)
+{
+	json_object *val;
+
+	*result = false;
+	if (!json_object_object_get_ex(obj, field, &val))
+		return true;
+	if (!json_object_is_type(val, json_type_boolean))
+		return false;
+	*result = json_object_get_boolean(val);
+	return true;
+}
+
+/*
+ * Parse the members of an operation that say which keys it covers and how a
+ * range is read.  Returns NULL, or a palloc'd description of the error.
+ */
+static char *
+kv_txn_parse_span(json_object *obj, const char *branch, int elem,
+				  pgraft_kv_txn_op_t *op)
+{
+	static const char *const span_members[] = {"range_end", "prefix", "from_key"};
+	static const char *const read_members[] = {"limit", "keys_only", "count_only"};
+	json_object *val;
+	bool		prefix;
+	bool		from_key;
+	bool		has_end;
+	int			i;
+
+	for (i = 0; i < 3; i++)
+	{
+		if (op->type == PGRAFT_KV_PUT &&
+			json_object_object_get_ex(obj, span_members[i], NULL))
+			return psprintf("\"%s\" element %d is a put with \"%s\"; a put takes one key",
+							branch, elem, span_members[i]);
+		if (op->type != PGRAFT_KV_GET &&
+			json_object_object_get_ex(obj, read_members[i], NULL))
+			return psprintf("\"%s\" element %d has \"%s\", which only a range takes",
+							branch, elem, read_members[i]);
+	}
+
+	if (!kv_txn_bool_member(obj, "prefix", &prefix) ||
+		!kv_txn_bool_member(obj, "from_key", &from_key) ||
+		!kv_txn_bool_member(obj, "keys_only", &op->keys_only) ||
+		!kv_txn_bool_member(obj, "count_only", &op->count_only))
+		return psprintf("\"%s\" element %d: \"prefix\", \"from_key\", \"keys_only\" and \"count_only\" must be true or false",
+						branch, elem);
+
+	has_end = json_object_object_get_ex(obj, "range_end", NULL);
+	if (has_end + prefix + from_key > 1)
+		return psprintf("\"%s\" element %d has more than one of \"range_end\", \"prefix\" and \"from_key\"",
+						branch, elem);
+
+	if (has_end)
+	{
+		/* Empty is refused: it could mean one key or every key from here. */
+		op->range_end = kv_txn_string_member(obj, "range_end");
+		if (op->range_end == NULL || op->range_end[0] == '\0')
+			return psprintf("\"%s\" element %d has a \"range_end\" that is empty or not a string; use \"from_key\" for a range without an end",
+							branch, elem);
+		op->span = PGRAFT_KV_SPAN_RANGE;
+	}
+	else if (prefix)
+		op->span = PGRAFT_KV_SPAN_PREFIX;
+	else if (from_key)
+		op->span = PGRAFT_KV_SPAN_FROM_KEY;
+
+	if (json_object_object_get_ex(obj, "limit", &val))
+	{
+		if (!json_object_is_type(val, json_type_int) ||
+			json_object_get_int64(val) < 0)
+			return psprintf("\"%s\" element %d has a \"limit\" that is not a whole number of 0 or more",
+							branch, elem);
+		op->limit = json_object_get_int64(val);
+	}
+	return NULL;
+}
+
 /* Parse one branch.  Returns NULL, or a palloc'd description of the error. */
 static char *
 kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 				 pgraft_kv_txn_op_t *ops)
 {
-	static const char *const allowed[] = {"op", "key", "value", NULL};
+	static const char *const allowed[] = {
+		"op", "key", "value", "range_end", "prefix", "from_key",
+		"limit", "keys_only", "count_only", NULL
+	};
 	int			i;
 
 	for (i = 0; i < n; i++)
@@ -617,12 +704,10 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 		json_object *obj = json_object_array_get_idx(arr, i);
 		const char *unknown;
 		char	   *opname;
+		char	   *err;
 
 		if (obj == NULL || !json_object_is_type(obj, json_type_object))
 			return psprintf("\"%s\" element %d is not an object", branch, i + 1);
-		if (json_object_object_get_ex(obj, "range_end", NULL))
-			return psprintf("\"%s\" element %d has \"range_end\"; an operation takes one key",
-							branch, i + 1);
 		unknown = kv_txn_unknown_member(obj, allowed);
 		if (unknown != NULL)
 			return psprintf("\"%s\" element %d has an unknown member \"%s\"",
@@ -654,6 +739,10 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 			json_object_object_get_ex(obj, "value", NULL))
 			return psprintf("\"%s\" element %d has a \"value\", which only a put takes",
 							branch, i + 1);
+
+		err = kv_txn_parse_span(obj, branch, i + 1, &ops[i]);
+		if (err != NULL)
+			return err;
 	}
 	return NULL;
 }
@@ -795,6 +884,21 @@ kv_txn_ops_to_json(const pgraft_kv_txn_op_t *ops, int n)
 		if (ops[i].type == PGRAFT_KV_PUT)
 			json_object_object_add(obj, "value",
 								   json_object_new_string(ops[i].value));
+
+		if (ops[i].span == PGRAFT_KV_SPAN_RANGE)
+			json_object_object_add(obj, "range_end",
+								   json_object_new_string(ops[i].range_end));
+		else if (ops[i].span == PGRAFT_KV_SPAN_PREFIX)
+			json_object_object_add(obj, "prefix", json_object_new_boolean(true));
+		else if (ops[i].span == PGRAFT_KV_SPAN_FROM_KEY)
+			json_object_object_add(obj, "from_key", json_object_new_boolean(true));
+
+		if (ops[i].limit > 0)
+			json_object_object_add(obj, "limit", json_object_new_int64(ops[i].limit));
+		if (ops[i].keys_only)
+			json_object_object_add(obj, "keys_only", json_object_new_boolean(true));
+		if (ops[i].count_only)
+			json_object_object_add(obj, "count_only", json_object_new_boolean(true));
 		json_object_array_add(arr, obj);
 	}
 	return arr;
@@ -887,9 +991,9 @@ pgraft_json_create_kv_txn(const pgraft_kv_txn_t *txn, const char *client_id,
  *
  *   {"succeeded": true, "revision": 7,
  *    "responses": [{"op": "put"}, {"op": "delete", "deleted": 1},
- *                  {"op": "range", "count": 1, "kvs": [{"key": "a",
- *                    "value": "x", "create_revision": 3, "mod_revision": 5,
- *                    "version": 2}]}]}
+ *                  {"op": "range", "count": 1, "more": false,
+ *                   "kvs": [{"key": "a", "value": "x", "create_revision": 3,
+ *                            "mod_revision": 5, "version": 2}]}]}
  *
  * Returns a palloc'd string, or NULL on failure.
  */
@@ -919,28 +1023,32 @@ pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res)
 							   json_object_new_string(kv_txn_op_name(resp->type)));
 		if (resp->type == PGRAFT_KV_DELETE)
 			json_object_object_add(obj, "deleted",
-								   json_object_new_int64(resp->count));
+								   json_object_new_int64(resp->deleted));
 		else if (resp->type == PGRAFT_KV_GET)
 		{
 			json_object *kvs = json_object_new_array();
+			int64_t		k;
 
 			json_object_object_add(obj, "count",
-								   json_object_new_int64(resp->count));
-			if (resp->count > 0 && resp->item.key != NULL &&
-				resp->item.value != NULL)
+								   json_object_new_int64(resp->range.count));
+			json_object_object_add(obj, "more",
+								   json_object_new_boolean(resp->range.more));
+			for (k = 0; k < resp->range.nitems; k++)
 			{
+				const pgraft_kv_item_t *item = &resp->range.items[k];
 				json_object *kv = json_object_new_object();
 
 				json_object_object_add(kv, "key",
-									   json_object_new_string(resp->item.key));
-				json_object_object_add(kv, "value",
-									   json_object_new_string(resp->item.value));
+									   json_object_new_string(item->key));
+				if (!resp->keys_only)
+					json_object_object_add(kv, "value",
+										   json_object_new_string(item->value));
 				json_object_object_add(kv, "create_revision",
-									   json_object_new_int64(resp->item.create_revision));
+									   json_object_new_int64(item->create_revision));
 				json_object_object_add(kv, "mod_revision",
-									   json_object_new_int64(resp->item.mod_revision));
+									   json_object_new_int64(item->mod_revision));
 				json_object_object_add(kv, "version",
-									   json_object_new_int64(resp->item.version));
+									   json_object_new_int64(item->version));
 				json_object_array_add(kvs, kv);
 			}
 			json_object_object_add(obj, "kvs", kvs);
@@ -950,6 +1058,31 @@ pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res)
 	json_object_object_add(root, "responses", responses);
 
 	return kv_txn_json_to_string(root, NULL);
+}
+
+/*
+ * Read back from that document how many keys the first operation deleted.
+ * Returns -1 if it was not a delete.
+ */
+int64_t
+pgraft_json_get_txn_deleted(const char *response)
+{
+	json_object *root = json_tokener_parse(response);
+	json_object *responses;
+	json_object *deleted;
+	int64_t		result = -1;
+
+	if (root == NULL)
+		return -1;
+	if (json_object_object_get_ex(root, "responses", &responses) &&
+		json_object_is_type(responses, json_type_array) &&
+		json_object_array_length(responses) > 0 &&
+		json_object_object_get_ex(json_object_array_get_idx(responses, 0),
+								  "deleted", &deleted))
+		result = json_object_get_int64(deleted);
+
+	json_object_put(root);
+	return result;
 }
 
 /*

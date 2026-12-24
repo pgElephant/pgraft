@@ -62,6 +62,8 @@ checks:
 - the key/value store: a value of 120 kB, keys listed in byte order, the
   refusal of an entry larger than `pgraft.max_request_bytes`, and the
   store's size returning to what it was once the keys are deleted
+- ranges and prefixes: order, bounds, paging, counts, the revision a read
+  reports, `pgraft.kv_delete_prefix()`, and ranges in a transaction
 - that the counters in `pgraft.stats` move with a write and return to
   zero on `pgraft.stats_reset()`
 
@@ -93,6 +95,9 @@ the learner checks, and checks:
 - election, and replication of key/value writes
 - the counters in `pgraft.stats` across writes, a failover and a
   snapshot, and the peers in `pgraft.peer_stats`
+- range reads of a prefix on the leader and on a follower, also while the
+  prefix is being rewritten, and `kv_delete_prefix` on every node, over a
+  restart and a crash
 - refusal of writes on followers
 - failover and catch-up after a restart
 - catch-up from a snapshot of a store with more than 1300 keys, values of

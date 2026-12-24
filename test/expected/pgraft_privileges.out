@@ -45,6 +45,8 @@ SELECT pgraft.kv_delete_if('k', 0);
 ERROR:  permission denied for function kv_delete_if
 SELECT pgraft.kv_txn('{}');
 ERROR:  permission denied for function kv_txn
+SELECT pgraft.kv_delete_prefix('k');
+ERROR:  permission denied for function kv_delete_prefix
 SELECT pgraft.kv_reset();
 ERROR:  permission denied for function kv_reset
 SELECT pgraft.add_node(4, '127.0.0.1', 7004);
