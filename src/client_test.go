@@ -123,7 +123,10 @@ func (f *clientFixture) call(method, path, body, authorization string) (int, str
 	if authorization != "" {
 		req.Header.Set("Authorization", authorization)
 	}
-	resp, err := httpClient(f.t, nil).Do(req)
+	// The server allows a limited number of connections, idle ones included.
+	client := httpClient(f.t, nil)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		f.t.Fatalf("%s %s: %v", method, path, err)
 	}
