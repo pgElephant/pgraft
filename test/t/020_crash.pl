@@ -120,25 +120,37 @@ for (my $at = 0; $at < length $good;)
 	$at += 8 + unpack 'N', substr($good, $at, 4);
 }
 cmp_ok(scalar @records, '>', 2, 'the raft log has records to damage');
-my $damaged = $good;
 my $at = $records[ @records / 2 ];
-substr($damaged, $at + 8, 1) ^= "\xff";
-write_wal($victim, $damaged);
 
-my $position = $cluster->log_position($victim);
-$cluster->start_node($victim);
-ok( $cluster->wait_logged(
-		$victim, qr/checksum mismatch in record at offset $at\b/, $position),
-	'damage in the middle of the raft log is reported');
-ok(!$cluster->raft_running($victim), 'raft does not run with it');
-is($cluster->sql($victim, 'SELECT 1'), '1', 'PostgreSQL does');
-is($cluster->put($leader, 'two_left', 'x'), 't', 'the other nodes carry on');
-$cluster->stop_node($victim);
-ok(read_wal($victim) eq $damaged, 'the file is left as it was');
+# Either the content of a record, or its length, which then seems to run past
+# the end of the file like that of a torn one.
+my $bad_content = $good;
+substr($bad_content, $at + 8, 1) ^= "\xff";
+my $bad_length = $good;
+substr($bad_length, $at, 1) = "\x7f";
+
+foreach my $damage (
+	[ 'content', $bad_content, qr/checksum mismatch in record at offset $at\b/ ],
+	[ 'length', $bad_length, qr/invalid record length \d+ at offset $at\b/ ])
+{
+	my ($what, $damaged, $message) = @$damage;
+	write_wal($victim, $damaged);
+
+	my $position = $cluster->log_position($victim);
+	$cluster->start_node($victim);
+	ok($cluster->wait_logged($victim, $message, $position),
+		"a damaged $what in the middle of the raft log is reported");
+	ok(!$cluster->raft_running($victim), "damaged $what: raft does not run");
+	is($cluster->sql($victim, 'SELECT 1'), '1', "damaged $what: PostgreSQL does");
+	is($cluster->put($leader, 'two_left', $what),
+		't', "damaged $what: the other nodes carry on");
+	$cluster->stop_node($victim);
+	ok(read_wal($victim) eq $damaged, "damaged $what: the file is left as it was");
+}
 
 write_wal($victim, $good);
 $cluster->start_node($victim);
-ok($cluster->wait_value($victim, 'two_left', 'x'),
+ok($cluster->wait_value($victim, 'two_left', 'length'),
 	'the node is back once the file is repaired');
 $cluster->check_writer($writer);
 

@@ -6,6 +6,7 @@
 use strict;
 use warnings FATAL => 'all';
 
+use IO::Socket::INET;
 use PgraftCluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
@@ -55,7 +56,7 @@ refused(
 	'pgraft.initial_cluster' => '');
 refused(
 	'a member without a URL',
-	qr/ERROR:.*initial_cluster/,
+	qr/ERROR:.*"node1:1" in pgraft\.initial_cluster/,
 	'pgraft.initial_cluster' => 'node1:1');
 refused(
 	'a member without a name',
@@ -63,11 +64,11 @@ refused(
 	'pgraft.initial_cluster' => "=$url");
 refused(
 	'a member URL without a scheme',
-	qr/ERROR:(?=.*127\.0\.0\.1).*initial_cluster/,
+	qr/ERROR:.*"node1:1=127\.0\.0\.1:\d+" in pgraft\.initial_cluster/,
 	'pgraft.initial_cluster' => 'node1:1=127.0.0.1:' . $cluster->peer_port(1));
 refused(
 	'a member URL without a port',
-	qr/ERROR:.*failed to parse peer URL for member 'node1'/,
+	qr/ERROR:.*member 'node1' in pgraft\.initial_cluster/,
 	'pgraft.initial_cluster' => 'node1:1=http://127.0.0.1');
 refused(
 	'a member ID that is out of range',
@@ -105,6 +106,18 @@ refused(
 	'a listen port that is reserved',
 	qr/ERROR:.*listen_peer_urls port must be between 1024 and 65535/,
 	'pgraft.listen_peer_urls' => 'http://127.0.0.1:80');
+
+my $other_program = IO::Socket::INET->new(
+	LocalAddr => '127.0.0.1',
+	LocalPort => $cluster->listen_port(1),
+	Proto => 'tcp',
+	Listen => 1,
+	ReuseAddr => 1) or die "could not listen on the peer port: $!";
+refused(
+	'a peer port that another program uses',
+	qr/ERROR:.*could not listen for peers on 127\.0\.0\.1:\d+/);
+close $other_program;
+
 refused(
 	'no cluster token',
 	qr/ERROR:.*initial_cluster_token/,

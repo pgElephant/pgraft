@@ -13,8 +13,8 @@ use Time::HiRes qw(time);
 # timeouts, and long enough for the members to have redialed.
 my $watch = 4;
 
-# A leader with a write outstanding steps down later than an idle one.
-my $step_down = 30;
+# The election timeout is one second; the rest is for a slow machine.
+my $step_down = 5;
 
 my $cluster = PgraftCluster->new(nodes => 3, proxy => 1);
 my $net = $cluster->proxy;

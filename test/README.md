@@ -197,7 +197,7 @@ running server.
 
 | File | What it checks |
 |---|---|
-| `001_config_errors.pl` | each setting that raft must refuse: the log says why, PostgreSQL keeps running, and the node carries on once it is corrected |
+| `001_config_errors.pl` | each setting that raft must refuse, and a peer port that is in use: the log says why, PostgreSQL keeps running, and the node carries on once it is corrected |
 | `010_partition.pl` | an isolated leader and an isolated follower, links cut in one direction only, consistent reads behind a cut, and a slow network |
 | `011_unknown_outcome.pl` | a leader without its majority stops saying it leads within an election timeout, also with a write outstanding, and does not report a write as failed that may still be committed |
 | `012_quorum_loss.pl` | one node of three left: no write is acknowledged, and the cluster goes on with the second node |
