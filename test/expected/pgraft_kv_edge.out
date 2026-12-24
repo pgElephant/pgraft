@@ -1,0 +1,307 @@
+--
+-- Key/value store: keys and values at the limits, and ones that JSON or SQL
+-- could mistake for something else.
+--
+-- A write needs a leader; the node elects itself shortly after it starts.
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.is_leader();
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT pgraft.is_leader() THEN
+        RAISE EXCEPTION 'the node did not become leader';
+    END IF;
+END
+$$;
+-- What a statement does: the SQLSTATE it fails with, or "ok".
+CREATE FUNCTION pg_temp.outcome(statement text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE statement;
+    RETURN 'ok';
+EXCEPTION
+    WHEN OTHERS THEN
+        RETURN SQLSTATE;
+END
+$$;
+CREATE TEMP TABLE edge_before AS
+    SELECT num_entries, total_bytes FROM pgraft.kv_get_stats();
+SELECT pgraft.kv_revision() AS rev0 \gset
+-- An empty key is refused, and is not found.
+SELECT pgraft.kv_put('', 'v') AS put;
+WARNING:  pgraft_kv: key cannot be empty
+ put 
+-----
+ f
+(1 row)
+
+SELECT pgraft.kv_get('') IS NULL AS no_value;
+WARNING:  pgraft_kv: key cannot be empty
+ no_value 
+----------
+ t
+(1 row)
+
+SELECT pgraft.kv_exists('') AS found;
+WARNING:  pgraft_kv: key cannot be empty
+ found 
+-------
+ f
+(1 row)
+
+SELECT pgraft.kv_delete('') AS deleted;
+WARNING:  pgraft_kv: key cannot be empty
+ deleted 
+---------
+ f
+(1 row)
+
+SELECT pgraft.kv_put_if('', 'v', 0);
+ERROR:  pgraft_kv: invalid transaction: a key cannot be empty
+SELECT pgraft.kv_delete_if('', 0);
+ERROR:  pgraft_kv: invalid transaction: a key cannot be empty
+-- The limit of 255 is in bytes: 127 characters of two bytes and one of one
+-- fit, 128 characters of two bytes do not.
+SELECT convert_from('\xc3a9', 'UTF8') AS e_acute \gset
+SELECT pgraft.kv_put('x' || repeat(:'e_acute', 127), 'v') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('x' || repeat(:'e_acute', 127)) AS value;
+ value 
+-------
+ v
+(1 row)
+
+SELECT pgraft.kv_delete('x' || repeat(:'e_acute', 127)) AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+SELECT pgraft.kv_put(repeat(:'e_acute', 128), 'v') AS put;
+WARNING:  pgraft_kv: key too long (max 255 bytes, got 256)
+ put 
+-----
+ f
+(1 row)
+
+SELECT pgraft.kv_delete(repeat('k', 256)) AS deleted;
+WARNING:  pgraft_kv: key too long (max 255 bytes, got 256)
+ deleted 
+---------
+ f
+(1 row)
+
+SELECT pgraft.kv_put_if(repeat('k', 256), 'v', 0);
+ERROR:  pgraft_kv: invalid transaction: a key is 256 bytes long; the limit is 255
+SELECT pgraft.kv_delete_if(repeat('k', 256), 0);
+ERROR:  pgraft_kv: invalid transaction: a key is 256 bytes long; the limit is 255
+SELECT pgraft.kv_get(repeat('k', 256)) IS NULL AS no_value,
+       pgraft.kv_exists(repeat('k', 256)) AS found;
+ no_value | found 
+----------+-------
+ t        | f
+(1 row)
+
+-- A key holds no newline, tab or carriage return.
+SELECT c, pgraft.kv_put('regress_edge/a' || chr(c) || 'b', 'v') AS put,
+       pg_temp.outcome(format('SELECT pgraft.kv_put_if(%L, ''v'', 0)',
+                              'regress_edge/a' || chr(c) || 'b')) AS put_if
+  FROM unnest(ARRAY[9, 10, 13]) AS c;
+WARNING:  pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)
+WARNING:  pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)
+WARNING:  pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)
+ c  | put | put_if 
+----+-----+--------
+  9 | f   | 22023
+ 10 | f   | 22023
+ 13 | f   | 22023
+(3 rows)
+
+SELECT pgraft.kv_delete(E'regress_edge/a\nb') AS deleted;
+WARNING:  pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)
+ deleted 
+---------
+ f
+(1 row)
+
+-- Nothing so far changed the store, but for one key written and deleted.
+SELECT pgraft.kv_revision() - :rev0 AS revisions;
+ revisions 
+-----------
+         2
+(1 row)
+
+-- Text that means something to JSON, SQL or printf is stored as it is, both
+-- as a key and as a value.
+CREATE TEMP TABLE edge (n serial, s text);
+INSERT INTO edge (s) VALUES
+    ('plain'), ('it''s'), ('"quoted"'), ('back\slash\\'), ('\u0041\n'),
+    ('{"type":"kv_delete","key":"regress_edge/plain"}'), ('["a", null]'),
+    ('null'), ('true'), ('42'), ('''; DROP TABLE edge; --'), ('$1 %s %n %%'),
+    (' spaces '), ('a//b/../c'), (chr(1) || chr(31) || chr(127)),
+    (convert_from('\xc3a9e282acf09f9880', 'UTF8'));
+SELECT count(*) AS strings, bool_and(pgraft.kv_put('regress_edge/' || s, s)) AS put FROM edge;
+ strings | put 
+---------+-----
+      16 | t
+(1 row)
+
+SELECT n AS wrong
+  FROM edge
+ WHERE pgraft.kv_get('regress_edge/' || s) IS DISTINCT FROM s
+    OR (SELECT value FROM pgraft.kv_get_entry('regress_edge/' || s)) IS DISTINCT FROM s
+    OR NOT pgraft.kv_exists('regress_edge/' || s);
+ wrong 
+-------
+(0 rows)
+
+SELECT count(*) AS listed
+  FROM edge
+ WHERE 'regress_edge/' || s IN
+       (SELECT json_array_elements_text(pgraft.kv_list_keys()::json));
+ listed 
+--------
+     16
+(1 row)
+
+-- The same through a transaction.
+SELECT pgraft.kv_txn(jsonb_build_object('success',
+           jsonb_agg(jsonb_build_object('op', 'put', 'key', 'regress_edge/' || s,
+                                        'value', s || s))))
+       -> 'succeeded' AS succeeded
+  FROM edge;
+ succeeded 
+-----------
+ true
+(1 row)
+
+SELECT count(*) AS read_back
+  FROM (SELECT pgraft.kv_txn(jsonb_build_object('success',
+                   jsonb_agg(jsonb_build_object('op', 'range',
+                                                'key', 'regress_edge/' || s)))) AS r
+          FROM edge) AS txn,
+       jsonb_array_elements(r->'responses') AS response
+  JOIN edge ON response #>> '{kvs,0,key}' = 'regress_edge/' || s
+           AND response #>> '{kvs,0,value}' = s || s;
+ read_back 
+-----------
+        16
+(1 row)
+
+-- A value may hold what a key may not.
+SELECT pgraft.kv_put('regress_edge/lines', E'\ta\r\nb\n') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_edge/lines') = E'\ta\r\nb\n' AS same;
+ same 
+------
+ t
+(1 row)
+
+-- An empty value is a value, not a missing key.
+SELECT pgraft.kv_put('regress_edge/empty', '') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_edge/empty') = '' AS empty,
+       pgraft.kv_exists('regress_edge/empty') AS found;
+ empty | found 
+-------+-------
+ t     | t
+(1 row)
+
+SELECT value = '' AS empty, version FROM pgraft.kv_get_entry('regress_edge/empty');
+ empty | version 
+-------+---------
+ t     |       1
+(1 row)
+
+-- pgraft.max_request_bytes bounds the whole entry.  A value a little shorter
+-- is accepted; one as long is not, nor one that is as long once JSON has
+-- escaped it.
+SELECT current_setting('pgraft.max_request_bytes')::int AS max \gset
+SELECT pgraft.kv_put('regress_edge/large', repeat('x', :max - 400)) AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_edge/large') = repeat('x', :max - 400) AS same;
+ same 
+------
+ t
+(1 row)
+
+SELECT pgraft.kv_revision() AS rev1 \gset
+SELECT what, pg_temp.outcome(format(statement, :max)) AS outcome
+  FROM (VALUES
+    (1, 'put', $$SELECT pgraft.kv_put('regress_edge/over', repeat('x', %s))$$),
+    (2, 'escaped', $$SELECT pgraft.kv_put('regress_edge/over', repeat('"', %s / 2))$$),
+    (3, 'put_if', $$SELECT pgraft.kv_put_if('regress_edge/over', repeat('x', %s), 0)$$),
+    (4, 'txn', $$SELECT pgraft.kv_txn(jsonb_build_object('success', jsonb_build_array(jsonb_build_object('op', 'put', 'key', 'regress_edge/over', 'value', repeat('x', %s)))))$$)) AS v(n, what, statement)
+ ORDER BY n;
+  what   | outcome 
+---------+---------
+ put     | 54000
+ escaped | 54000
+ put_if  | 54000
+ txn     | 54000
+(4 rows)
+
+SELECT pgraft.kv_exists('regress_edge/over') AS written,
+       pgraft.kv_revision() - :rev1 AS revisions;
+ written | revisions 
+---------+-----------
+ f       |         0
+(1 row)
+
+-- When pgraft.write_timeout expires the write is not withdrawn.  The warning
+-- names a client ID, and the write may just make it in time.
+SET client_min_messages = error;
+SET pgraft.write_timeout = '1ms';
+SELECT pgraft.kv_put('regress_edge/slow', 'late') IS NOT FALSE AS not_refused;
+ not_refused 
+-------------
+ t
+(1 row)
+
+RESET pgraft.write_timeout;
+RESET client_min_messages;
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.kv_exists('regress_edge/slow');
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF pgraft.kv_get('regress_edge/slow') IS DISTINCT FROM 'late' THEN
+        RAISE EXCEPTION 'the write that timed out was lost';
+    END IF;
+END
+$$;
+SELECT bool_and(pgraft.kv_delete(k)) AS deleted
+  FROM json_array_elements_text(pgraft.kv_list_keys()::json) AS k
+ WHERE k LIKE 'regress\_edge/%';
+ deleted 
+---------
+ t
+(1 row)
+
+SELECT s.num_entries - b.num_entries AS entries, s.total_bytes - b.total_bytes AS bytes
+  FROM pgraft.kv_get_stats() s, edge_before b;
+ entries | bytes 
+---------+-------
+       0 |     0
+(1 row)
+
+DROP TABLE edge, edge_before;
+DROP FUNCTION pg_temp.outcome(text);

@@ -1,0 +1,166 @@
+--
+-- Who may change a setting, when, and within which range; and the settings
+-- that were removed.
+--
+SELECT name, context, vartype, min_val, max_val, quote_literal(boot_val) AS boot_val
+  FROM pg_settings
+ WHERE name IN ('pgraft.client_cert_auth', 'pgraft.data_dir',
+                'pgraft.election_timeout', 'pgraft.force_new_cluster',
+                'pgraft.heartbeat_interval', 'pgraft.initial_cluster',
+                'pgraft.initial_cluster_state', 'pgraft.max_log_entries',
+                'pgraft.max_request_bytes', 'pgraft.name',
+                'pgraft.peer_client_cert_auth', 'pgraft.quota_backend_bytes',
+                'pgraft.snapshot_count')
+ ORDER BY name;
+             name             |  context   | vartype | min_val |  max_val   |            boot_val             
+------------------------------+------------+---------+---------+------------+---------------------------------
+ pgraft.client_cert_auth      | postmaster | bool    |         |            | 'off'
+ pgraft.data_dir              | postmaster | string  |         |            | ''
+ pgraft.election_timeout      | sighup     | integer | 100     | 30000      | '1000'
+ pgraft.force_new_cluster     | postmaster | bool    |         |            | 'off'
+ pgraft.heartbeat_interval    | sighup     | integer | 10      | 10000      | '100'
+ pgraft.initial_cluster       | postmaster | string  |         |            | 'default=http://localhost:2380'
+ pgraft.initial_cluster_state | postmaster | string  |         |            | 'new'
+ pgraft.max_log_entries       | sighup     | integer | 0       | 1000000    | '1000'
+ pgraft.max_request_bytes     | sighup     | integer | 1024    | 67108864   | '1572864'
+ pgraft.name                  | postmaster | string  |         |            | 'default'
+ pgraft.peer_client_cert_auth | postmaster | bool    |         |            | 'off'
+ pgraft.quota_backend_bytes   | sighup     | integer | 1048576 | 2147483647 | '2147483647'
+ pgraft.snapshot_count        | sighup     | integer | 100     | 1000000    | '10000'
+(13 rows)
+
+-- A superuser cannot change these in a session either.
+SET pgraft.name = 'other';
+ERROR:  parameter "pgraft.name" cannot be changed without restarting the server
+SET pgraft.data_dir = '/tmp/other';
+ERROR:  parameter "pgraft.data_dir" cannot be changed without restarting the server
+SET pgraft.initial_cluster_token = 'other';
+ERROR:  parameter "pgraft.initial_cluster_token" cannot be changed without restarting the server
+SET pgraft.force_new_cluster = on;
+ERROR:  parameter "pgraft.force_new_cluster" cannot be changed without restarting the server
+SET pgraft.listen_client_urls = 'http://127.0.0.1:2379';
+ERROR:  parameter "pgraft.listen_client_urls" cannot be changed without restarting the server
+SET pgraft.advertise_client_urls = 'http://127.0.0.1:2379';
+ERROR:  parameter "pgraft.advertise_client_urls" cannot be changed without restarting the server
+SET pgraft.election_timeout = 2000;
+ERROR:  parameter "pgraft.election_timeout" cannot be changed now
+SET pgraft.max_request_bytes = 4096;
+ERROR:  parameter "pgraft.max_request_bytes" cannot be changed now
+SET pgraft.log_level = debug;
+ERROR:  parameter "pgraft.log_level" cannot be changed now
+-- Values out of range never reach the configuration file.
+ALTER SYSTEM SET pgraft.election_timeout = 99;
+ERROR:  99 is outside the valid range for parameter "pgraft.election_timeout" (100 .. 30000)
+ALTER SYSTEM SET pgraft.election_timeout = 30001;
+ERROR:  30001 is outside the valid range for parameter "pgraft.election_timeout" (100 .. 30000)
+ALTER SYSTEM SET pgraft.heartbeat_interval = 9;
+ERROR:  9 is outside the valid range for parameter "pgraft.heartbeat_interval" (10 .. 10000)
+ALTER SYSTEM SET pgraft.heartbeat_interval = 10001;
+ERROR:  10001 is outside the valid range for parameter "pgraft.heartbeat_interval" (10 .. 10000)
+ALTER SYSTEM SET pgraft.snapshot_count = 99;
+ERROR:  99 is outside the valid range for parameter "pgraft.snapshot_count" (100 .. 1000000)
+ALTER SYSTEM SET pgraft.snapshot_count = 1000001;
+ERROR:  1000001 is outside the valid range for parameter "pgraft.snapshot_count" (100 .. 1000000)
+ALTER SYSTEM SET pgraft.max_log_entries = -1;
+ERROR:  -1 is outside the valid range for parameter "pgraft.max_log_entries" (0 .. 1000000)
+ALTER SYSTEM SET pgraft.max_log_entries = 1000001;
+ERROR:  1000001 is outside the valid range for parameter "pgraft.max_log_entries" (0 .. 1000000)
+ALTER SYSTEM SET pgraft.max_request_bytes = 1023;
+ERROR:  1023 is outside the valid range for parameter "pgraft.max_request_bytes" (1024 .. 67108864)
+ALTER SYSTEM SET pgraft.max_request_bytes = 67108865;
+ERROR:  67108865 is outside the valid range for parameter "pgraft.max_request_bytes" (1024 .. 67108864)
+ALTER SYSTEM SET pgraft.quota_backend_bytes = 1048575;
+ERROR:  1048575 is outside the valid range for parameter "pgraft.quota_backend_bytes" (1048576 .. 2147483647)
+ALTER SYSTEM SET pgraft.log_level = 'verbose';
+ERROR:  invalid value for parameter "pgraft.log_level": "verbose"
+HINT:  Available values: debug, info, warn, error.
+SELECT count(*) AS written FROM pg_file_settings
+ WHERE sourcefile LIKE '%postgresql.auto.conf' AND name LIKE 'pgraft.%';
+ written 
+---------
+       0
+(1 row)
+
+-- pgraft.write_timeout takes a time, and the largest is what fits in 32 bits.
+SET pgraft.write_timeout = '2min';
+SHOW pgraft.write_timeout;
+ pgraft.write_timeout 
+----------------------
+ 2min
+(1 row)
+
+SET pgraft.write_timeout = 2147483647;
+SHOW pgraft.write_timeout;
+ pgraft.write_timeout 
+----------------------
+ 2147483647ms
+(1 row)
+
+SET pgraft.write_timeout = 'soon';
+ERROR:  invalid value for parameter "pgraft.write_timeout": "soon"
+DO $$
+DECLARE
+    bad text;
+BEGIN
+    FOREACH bad IN ARRAY ARRAY['-1', '2147483648', '1 parsec'] LOOP
+        BEGIN
+            PERFORM set_config('pgraft.write_timeout', bad, false);
+        EXCEPTION
+            WHEN invalid_parameter_value THEN
+                CONTINUE;
+        END;
+        RAISE EXCEPTION 'pgraft.write_timeout accepted %', bad;
+    END LOOP;
+END
+$$;
+RESET pgraft.write_timeout;
+-- An ordinary role may change only that one.
+CREATE ROLE regress_pgraft_guc;
+SET ROLE regress_pgraft_guc;
+SET pgraft.write_timeout = '1s';
+RESET pgraft.write_timeout;
+SET pgraft.log_level = debug;
+ERROR:  parameter "pgraft.log_level" cannot be changed now
+ALTER SYSTEM SET pgraft.log_level = debug;
+ERROR:  permission denied to set parameter "pgraft.log_level"
+ALTER SYSTEM SET pgraft.force_new_cluster = on;
+ERROR:  permission denied to set parameter "pgraft.force_new_cluster"
+RESET ROLE;
+DROP ROLE regress_pgraft_guc;
+-- A removed setting can be neither read nor set.
+DO $$
+DECLARE
+    removed text;
+BEGIN
+    FOREACH removed IN ARRAY ARRAY[
+        'pgraft.initial_advertise_peer_urls',
+        'pgraft.listen_metrics_urls',
+        'pgraft.metrics',
+        'pgraft.log_outputs',
+        'pgraft.log_package_levels',
+        'pgraft.max_snapshots',
+        'pgraft.max_wals',
+        'pgraft.auto_compaction_mode',
+        'pgraft.auto_compaction_retention',
+        'pgraft.compaction_batch_limit',
+        'pgraft.batch_size',
+        'pgraft.max_batch_delay',
+        'pgraft.peer_cert_allowed_cn',
+        'pgraft.peer_cert_allowed_hostname',
+        'pgraft.cipher_suites',
+        'pgraft.cors',
+        'pgraft.host_whitelist']
+    LOOP
+        IF current_setting(removed, true) IS NOT NULL THEN
+            RAISE EXCEPTION '% can still be read', removed;
+        END IF;
+        BEGIN
+            PERFORM set_config(removed, '1', false);
+        EXCEPTION
+            WHEN invalid_name THEN
+                CONTINUE;
+        END;
+        RAISE EXCEPTION '% can still be set', removed;
+    END LOOP;
+END
+$$;

@@ -70,6 +70,22 @@ checks:
 - consistent reads, which on a single node agree with the plain ones
 - that the counters in `pgraft.stats` move with a write and return to
   zero on `pgraft.stats_reset()`
+- keys and values at their limits, and ones that JSON or SQL could
+  misread; writes that exceed `pgraft.max_request_bytes` or
+  `pgraft.quota_backend_bytes`, and one that exceeds
+  `pgraft.write_timeout`
+- transactions: every compare, revisions, the limit of 128 operations,
+  and what is said about a document that is not valid
+- what the status functions and views report on a healthy node, and that
+  those that report the same fact agree
+- the legacy log of `pgraft.log_append()`
+- membership: arguments that are refused, repeated calls, and a learner
+  that never answers
+- who may change a setting, when, and within which range
+
+The tests change and reset `pgraft.max_request_bytes` and
+`pgraft.quota_backend_bytes` with `ALTER SYSTEM`, and add and remove a
+learner, so do not run them against a server that is in use.
 
 ```bash
 test/single-node.sh

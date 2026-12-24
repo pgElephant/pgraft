@@ -1,0 +1,260 @@
+--
+-- Membership functions on a single-node cluster: the arguments they refuse,
+-- repeated and pointless calls, and a learner that never answers, which must
+-- not get in the way of commits.
+--
+-- wait_members() waits until every source lists exactly that many members;
+-- the worker refreshes them about twice a second.
+CREATE FUNCTION pg_temp.wait_members(expected int) RETURNS boolean
+LANGUAGE plpgsql AS $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        IF (SELECT count(*) FROM pgraft.get_nodes()) = expected
+           AND (SELECT num_nodes FROM pgraft.get_cluster_status()) = expected
+           AND (SELECT count(*) FROM pgraft.member_list) = expected
+           AND (SELECT count(*) FROM pgraft.peer_stats) = expected - 1 THEN
+            RETURN true;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RETURN false;
+END
+$$;
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.is_leader();
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT pgraft.is_leader() THEN
+        RAISE EXCEPTION 'the node did not become leader';
+    END IF;
+END
+$$;
+SELECT pg_temp.wait_members(1) AS one_member;
+ one_member 
+------------
+ t
+(1 row)
+
+SELECT node_id AS self, address, port FROM pgraft.get_nodes() \gset
+SELECT coalesce(max(command_id), 0) AS cmd0 FROM pgraft.command_status \gset
+-- Arguments out of range.
+SELECT pgraft.add_learner(0, '127.0.0.1', 7001);
+ERROR:  pgraft: invalid node_id 0, must be at least 1
+SELECT pgraft.add_learner(-1, '127.0.0.1', 7001);
+ERROR:  pgraft: invalid node_id -1, must be at least 1
+SELECT pgraft.add_node(-1, '127.0.0.1', 7001);
+ERROR:  pgraft: invalid node_id -1, must be at least 1
+SELECT pgraft.remove_node(-1);
+ERROR:  pgraft: invalid node_id -1, must be at least 1
+SELECT pgraft.promote_learner(-1);
+ERROR:  pgraft: invalid node_id -1, must be at least 1
+SELECT pgraft.add_node(9001, '', 7001);
+ERROR:  pgraft: address cannot be empty
+SELECT pgraft.add_learner(9001, '', 7001);
+ERROR:  pgraft: address cannot be empty
+SELECT pgraft.add_node(9001, repeat('a', 256), 7001);
+ERROR:  pgraft: address is too long
+SELECT pgraft.add_node(9001, '127.0.0.1', -1);
+ERROR:  pgraft: invalid port -1, must be between 1024 and 65535
+SELECT pgraft.add_node(9001, '127.0.0.1', 0);
+ERROR:  pgraft: invalid port 0, must be between 1024 and 65535
+SELECT pgraft.add_node(9001, '127.0.0.1', 1023);
+ERROR:  pgraft: invalid port 1023, must be between 1024 and 65535
+SELECT pgraft.add_node(9001, '127.0.0.1', 65536);
+ERROR:  pgraft: invalid port 65536, must be between 1024 and 65535
+SELECT pgraft.add_learner(9001, '127.0.0.1', 1023);
+ERROR:  pgraft: invalid port 1023, must be between 1024 and 65535
+SELECT pgraft.add_learner(9001, '127.0.0.1', 65536);
+ERROR:  pgraft: invalid port 65536, must be between 1024 and 65535
+-- None of these reached the worker.
+SELECT count(*) AS commands FROM pgraft.command_status WHERE command_id > :cmd0;
+ commands 
+----------
+        0
+(1 row)
+
+-- Nobody else can lead, and naming the leader changes nothing.
+SELECT pgraft.transfer_leadership();
+ERROR:  pgraft: cannot transfer leadership: no voting follower is reachable
+SELECT pgraft.transfer_leadership(9001);
+ERROR:  pgraft: cannot transfer leadership: node 9001 is not a voting member
+SELECT pgraft.transfer_leadership(:self) = :self AS self, pgraft.is_leader() AS still_leader;
+ self | still_leader 
+------+--------------
+ t    | t
+(1 row)
+
+-- Repeating a change that is already in effect succeeds; asking for the
+-- other role does not.
+SELECT pgraft.add_node(:self, :'address', :port) AS add_self;
+ add_self 
+----------
+ t
+(1 row)
+
+SELECT pg_temp.wait_members(1) AS one_member;
+ one_member 
+------------
+ t
+(1 row)
+
+SELECT pgraft.promote_learner(:self) AS promote_self;
+ promote_self 
+--------------
+ t
+(1 row)
+
+-- The warning names the ID of this node.
+SET client_min_messages = error;
+SELECT pgraft.add_learner(:self, :'address', :port) AS demote_self;
+ demote_self 
+-------------
+ f
+(1 row)
+
+RESET client_min_messages;
+SELECT pgraft.remove_node(9001) AS remove_missing;
+ remove_missing 
+----------------
+ t
+(1 row)
+
+SELECT pgraft.promote_learner(9001) AS promote_missing;
+WARNING:  pgraft: Node 9001 is not a member of the cluster
+HINT:  See the server log for the reason.
+ promote_missing 
+-----------------
+ f
+(1 row)
+
+-- A learner at an address where nothing answers.
+SELECT pgraft.add_learner(9001, '127.0.0.1', 1024) AS add_learner;
+ add_learner 
+-------------
+ t
+(1 row)
+
+SELECT pg_temp.wait_members(2) AS two_members;
+ two_members 
+-------------
+ t
+(1 row)
+
+SELECT pgraft.add_learner(9001, '127.0.0.1', 1024) AS again;
+ again 
+-------
+ t
+(1 row)
+
+SELECT pg_temp.wait_members(2) AS two_members;
+ two_members 
+-------------
+ t
+(1 row)
+
+SELECT node_id = :self AS self, role, is_leader, match_index IS NOT NULL AS tracked
+  FROM pgraft.get_nodes()
+ ORDER BY 1;
+ self |  role   | is_leader | tracked 
+------+---------+-----------+---------
+ f    | learner | f         | t
+ t    | voter   | t         | t
+(2 rows)
+
+SELECT m."memberID" = :'self' AS self, m."status", m."isLearner",
+       l."isLearner" AS legacy, d."IsLearner" AS details, d."IsLeader"
+  FROM pgraft.member_list m
+  JOIN pgraft.member_list_legacy l USING ("memberID")
+  JOIN pgraft.member_details d ON d."ID" = m."memberID"
+ ORDER BY 1;
+ self |   status    | isLearner | legacy | details | IsLeader 
+------+-------------+-----------+--------+---------+----------
+ f    | unavailable | true      | true   | true    | false
+ t    | leader      | false     | false  | false   | true
+(2 rows)
+
+SELECT node_id, active, is_learner, last_contact_ms, lag_entries > 0 AS behind
+  FROM pgraft.peer_stats;
+ node_id | active | is_learner | last_contact_ms | behind 
+---------+--------+------------+-----------------+--------
+    9001 | f      | t          |                 | t
+(1 row)
+
+SELECT i."memberCount", o.num_nodes
+  FROM pgraft.cluster_info i, pgraft.cluster_overview o;
+ memberCount | num_nodes 
+-------------+-----------
+ 2           |         2
+(1 row)
+
+-- It does not count for a commit, cannot lead, and is not made a voter.
+SELECT pgraft.kv_put('regress_member', 'v') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_delete('regress_member') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+SELECT pgraft.transfer_leadership();
+ERROR:  pgraft: cannot transfer leadership: no voting follower is reachable
+SELECT pgraft.transfer_leadership(9001);
+ERROR:  pgraft: cannot transfer leadership: node 9001 is not a voting member
+SELECT pgraft.add_node(9001, '127.0.0.1', 1024) AS add_node;
+WARNING:  pgraft: Node 9001 is a learner; promote it with pgraft.promote_learner()
+HINT:  See the server log for the reason.
+ add_node 
+----------
+ f
+(1 row)
+
+SELECT pgraft.promote_learner(9001) AS promote;
+WARNING:  pgraft: Node 9001 has not caught up with the leader and was not promoted
+HINT:  See the server log for the reason.
+ promote 
+---------
+ f
+(1 row)
+
+SELECT pgraft.remove_node(9001) AS removed;
+ removed 
+---------
+ t
+(1 row)
+
+SELECT pg_temp.wait_members(1) AS one_member;
+ one_member 
+------------
+ t
+(1 row)
+
+-- The outcome of each command can be looked up afterwards.
+SELECT command_type, status, client_id IS NOT NULL AS has_client_id, error_message
+  FROM pgraft.command_status
+ WHERE command_id > :cmd0 AND node_id = 9001
+   AND command_type <> 'transfer_leadership'
+ ORDER BY command_id;
+  command_type   | status  | has_client_id |                          error_message                           
+-----------------+---------+---------------+------------------------------------------------------------------
+ remove_node     | applied | t             | 
+ promote_learner | failed  | t             | Node 9001 is not a member of the cluster
+ add_learner     | applied | t             | 
+ add_learner     | applied | t             | 
+ add_node        | failed  | t             | Node 9001 is a learner; promote it with pgraft.promote_learner()
+ promote_learner | failed  | t             | Node 9001 has not caught up with the leader and was not promoted
+ remove_node     | applied | t             | 
+(7 rows)
+
+SELECT pgraft.is_leader() AS leader, "health" FROM pgraft.endpoint_health;
+ leader | health 
+--------+--------
+ t      | true
+(1 row)
+
+DROP FUNCTION pg_temp.wait_members(int);
