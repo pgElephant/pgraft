@@ -107,6 +107,7 @@ extern char	   *pgraft_guc_client_api_key_file;
 extern char	   *pgraft_guc_client_api_trusted_ca_file;
 extern bool		pgraft_guc_client_api_cert_auth;
 extern char	   *pgraft_guc_client_api_password_file;
+extern char	   *pgraft_guc_client_api_access_file;
 extern int		pgraft_guc_client_api_max_connections;
 extern int		pgraft_guc_client_api_request_timeout;
 

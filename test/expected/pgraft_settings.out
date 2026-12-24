@@ -166,6 +166,7 @@ SELECT name || ': ' || vartype || ', default ' || quote_literal(boot_val)
  ORDER BY name;
                                     setting                                     
 --------------------------------------------------------------------------------
+ pgraft.client_api_access_file: string, default ''
  pgraft.client_api_cert_auth: bool, default 'off'
  pgraft.client_api_cert_file: string, default ''
  pgraft.client_api_key_file: string, default ''

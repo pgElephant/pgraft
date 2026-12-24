@@ -57,7 +57,7 @@ const (
 
 var (
 	errLeaseNotLeader   = errors.New("this node is not the leader")
-	errLeaseUnconfirmed = errors.New("the keepalive was not confirmed in time")
+	errLeaseUnconfirmed = errors.New("no majority confirmed the leader in time")
 )
 
 // leaseInfo describes a lease as the store has it.
@@ -248,6 +248,36 @@ func (ls *lessor) keepAlive(ctx context.Context, id int64) (ttl int64, err error
 		wake := ls.wake
 		ls.mu.Unlock()
 
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return 0, fmt.Errorf("%w: %v", errLeaseUnconfirmed, ctx.Err())
+		}
+	}
+}
+
+// confirmedRemaining is remaining for a client.  A lease that was granted
+// before the call is found, though this node may have yet to apply the grant
+// when the call comes in.
+func (ls *lessor) confirmedRemaining(ctx context.Context, id int64) (int64, error) {
+	term := ls.leading()
+	if term == 0 {
+		return 0, errLeaseNotLeader
+	}
+	err := ls.confirm(ctx)
+	if ls.leading() != term {
+		return 0, errLeaseNotLeader
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", errLeaseUnconfirmed, err)
+	}
+	for {
+		ls.mu.Lock()
+		changing, wake := ls.changing, ls.wake
+		ls.mu.Unlock()
+		if !changing {
+			return ls.remaining(id)
+		}
 		select {
 		case <-wake:
 		case <-ctx.Done():

@@ -13,6 +13,22 @@ maintained on the `V2_STABLE` branch.
 
 ### Added
 
+- The JSON API of etcd v3 on the client port, for Patroni and other
+  programs that use etcd's gRPC gateway: ranges, puts, deletes and
+  transactions, leases, watches, the member list, the status and
+  authentication, under `/v3`, `/v3beta` and `/v3alpha`. Any member
+  accepts every request; a follower passes writes and keepalives on to the
+  leader over the peer connections, and answers once the write is applied
+  to its own store. Reads are linearizable unless the client asks for a
+  serializable one. A write whose outcome is not known is answered with
+  etcd's timeout error. After a start a member serves the store only once
+  it has caught up with the cluster, and `GET /health` answers 503 until then.
+  `pgraft.client_api_access_file` limits clients to reading, or to the keys
+  with a prefix, and to the leases granted under it. The leader refuses
+  writes from this port while a member that takes part in the cluster has
+  not announced that it can apply them. Keys and values may be any bytes; the SQL functions show
+  those that are not text as `\x` and hexadecimal digits. etcd's native
+  gRPC protocol, and with it `etcdctl`, is not supported (#94).
 - Leases on the key/value store. `pgraft.lease_grant(ttl)` grants one,
   `pgraft.lease_keepalive(lease_id)` starts its time to live again and
   `pgraft.lease_revoke(lease_id)` ends it. `pgraft.kv_put(key, value,

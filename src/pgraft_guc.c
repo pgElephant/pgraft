@@ -61,6 +61,7 @@ char	   *pgraft_guc_client_api_key_file = "";
 char	   *pgraft_guc_client_api_trusted_ca_file = "";
 bool		pgraft_guc_client_api_cert_auth = false;
 char	   *pgraft_guc_client_api_password_file = "";
+char	   *pgraft_guc_client_api_access_file = "";
 int			pgraft_guc_client_api_max_connections = 200;
 int			pgraft_guc_client_api_request_timeout = 10000;
 
@@ -523,6 +524,17 @@ pgraft_register_guc_variables(void)
 							   "Path to the file with the names and passwords of clients",
 							   "Lines of the form name:password; the file must not be accessible to others.",
 							   &pgraft_guc_client_api_password_file,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
+
+	DefineCustomStringVariable("pgraft.client_api_access_file",
+							   "Path to the file with limits on what clients may do",
+							   "Lines of the form name:read or name:full, with :prefix after it to allow only keys that start with the prefix.",
+							   &pgraft_guc_client_api_access_file,
 							   "",
 							   PGC_POSTMASTER,
 							   0,

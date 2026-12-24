@@ -385,6 +385,52 @@ func TestKeepAliveWaitsForTheStore(t *testing.T) {
 }
 
 // Removing a lease by its grant leaves a later one with the same ID alone.
+// A question about a lease whose grant is committed, but not applied yet.
+func TestRemainingTimeWaitsForTheGrant(t *testing.T) {
+	r := newLeaseRig(t)
+	r.leads(3, 0)
+	ask := func() (int64, error) {
+		ctx, cancel := brieflyExpired()
+		defer cancel()
+		return r.confirmedRemaining(ctx, 7)
+	}
+	if left, err := ask(); left != -1 || err != nil {
+		t.Errorf("no such lease: %d, %v", left, err)
+	}
+
+	// The read the answer waits for has the grant applied, first in the
+	// store and a moment later here.
+	r.confirmWith(func(context.Context) error {
+		r.beginChange()
+		time.AfterFunc(5*time.Millisecond, func() {
+			r.granted(leaseInfo{id: 7, ttl: 10, grantIndex: 100})
+			r.endChange()
+		})
+		return nil
+	})
+	if left, err := ask(); left != 10 || err != nil {
+		t.Errorf("a lease granted before the question: %d, %v", left, err)
+	}
+
+	r.confirmWith(func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if _, err := ask(); !errors.Is(err, errLeaseUnconfirmed) {
+		t.Errorf("without a majority: %v", err)
+	}
+	r.confirmWith(func(context.Context) error {
+		r.leads(0, 0)
+		return errors.New("lost")
+	})
+	if _, err := ask(); !errors.Is(err, errLeaseNotLeader) {
+		t.Errorf("a node that stops leading: %v", err)
+	}
+	if _, err := ask(); !errors.Is(err, errLeaseNotLeader) {
+		t.Errorf("a node that does not lead: %v", err)
+	}
+}
+
 func TestRemovedNamesTheGrant(t *testing.T) {
 	r := newLeaseRig(t)
 	r.leads(1, 0)

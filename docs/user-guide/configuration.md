@@ -344,10 +344,16 @@ pgraft can answer HTTP requests from programs that are not PostgreSQL
 sessions. The port is off by default. It is opened by the background
 worker, once raft is up, when `pgraft.listen_client_urls` is set.
 
-At present it answers one request, `GET /health`. The answer is
+It serves the JSON API of etcd v3, with which Patroni and other programs
+can use the key/value store, its leases and watches; see
+[etcd API](etcd-api.md). `GET /health` answers
 `{"health":"true","reason":""}` with status 200 if the node knows a raft
-leader and its background worker responds, and status 503 with
-`"health":"false"` and a reason otherwise.
+leader, has caught up with the cluster since it was started, and its
+background worker responds, and status 503 with `"health":"false"` and a
+reason otherwise.
+
+Set it on every member: a write that reaches a follower is passed on to the
+leader over the peer connections, so clients may use any of them.
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
@@ -358,6 +364,7 @@ leader and its background worker responds, and status 503 with
 | `pgraft.client_api_trusted_ca_file` | string | empty | postmaster |
 | `pgraft.client_api_cert_auth` | boolean | `off` | postmaster |
 | `pgraft.client_api_password_file` | string | empty | postmaster |
+| `pgraft.client_api_access_file` | string | empty | postmaster |
 | `pgraft.client_api_max_connections` | integer | `200` (1 to 10000) | postmaster |
 | `pgraft.client_api_request_timeout` | integer (ms) | `10000` (100 to 3600000) | postmaster |
 
@@ -390,13 +397,21 @@ leader and its background worker responds, and status 503 with
 `pgraft.client_api_password_file`
 :   File with the names and passwords of clients; see below.
 
+`pgraft.client_api_access_file`
+:   File that limits what single clients may do; see
+    [below](#limiting-what-a-client-may-do).
+
 `pgraft.client_api_max_connections`
 :   Most connections open at a time, over all listen URLs. A connection
-    beyond that is closed at once.
+    beyond that is closed at once. Connections on which no client has
+    authenticated yet can take at most three quarters of them, and are
+    closed after ten seconds without a request. Every watch, and every lease that a
+    client keeps alive over an open stream, takes one.
 
 `pgraft.client_api_request_timeout`
 :   Longest time a request may take. The request header, the request body
-    and the answer each have to be transferred within this time as well.
+    and the answer each have to be transferred within this time as well. A
+    watch lasts until the client closes it.
 
 The names with `client_api` belong to this port only.
 `pgraft.client_cert_file`, `pgraft.client_key_file`,
@@ -416,7 +431,10 @@ valid certificate, and all listen URLs must be `https://`. With
 `pgraft.client_api_password_file` alone, every client must send a valid
 user name and password, or a token. With both, a client needs one of the
 two: a certificate, **or** a password or token. Every authenticated
-client may do the same.
+client may read and write the whole store, unless
+[`pgraft.client_api_access_file`](#limiting-what-a-client-may-do) limits
+it. The name of a client with a certificate is the certificate's common
+name. The grants on the SQL functions do not apply to this port.
 
 The password file has one user on each line, as `name:password`. The
 password is everything after the first colon. Empty lines and lines that
@@ -449,6 +467,49 @@ when a password file is set.
 Requests that a browser sends for a web page, which carry an `Origin`
 header, are refused.
 
+### Limiting What a Client May Do
+
+`pgraft.client_api_access_file` names a file with a line for each client
+that is not to have the whole store:
+
+```
+# name:access[:prefix]
+monitoring:read
+patroni:full:/service/
+*:read:public/
+```
+
+The access is `read` or `full`. A prefix has at most 255 bytes, and the file
+at most 1 MB. With a prefix, the client may use only keys
+that start with it: a range, a comparison, a delete or a watch that could
+touch any other key is refused as a whole, with
+`etcdserver: permission denied` (status 403). The prefix is everything
+after the second colon. `*` stands for every client without a line of its
+own. A client that is not listed, when there is no line for `*`, has no
+limit.
+
+- A client with `read` may not put or delete, also not in a branch of a
+  transaction that is not carried out, and may not grant, revoke or keep
+  alive a lease.
+- A lease granted to a client with a prefix belongs to that prefix. A client
+  with a prefix may use, that is attach keys to, keep alive, revoke, ask
+  about and list, only leases that belong to its own prefix or to a longer
+  one that starts with it. Clients with the same prefix can share a lease.
+  Leases granted to a client without a prefix, or with SQL, belong to no
+  prefix and cannot be used by a client that has one.
+- Clients without a prefix, and SQL, may use every lease. If one of them, or
+  a client with a shorter prefix, has attached a key outside the prefix of a
+  client, that client can still keep the lease alive, but not attach keys to
+  it, revoke it or see its keys.
+- A client with a prefix can see the members, and the size and revision of
+  the store.
+
+The file needs a password file or client certificates, must be private in
+the same way as the password file, and is read when the server starts. A
+name that is not in the password file is an error, unless clients may have
+a certificate. The limits are applied by the member that has the client's
+connection, so use the same file on every member.
+
 ### When the Port Cannot Be Opened
 
 Settings that cannot take effect stop raft from starting; see
@@ -459,7 +520,7 @@ the cluster, the server log has a warning that starts with
 five seconds. The warning is repeated about once a minute.
 
 The files are read when the worker starts. Restart the server to load a
-renewed certificate or a changed password file.
+renewed certificate or a changed password or access file.
 
 Example:
 
@@ -649,9 +710,10 @@ fails to start, with a message in the server log, if:
   `https://` URL, `pgraft.client_api_cert_auth` is on without
   `pgraft.client_api_trusted_ca_file` or the other way round, it is on
   with an `http://` URL and no password file,
-  `pgraft.advertise_client_urls` has a wildcard address, or a file cannot
-  be read, is not valid or, for the password file, is accessible to
-  others;
+  `pgraft.client_api_access_file` is set while clients are not
+  authenticated, `pgraft.advertise_client_urls` has a wildcard address, or
+  a file cannot be read, is not valid or, for the password and access
+  files, is accessible to others;
 - `pgraft.force_new_cluster` is on and another member still answers at
   its peer address, or this node has no raft state to recover from;
 - the address in `pgraft.listen_peer_urls` cannot be listened on, for

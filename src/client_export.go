@@ -19,6 +19,24 @@ import (
 // Kinds of request, for the files that do not import "C".
 const (
 	workerReqHealth = C.PGRAFT_CLIENT_REQ_HEALTH
+	workerReqRange  = C.PGRAFT_CLIENT_REQ_RANGE
+	workerReqStatus = C.PGRAFT_CLIENT_REQ_STATUS
+	workerReqCheck  = C.PGRAFT_CLIENT_REQ_CHECK
+	workerReqEvents = C.PGRAFT_CLIENT_REQ_EVENTS
+	workerReqLease  = C.PGRAFT_CLIENT_REQ_LEASE
+	workerReqLeases = C.PGRAFT_CLIENT_REQ_LEASES
+)
+
+// Outcomes of a request, for the same files.
+const (
+	workerOK          = C.PGRAFT_CLIENT_OK
+	workerCompacted   = C.PGRAFT_CLIENT_COMPACTED
+	workerFuture      = C.PGRAFT_CLIENT_FUTURE
+	workerNoSpace     = C.PGRAFT_CLIENT_NO_SPACE
+	workerNoAnswer    = C.PGRAFT_CLIENT_NO_ANSWER
+	workerNoLease     = C.PGRAFT_CLIENT_NO_LEASE
+	workerLeaseExists = C.PGRAFT_CLIENT_LEASE_EXISTS
+	workerDenied      = C.PGRAFT_CLIENT_DENIED
 )
 
 // Results of pgraft_go_client_start.
@@ -34,9 +52,11 @@ var (
 	runningClientPort *clientServer
 )
 
-// pgraft_go_client_start opens the client port, once raft runs.  It returns 0
-// and the descriptor that is readable while requests wait, 1 if no client
-// port is configured, or -1 and the reason; the worker then tries again.
+// pgraft_go_client_start opens the client port, once raft runs.  It returns
+// 0, 1 if no client port is configured, or -1 and the reason; the worker then
+// tries again.  wakeFD is set to the descriptor that is readable while
+// requests wait, also without a port: other members may forward writes to this
+// node.
 //
 //export pgraft_go_client_start
 func pgraft_go_client_start(wakeFD *C.int, reason *C.char, reasonSize C.ulong) (rc C.int) {
@@ -56,25 +76,40 @@ func pgraft_go_client_start(wakeFD *C.int, reason *C.char, reasonSize C.ulong) (
 
 	clientMutex.Lock()
 	defer clientMutex.Unlock()
+	if clientQueue.pipe == nil {
+		pipe, err := newWakePipe()
+		if err != nil {
+			return fail(err.Error())
+		}
+		clientQueue.attach(pipe)
+	}
+	*wakeFD = C.int(clientQueue.pipe.r)
 	if clientConfigured == nil {
 		return clientNotConfigured
 	}
 	if runningClientPort == nil {
-		if clientQueue.pipe == nil {
-			pipe, err := newWakePipe()
-			if err != nil {
-				return fail(err.Error())
-			}
-			clientQueue.attach(pipe)
-		}
 		s := newClientServer(clientConfigured, clientQueue, currentLeader, clientMaxBody)
 		if err := s.start(); err != nil {
 			return fail(err.Error())
 		}
 		runningClientPort = s
+		go s.hub.run(s)
+		go s.catchUp()
 	}
-	*wakeFD = C.int(clientQueue.pipe.r)
 	return clientStarted
+}
+
+// pgraft_go_client_wake is called with 0 when the worker has been woken by the
+// descriptor, before it applies entries and takes requests, and with 1 to be
+// woken again at once because it has left some.
+//
+//export pgraft_go_client_wake
+func pgraft_go_client_wake(again C.int) {
+	if again != 0 {
+		clientQueue.wake()
+	} else {
+		clientQueue.awake()
+	}
 }
 
 // pgraft_go_client_next takes the next request the worker can serve, given
@@ -105,6 +140,25 @@ func pgraft_go_client_complete(id C.ulonglong, status C.int, data *C.char, dataL
 		return
 	}
 	clientQueue.complete(uint64(id), answer, nil)
+}
+
+// pgraft_go_client_awaits returns 1 if a client of this node waits for the
+// outcome of the raft entry with this client ID.
+//
+//export pgraft_go_client_awaits
+func pgraft_go_client_awaits(clientID *C.char) C.int {
+	if clientWriter.awaits(C.GoString(clientID)) {
+		return 1
+	}
+	return 0
+}
+
+// pgraft_go_client_outcome delivers what such an entry did, once it has been
+// applied.  The data is copied.
+//
+//export pgraft_go_client_outcome
+func pgraft_go_client_outcome(clientID *C.char, status C.int, data *C.char, dataLen C.ulong) {
+	clientWriter.applied(C.GoString(clientID), int(status), C.GoBytes(unsafe.Pointer(data), C.int(dataLen)))
 }
 
 // stopClientPort closes the client port for good.

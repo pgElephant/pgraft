@@ -9,6 +9,8 @@
 #include <json-c/json.h>
 #include <stdlib.h>
 #include <string.h>
+#include "common/base64.h"
+#include "mb/pg_wchar.h"
 #include "utils/timestamp.h"
 
 #include "../include/pgraft_core.h"
@@ -534,6 +536,14 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
  * A range may also have "limit", "keys_only" and "count_only".
  *
  * The raft entry adds "type": "kv_txn", "timestamp" and "client_id".
+ *
+ * Entries proposed for clients of the etcd API are built in the Go layer
+ * (src/client_etcd.go) and may have more: a key, value or range end that is
+ * not valid text is in base64 in a member named "key_b64", "value_b64" or
+ * "range_end_b64" instead; a compare may cover a range; a put or a delete may
+ * have "prev_kv"; and an operation may be {"op": "txn", "compare": [...],
+ * "success": [...], "failure": [...]}.  None of that is taken from a
+ * client's document.
  */
 static const char *const kv_txn_targets[] = {
 	NULL, "value", "version", "create_revision", "mod_revision", "lease"
@@ -606,6 +616,54 @@ kv_txn_string_member(json_object *obj, const char *field)
 	return pstrdup(json_object_get_string(val));
 }
 
+/*
+ * The string member "field" of obj, or in a raft entry the bytes of its
+ * base64 form, as a palloc'd copy with a NUL after it.  NULL if there is
+ * neither, or it is not valid.
+ */
+static char *
+kv_txn_bytes_member(json_object *obj, const char *field, bool is_entry,
+					size_t *len)
+{
+	json_object *val;
+	char	   *copy;
+
+	*len = 0;
+	if (json_object_object_get_ex(obj, field, &val))
+	{
+		if (!json_object_is_type(val, json_type_string))
+			return NULL;
+		*len = (size_t) json_object_get_string_len(val);
+		copy = palloc_extended(*len + 1, MCXT_ALLOC_HUGE);
+		memcpy(copy, json_object_get_string(val), *len);
+		copy[*len] = '\0';
+		return copy;
+	}
+
+	if (is_entry)
+	{
+		char		b64_field[32];
+		int			src_len;
+		int			n;
+
+		snprintf(b64_field, sizeof(b64_field), "%s_b64", field);
+		if (!json_object_object_get_ex(obj, b64_field, &val) ||
+			!json_object_is_type(val, json_type_string))
+			return NULL;
+		src_len = json_object_get_string_len(val);
+		copy = palloc_extended((Size) pg_b64_dec_len(src_len) + 1, MCXT_ALLOC_HUGE);
+		/* The type of the destination differs between PostgreSQL versions. */
+		n = pg_b64_decode(json_object_get_string(val), src_len, (void *) copy,
+						  pg_b64_dec_len(src_len));
+		if (n < 0)
+			return NULL;
+		*len = (size_t) n;
+		copy[n] = '\0';
+		return copy;
+	}
+	return NULL;
+}
+
 /* The array member "field" of root; false if it is there but not an array. */
 static bool
 kv_txn_array_member(json_object *root, const char *field, json_object **arr,
@@ -645,7 +703,7 @@ kv_txn_bool_member(json_object *obj, const char *field, bool *result)
  */
 static char *
 kv_txn_parse_span(json_object *obj, const char *branch, int elem,
-				  pgraft_kv_txn_op_t *op)
+				  bool is_entry, pgraft_kv_txn_op_t *op)
 {
 	static const char *const span_members[] = {"range_end", "prefix", "from_key"};
 	static const char *const read_members[] = {"limit", "keys_only", "count_only"};
@@ -674,7 +732,8 @@ kv_txn_parse_span(json_object *obj, const char *branch, int elem,
 		return psprintf("\"%s\" element %d: \"prefix\", \"from_key\", \"keys_only\" and \"count_only\" must be true or false",
 						branch, elem);
 
-	has_end = json_object_object_get_ex(obj, "range_end", NULL);
+	has_end = json_object_object_get_ex(obj, "range_end", NULL) ||
+		(is_entry && json_object_object_get_ex(obj, "range_end_b64", NULL));
 	if (has_end + prefix + from_key > 1)
 		return psprintf("\"%s\" element %d has more than one of \"range_end\", \"prefix\" and \"from_key\"",
 						branch, elem);
@@ -682,8 +741,9 @@ kv_txn_parse_span(json_object *obj, const char *branch, int elem,
 	if (has_end)
 	{
 		/* Empty is refused: it could mean one key or every key from here. */
-		op->range_end = kv_txn_string_member(obj, "range_end");
-		if (op->range_end == NULL || op->range_end[0] == '\0')
+		op->range_end = kv_txn_bytes_member(obj, "range_end", is_entry,
+											&op->range_end_len);
+		if (op->range_end == NULL || op->range_end_len == 0)
 			return psprintf("\"%s\" element %d has a \"range_end\" that is empty or not a string; use \"from_key\" for a range without an end",
 							branch, elem);
 		op->span = PGRAFT_KV_SPAN_RANGE;
@@ -704,14 +764,22 @@ kv_txn_parse_span(json_object *obj, const char *branch, int elem,
 	return NULL;
 }
 
+static char *kv_txn_parse_body(json_object *root, bool is_entry,
+							   pgraft_kv_txn_t *txn);
+
 /* Parse one branch.  Returns NULL, or a palloc'd description of the error. */
 static char *
-kv_txn_parse_ops(json_object *arr, int n, const char *branch,
+kv_txn_parse_ops(json_object *arr, int n, const char *branch, bool is_entry,
 				 pgraft_kv_txn_op_t *ops)
 {
-	static const char *const allowed[] = {
+	static const char *const client_allowed[] = {
 		"op", "key", "value", "range_end", "prefix", "from_key",
 		"limit", "keys_only", "count_only", "lease", NULL
+	};
+	static const char *const entry_allowed[] = {
+		"op", "key", "value", "range_end", "prefix", "from_key",
+		"limit", "keys_only", "count_only", "lease",
+		"key_b64", "value_b64", "range_end_b64", "prev_kv", NULL
 	};
 	int			i;
 
@@ -725,12 +793,21 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 
 		if (obj == NULL || !json_object_is_type(obj, json_type_object))
 			return psprintf("\"%s\" element %d is not an object", branch, i + 1);
-		unknown = kv_txn_unknown_member(obj, allowed);
+		opname = kv_txn_string_member(obj, "op");
+		if (is_entry && opname != NULL && strcmp(opname, "txn") == 0)
+		{
+			ops[i].type = PGRAFT_KV_TXN;
+			ops[i].txn = palloc0(sizeof(pgraft_kv_txn_t));
+			err = kv_txn_parse_body(obj, is_entry, ops[i].txn);
+			if (err != NULL)
+				return err;
+			continue;
+		}
+
+		unknown = kv_txn_unknown_member(obj, is_entry ? entry_allowed : client_allowed);
 		if (unknown != NULL)
 			return psprintf("\"%s\" element %d has an unknown member \"%s\"",
 							branch, i + 1, unknown);
-
-		opname = kv_txn_string_member(obj, "op");
 		if (opname == NULL)
 			return psprintf("\"%s\" element %d has no \"op\"", branch, i + 1);
 		if (strcmp(opname, "put") == 0)
@@ -743,18 +820,21 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 			return psprintf("\"%s\" element %d has an unknown \"op\" \"%s\"; it is \"put\", \"delete\" or \"range\"",
 							branch, i + 1, opname);
 
-		ops[i].key = kv_txn_string_member(obj, "key");
+		ops[i].key = kv_txn_bytes_member(obj, "key", is_entry, &ops[i].key_len);
 		if (ops[i].key == NULL)
 			return psprintf("\"%s\" element %d has no \"key\", or one that is not a string",
 							branch, i + 1);
 
-		ops[i].value = kv_txn_string_member(obj, "value");
+		ops[i].value = kv_txn_bytes_member(obj, "value", is_entry, &ops[i].value_len);
 		if (ops[i].type == PGRAFT_KV_PUT && ops[i].value == NULL)
 			return psprintf("\"%s\" element %d is a put with no \"value\", or one that is not a string",
 							branch, i + 1);
 		if (ops[i].type != PGRAFT_KV_PUT &&
 			json_object_object_get_ex(obj, "value", NULL))
 			return psprintf("\"%s\" element %d has a \"value\", which only a put takes",
+							branch, i + 1);
+		if (!kv_txn_bool_member(obj, "prev_kv", &ops[i].want_prev))
+			return psprintf("\"%s\" element %d has a \"prev_kv\" that is not true or false",
 							branch, i + 1);
 
 		if (json_object_object_get_ex(obj, "lease", &lease))
@@ -769,7 +849,7 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 			ops[i].lease_id = json_object_get_int64(lease);
 		}
 
-		err = kv_txn_parse_span(obj, branch, i + 1, &ops[i]);
+		err = kv_txn_parse_span(obj, branch, i + 1, is_entry, &ops[i]);
 		if (err != NULL)
 			return err;
 	}
@@ -778,9 +858,14 @@ kv_txn_parse_ops(json_object *arr, int n, const char *branch,
 
 /* Parse the compares.  Returns NULL, or a palloc'd description of the error. */
 static char *
-kv_txn_parse_compares(json_object *arr, int n, pgraft_kv_compare_t *compares)
+kv_txn_parse_compares(json_object *arr, int n, bool is_entry,
+					  pgraft_kv_compare_t *compares)
 {
-	static const char *const allowed[] = {"key", "target", "cmp", "value", NULL};
+	static const char *const client_allowed[] = {"key", "target", "cmp", "value", NULL};
+	static const char *const entry_allowed[] = {
+		"key", "target", "cmp", "value", "key_b64", "value_b64",
+		"range_end", "range_end_b64", "from_key", NULL
+	};
 	int			i;
 
 	for (i = 0; i < n; i++)
@@ -789,15 +874,17 @@ kv_txn_parse_compares(json_object *arr, int n, pgraft_kv_compare_t *compares)
 		json_object *val;
 		const char *unknown;
 		char	   *name;
+		bool		from_key;
 
 		if (obj == NULL || !json_object_is_type(obj, json_type_object))
 			return psprintf("\"compare\" element %d is not an object", i + 1);
-		unknown = kv_txn_unknown_member(obj, allowed);
+		unknown = kv_txn_unknown_member(obj, is_entry ? entry_allowed : client_allowed);
 		if (unknown != NULL)
 			return psprintf("\"compare\" element %d has an unknown member \"%s\"",
 							i + 1, unknown);
 
-		compares[i].key = kv_txn_string_member(obj, "key");
+		compares[i].key = kv_txn_bytes_member(obj, "key", is_entry,
+											  &compares[i].key_len);
 		if (compares[i].key == NULL)
 			return psprintf("\"compare\" element %d has no \"key\", or one that is not a string",
 							i + 1);
@@ -814,15 +901,26 @@ kv_txn_parse_compares(json_object *arr, int n, pgraft_kv_compare_t *compares)
 			return psprintf("\"compare\" element %d needs a \"cmp\": \"=\", \"!=\", \"<\" or \">\"",
 							i + 1);
 
+		/* Only a raft entry has these; they were refused above otherwise. */
+		compares[i].range_end = kv_txn_bytes_member(obj, "range_end", is_entry,
+													&compares[i].range_end_len);
+		if (!kv_txn_bool_member(obj, "from_key", &from_key))
+			return psprintf("\"compare\" element %d has a \"from_key\" that is not true or false",
+							i + 1);
+		if (from_key)
+			compares[i].span = PGRAFT_KV_SPAN_FROM_KEY;
+		else if (compares[i].range_end != NULL)
+			compares[i].span = PGRAFT_KV_SPAN_RANGE;
+
+		if (compares[i].target == PGRAFT_KV_TARGET_VALUE &&
+			(compares[i].value = kv_txn_bytes_member(obj, "value", is_entry,
+													 &compares[i].value_len)) != NULL)
+			continue;
 		if (!json_object_object_get_ex(obj, "value", &val) || val == NULL)
 			return psprintf("\"compare\" element %d has no \"value\"", i + 1);
 		if (compares[i].target == PGRAFT_KV_TARGET_VALUE)
-		{
-			if (!json_object_is_type(val, json_type_string))
-				return psprintf("\"compare\" element %d compares a value, so its \"value\" must be a string",
-								i + 1);
-			compares[i].value = pstrdup(json_object_get_string(val));
-		}
+			return psprintf("\"compare\" element %d compares a value, so its \"value\" must be a string",
+							i + 1);
 		else
 		{
 			if (!json_object_is_type(val, json_type_int))
@@ -832,6 +930,35 @@ kv_txn_parse_compares(json_object *arr, int n, pgraft_kv_compare_t *compares)
 		}
 	}
 	return NULL;
+}
+
+/*
+ * Parse the compares and the two branches of a transaction.  Returns NULL, or
+ * a palloc'd description of the error.
+ */
+static char *
+kv_txn_parse_body(json_object *root, bool is_entry, pgraft_kv_txn_t *txn)
+{
+	json_object *compare;
+	json_object *success;
+	json_object *failure;
+	char	   *err;
+
+	if (!kv_txn_array_member(root, "compare", &compare, &txn->ncompares) ||
+		!kv_txn_array_member(root, "success", &success, &txn->nsuccess) ||
+		!kv_txn_array_member(root, "failure", &failure, &txn->nfailure))
+		return pstrdup("\"compare\", \"success\" and \"failure\" must be arrays");
+
+	txn->compares = palloc0(sizeof(pgraft_kv_compare_t) * Max(txn->ncompares, 1));
+	txn->success = palloc0(sizeof(pgraft_kv_txn_op_t) * Max(txn->nsuccess, 1));
+	txn->failure = palloc0(sizeof(pgraft_kv_txn_op_t) * Max(txn->nfailure, 1));
+
+	err = kv_txn_parse_compares(compare, txn->ncompares, is_entry, txn->compares);
+	if (err == NULL)
+		err = kv_txn_parse_ops(success, txn->nsuccess, "success", is_entry, txn->success);
+	if (err == NULL)
+		err = kv_txn_parse_ops(failure, txn->nfailure, "failure", is_entry, txn->failure);
+	return err;
 }
 
 /*
@@ -848,9 +975,6 @@ pgraft_json_parse_kv_txn(const char *json_data, bool is_entry,
 {
 	static const char *const allowed[] = {"compare", "success", "failure", NULL};
 	json_object *root;
-	json_object *compare;
-	json_object *success;
-	json_object *failure;
 	const char *unknown;
 	char	   *err = NULL;
 
@@ -869,22 +993,13 @@ pgraft_json_parse_kv_txn(const char *json_data, bool is_entry,
 	if (!is_entry && (unknown = kv_txn_unknown_member(root, allowed)) != NULL)
 		err = psprintf("unknown member \"%s\"; a transaction has \"compare\", \"success\" and \"failure\"",
 					   unknown);
-	else if (!kv_txn_array_member(root, "compare", &compare, &txn->ncompares) ||
-			 !kv_txn_array_member(root, "success", &success, &txn->nsuccess) ||
-			 !kv_txn_array_member(root, "failure", &failure, &txn->nfailure))
-		err = pstrdup("\"compare\", \"success\" and \"failure\" must be arrays");
 	else
-	{
-		txn->compares = palloc0(sizeof(pgraft_kv_compare_t) * Max(txn->ncompares, 1));
-		txn->success = palloc0(sizeof(pgraft_kv_txn_op_t) * Max(txn->nsuccess, 1));
-		txn->failure = palloc0(sizeof(pgraft_kv_txn_op_t) * Max(txn->nfailure, 1));
+		err = kv_txn_parse_body(root, is_entry, txn);
 
-		err = kv_txn_parse_compares(compare, txn->ncompares, txn->compares);
-		if (err == NULL)
-			err = kv_txn_parse_ops(success, txn->nsuccess, "success", txn->success);
-		if (err == NULL)
-			err = kv_txn_parse_ops(failure, txn->nfailure, "failure", txn->failure);
-	}
+	/* A nested transaction may have one written in it, which counts nothing. */
+	if (is_entry && err == NULL)
+		txn->client_prefix = kv_txn_bytes_member(root, "key_prefix", true,
+												 &txn->client_prefix_len);
 
 	json_object_put(root);
 
@@ -1070,11 +1185,19 @@ pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res)
 				const pgraft_kv_item_t *item = &resp->range.items[k];
 				json_object *kv = json_object_new_object();
 
+				/*
+				 * The worker, which runs this, does not know the encoding of
+				 * the backend's database: see pgraft_json_fit_encoding().
+				 */
 				json_object_object_add(kv, "key",
-									   json_object_new_string(item->key));
+									   json_object_new_string(pgraft_kv_bytes_to_text(item->key,
+																					  item->key_len,
+																					  PG_SQL_ASCII)));
 				if (!resp->keys_only)
 					json_object_object_add(kv, "value",
-										   json_object_new_string(item->value));
+										   json_object_new_string(pgraft_kv_bytes_to_text(item->value,
+																						  item->value_len,
+																						  PG_SQL_ASCII)));
 				json_object_object_add(kv, "create_revision",
 									   json_object_new_int64(item->create_revision));
 				json_object_object_add(kv, "mod_revision",
@@ -1093,6 +1216,63 @@ pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res)
 	json_object_object_add(root, "responses", responses);
 
 	return kv_txn_json_to_string(root, NULL);
+}
+
+/*
+ * Make that document valid in an encoding: a key or a value that is not is
+ * replaced by the form pgraft_kv_bytes_to_text() gives it.  Returns response
+ * itself if there is nothing to replace, as there is unless a client of the
+ * etcd API has stored something that is not text.
+ */
+char *
+pgraft_json_fit_encoding(char *response, int encoding)
+{
+	static const char *const members[] = {"key", "value"};
+	size_t		len = strlen(response);
+	json_object *root;
+	json_object *responses;
+	char	   *result;
+	size_t		i;
+	size_t		k;
+	int			m;
+
+	if (len <= INT_MAX &&
+		pg_encoding_verifymbstr(encoding, response, (int) len) == (int) len)
+		return response;
+
+	root = json_tokener_parse(response);
+	if (root == NULL)
+		return response;
+
+	if (json_object_object_get_ex(root, "responses", &responses))
+	{
+		for (i = 0; i < (size_t) json_object_array_length(responses); i++)
+		{
+			json_object *kvs;
+
+			if (!json_object_object_get_ex(json_object_array_get_idx(responses, i),
+										   "kvs", &kvs))
+				continue;
+			for (k = 0; k < (size_t) json_object_array_length(kvs); k++)
+			{
+				json_object *kv = json_object_array_get_idx(kvs, k);
+				json_object *val;
+
+				for (m = 0; m < 2; m++)
+				{
+					if (!json_object_object_get_ex(kv, members[m], &val))
+						continue;
+					val = json_object_new_string(pgraft_kv_bytes_to_text(json_object_get_string(val),
+																		 json_object_get_string_len(val),
+																		 encoding));
+					json_object_object_add(kv, members[m], val);
+				}
+			}
+		}
+	}
+
+	result = kv_txn_json_to_string(root, NULL);
+	return result ? result : response;
 }
 
 /*
@@ -1246,7 +1426,9 @@ json_int64_member(json_object *obj, const char *field, int64_t *result)
 /*
  * Parse a raft entry about leases, whose type member is type.  The entry that
  * expires leases is built by the leader's Go layer (see src/lease.go) as
- * {"type": "lease_expire", "term": T, "leases": [[id, grant_index], ...]}.
+ * {"type": "lease_expire", "term": T, "leases": [[id, grant_index], ...]}.  A
+ * revoke for a client of the etcd API that is limited to a prefix has that in
+ * "key_prefix" or "key_prefix_b64" (see src/client_lease.go).
  */
 int
 pgraft_json_parse_lease_entry(const char *json_data, const char *type,
@@ -1263,10 +1445,18 @@ pgraft_json_parse_lease_entry(const char *json_data, const char *type,
 		return -1;
 
 	if (strcmp(type, "lease_grant") == 0)
+	{
 		ok = json_int64_member(root, "lease_id", &entry->lease_id) &&
 			json_int64_member(root, "ttl", &entry->ttl);
+		entry->key_prefix = kv_txn_bytes_member(root, "key_prefix", true,
+												&entry->key_prefix_len);
+	}
 	else if (strcmp(type, "lease_revoke") == 0)
+	{
 		ok = json_int64_member(root, "lease_id", &entry->lease_id);
+		entry->key_prefix = kv_txn_bytes_member(root, "key_prefix", true,
+												&entry->key_prefix_len);
+	}
 	else if (json_int64_member(root, "term", &entry->term) &&
 			 json_object_object_get_ex(root, "leases", &arr) &&
 			 json_object_is_type(arr, json_type_array))
@@ -1388,7 +1578,9 @@ pgraft_json_create_key_list(const pgraft_kv_item_t *items, int64_t nitems)
 	}
 	
 	for (i = 0; i < nitems; i++) {
-		key_obj = json_object_new_string(items[i].key);
+		key_obj = json_object_new_string(pgraft_kv_bytes_to_text(items[i].key,
+																 items[i].key_len,
+																 GetDatabaseEncoding()));
 		json_object_array_add(json_array, key_obj);
 	}
 	

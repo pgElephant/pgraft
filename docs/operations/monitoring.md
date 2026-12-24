@@ -246,8 +246,8 @@ psql -f monitoring.sql >> pgraft_metrics.csv
 ## External Monitoring Systems
 
 pgraft does not expose a Prometheus (or any other HTTP) metrics
-endpoint; the client port answers a
-[health request](#health-check-endpoint) only. To monitor pgraft from Prometheus or a similar
+endpoint; of what the client port answers, only the
+[health request](#health-check-endpoint) is meant for monitoring. To monitor pgraft from Prometheus or a similar
 system, have a SQL exporter poll the functions and views on this page,
 for example `pgraft.is_leader()`, `pgraft.get_term()`,
 `pgraft.get_leader()`, `pgraft.stats` and `pgraft.peer_stats`. The
@@ -346,9 +346,11 @@ SELECT max(lag_entries) > 100 FROM pgraft.peer_stats;
 ## Health Check Endpoint
 
 With `pgraft.listen_client_urls` set, `GET /health` on the client port
-answers with status 200 if the node knows a raft leader and its
-background worker responds, and with 503 otherwise. It needs the same
-authentication as every request; see
+answers with status 200 if the node knows a raft leader, has caught up
+with the cluster since it was started, and its background worker responds,
+and with 503 otherwise. With `GET /health?serializable=true` it does not
+have to know a leader. Unlike etcd's, the request needs the same
+authentication as every other; see
 [Client Port](../user-guide/configuration.md#client-port).
 
 ```bash

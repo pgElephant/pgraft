@@ -470,6 +470,11 @@ SELECT pgraft.get_version();
 
 ## Key-Value Store Functions
 
+Programs that write through the [etcd API](etcd-api.md) may use any bytes
+as keys and values. Where a key or value is not valid text in the
+database's encoding, the functions below show it as `\x` followed by its
+bytes as hexadecimal digits. Such a key cannot be named in a call.
+
 ### `pgraft.kv_put(key text, value text [, lease_id bigint])`
 Store a key-value pair (Raft-replicated).
 
@@ -945,7 +950,7 @@ SELECT * FROM pgraft.kv_get_stats();
 | gets               | bigint  | Gets served                             |
 | active_entries     | integer | Same as `num_entries`                   |
 | deleted_entries    | integer | Always 0; deleted keys leave nothing    |
-| total_bytes        | bigint  | Size of the store: keys, values, 64 bytes for each key and 24 for each lease; bounded by `pgraft.quota_backend_bytes` |
+| total_bytes        | bigint  | Size of the store: keys, values, 64 bytes for each key and 24 for each lease, and 16 more with the prefix for a lease [granted under one](configuration.md#limiting-what-a-client-may-do); bounded by `pgraft.quota_backend_bytes` |
 
 ---
 

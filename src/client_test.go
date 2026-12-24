@@ -77,6 +77,7 @@ func startClientServer(t *testing.T, s clientSettings, worker bool, routes ...cl
 	f := &clientFixture{t: t, queue: newWorkerQueue(), url: s.listenURLs, leader: 1}
 	f.server = newClientServer(mustLoadClientConfig(t, s), f.queue,
 		func() uint64 { return f.leader }, func() int64 { return testMaxBody })
+	f.server.caughtUp.Store(true)
 	for _, r := range routes {
 		f.server.addRoute(r)
 	}
@@ -549,6 +550,102 @@ func TestClientConnectionLimit(t *testing.T) {
 	}
 }
 
+// Connections on which nobody has authenticated leave a quarter of the places
+// to others, and may not stay idle for long.
+func TestClientStrangers(t *testing.T) {
+	f := startClientServer(t, clientSettings{maxConnections: 4,
+		passwordFile: writePasswords(t, "app:x\n")}, true)
+	addr := strings.TrimPrefix(f.url, "http://")
+	dial := func() net.Conn {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		return conn
+	}
+	ask := func(conn net.Conn, header string) int {
+		io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: x\r\n"+header+"\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			return 0
+		}
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	login := "Authorization: Basic " + b64("app:x") + "\r\n"
+
+	first := dial()
+	if status := ask(first, ""); status != http.StatusUnauthorized {
+		t.Fatalf("a request without a password: status %d", status)
+	}
+	for _, conn := range []net.Conn{dial(), dial()} {
+		if status := ask(conn, ""); status != http.StatusUnauthorized {
+			t.Fatalf("a request without a password: status %d", status)
+		}
+	}
+	if status := ask(dial(), login); status != 0 {
+		t.Errorf("a fourth connection was served while three are not authenticated: status %d", status)
+	}
+	if status := ask(first, login); status != http.StatusOK {
+		t.Fatalf("a request with the password: status %d", status)
+	}
+	if status := ask(dial(), login); status != http.StatusOK {
+		t.Errorf("the last place is not given to a client: status %d", status)
+	}
+}
+
+// deadlineConn remembers the deadline it was given.
+type deadlineConn struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (c *deadlineConn) SetReadDeadline(t time.Time) error {
+	c.deadline = t
+	return nil
+}
+
+func TestClientStrangerIdleTime(t *testing.T) {
+	under := &deadlineConn{}
+	conn := &limitedConn{Conn: under, s: &clientServer{}}
+	idle := func() time.Duration {
+		conn.SetReadDeadline(time.Now().Add(clientIdleTimeout))
+		return time.Until(under.deadline)
+	}
+	if got := idle(); got > strangerIdleTimeout {
+		t.Errorf("a connection nobody has authenticated on may be idle for %v", got)
+	}
+	conn.SetReadDeadline(time.Time{})
+	if !under.deadline.IsZero() {
+		t.Error("a deadline was set where there is to be none")
+	}
+	conn.authenticated()
+	if got := idle(); got <= strangerIdleTimeout {
+		t.Errorf("the connection of a client may be idle for only %v", got)
+	}
+}
+
+func TestClientPublicBodyLimit(t *testing.T) {
+	public := echoRoute()
+	public.path, public.public = "/public", true
+	f := startClientServer(t, clientSettings{}, true, echoRoute(), public)
+	f.server.maxBody = func() int64 { return 4 * publicMaxBody } // before the first request
+	for _, c := range []struct {
+		path       string
+		size, want int
+	}{
+		{"/public", publicMaxBody, http.StatusOK},
+		{"/public", publicMaxBody + 1, http.StatusRequestEntityTooLarge},
+		{"/v3/auth/authenticate", publicMaxBody + 1, http.StatusRequestEntityTooLarge},
+		{"/echo", publicMaxBody + 1, http.StatusOK},
+	} {
+		status, _ := f.call("POST", c.path, strings.Repeat("x", c.size), "")
+		wantStatus(t, fmt.Sprintf("%d bytes for %s", c.size, c.path), status, "", c.want)
+	}
+}
+
 func TestClientPanicAndErrors(t *testing.T) {
 	f := startClientServer(t, clientSettings{}, true,
 		clientRoute{method: "POST", path: "/panic",
@@ -647,6 +744,40 @@ func TestClientStream(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("the stream is open after the server stopped")
 	}
+}
+
+// Once a stream has begun, an error is one more message of it, whether it
+// comes from the handler or from the body.
+func TestClientStreamErrors(t *testing.T) {
+	stream := func(path string, end error) clientRoute {
+		return clientRoute{method: "POST", path: path, stream: func(_ context.Context, st *clientStream) error {
+			for msg := range st.messages {
+				if err := st.send(msg); err != nil {
+					return err
+				}
+			}
+			return end
+		}}
+	}
+	f := startClientServer(t, clientSettings{}, true, stream("/ends", nil),
+		stream("/fails", errNoLeader), stream("/breaks", errors.New("private detail")))
+	message := func(code, status int, text string) string {
+		return fmt.Sprintf(`{"error":{"grpc_code":%d,"http_code":%d,"message":%q,"http_status":%q}}`+"\n",
+			code, status, text, http.StatusText(status))
+	}
+	captureLog(t, logLevelWarn, func() {
+		for _, c := range []struct{ path, body, want string }{
+			{"/ends", `{"n":1}`, ""},
+			{"/fails", `{"n":1}`, message(14, 503, "etcdserver: no leader")},
+			{"/breaks", `{"n":1}`, message(13, 500, errInternal.message)},
+			{"/ends", `{"n":1}{`, message(3, 400, "the request body is not valid JSON or did not arrive")},
+		} {
+			status, body := f.call("POST", c.path, c.body, "")
+			if want := `{"n":1}` + "\n" + c.want; status != http.StatusOK || body != want {
+				t.Errorf("%s %s: status %d\n got %swant %s", c.path, c.body, status, body, want)
+			}
+		}
+	})
 }
 
 func TestClientStreamRefusesBadBody(t *testing.T) {
@@ -778,6 +909,7 @@ func TestWorkerQueue(t *testing.T) {
 	if r := <-now; r.data != "done" || r.err != nil {
 		t.Errorf("answered %+v", r)
 	}
+	q.awake()
 	if q.next(6) != nil || pipeHolds(pipe) {
 		t.Error("the worker stays awake for a request it cannot serve yet")
 	}
@@ -787,6 +919,13 @@ func TestWorkerQueue(t *testing.T) {
 	}
 	if q.lastQueuedEntry() != 7 {
 		t.Errorf("last entry is %d", q.lastQueuedEntry())
+	}
+	// An entry that comes when the worker has finished applying, but has not
+	// looked for requests yet, is not in the store.  It has to wake it again.
+	q.awake()
+	q.entryQueued(8)
+	if q.next(6) != nil || !pipeHolds(pipe) {
+		t.Error("an entry that comes too late for this round does not start the next")
 	}
 	req = q.next(7)
 	if req == nil || string(req.payload) != "late" {

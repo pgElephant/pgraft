@@ -18,6 +18,7 @@
 #include "catalog/pg_type.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -166,7 +167,7 @@ pgraft_lease_load(void)
 	int64_t		nleases;
 	int64_t		i;
 
-	leases = pgraft_kv_lease_list(&nleases);
+	leases = pgraft_kv_lease_list(NULL, 0, &nleases);
 	list = palloc_extended((Size) Max(nleases, 1) * sizeof(pgraft_go_lease),
 						   MCXT_ALLOC_HUGE);
 	for (i = 0; i < nleases; i++)
@@ -510,7 +511,7 @@ pgraft_lease_time_to_live_sql(PG_FUNCTION_ARGS)
 	TupleDesc	tupdesc;
 	Datum		values[3] = {0};
 	bool		nulls[3] = {true, true, true};
-	char	  **keys;
+	pgraft_kv_key_t *keys;
 	int64		remaining = 0;
 
 	pgraft_lease_check_id(lease_id);
@@ -523,7 +524,7 @@ pgraft_lease_time_to_live_sql(PG_FUNCTION_ARGS)
 		pgraft_lease_ask(PGRAFT_LEASE_REMAINING, lease_id, &remaining) == PGRAFT_LEASE_OK)
 		nulls[1] = (remaining < 0);
 
-	if (pgraft_kv_lease_lookup(lease_id, &lease, &keys))
+	if (pgraft_kv_lease_lookup(lease_id, &lease, &keys, NULL))
 	{
 		Datum	   *elems;
 		int64		i;
@@ -535,7 +536,8 @@ pgraft_lease_time_to_live_sql(PG_FUNCTION_ARGS)
 							lease_id)));
 		elems = palloc(Max(lease.num_keys, 1) * sizeof(Datum));
 		for (i = 0; i < lease.num_keys; i++)
-			elems[i] = CStringGetTextDatum(keys[i]);
+			elems[i] = CStringGetTextDatum(pgraft_kv_bytes_to_text(keys[i].data, keys[i].len,
+																   GetDatabaseEncoding()));
 
 		values[0] = Int64GetDatum(lease.ttl);
 		nulls[0] = false;
@@ -564,7 +566,7 @@ pgraft_lease_list_sql(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, 0);
 
-	leases = pgraft_kv_lease_list(&nleases);
+	leases = pgraft_kv_lease_list(NULL, 0, &nleases);
 	for (i = 0; i < nleases; i++)
 	{
 		Datum		values[3];

@@ -203,3 +203,15 @@ pgraft_log_position_from_go(void)
 {
 	return (unsigned long long) pgraft_kv_get_log_position();
 }
+
+/*
+ * The store revision, for the watches of the client port, which look at it to
+ * see whether there is anything to read.
+ *
+ * EXPORTED FOR GO.  Lock-free; safe on any thread.
+ */
+PGDLLEXPORT long long
+pgraft_revision_from_go(void)
+{
+	return (long long) pgraft_kv_peek_revision();
+}

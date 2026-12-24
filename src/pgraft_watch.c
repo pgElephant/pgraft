@@ -19,6 +19,7 @@
 #include "funcapi.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqsignal.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -47,6 +48,17 @@ PG_FUNCTION_INFO_V1(pgraft_kv_compact_revision_sql);
 
 /* How long it sleeps at most, so that it notices a reload */
 #define PGRAFT_NOTIFY_NAP_MS		10000
+
+/* A key or a value as text; the store may hold bytes that are not. */
+static Datum
+bytes_to_text_datum(const char *data, size_t len)
+{
+	char	   *str = pgraft_kv_bytes_to_text(data, len, GetDatabaseEncoding());
+	Datum		result = CStringGetTextDatum(str);
+
+	pfree(str);
+	return result;
+}
 
 /*
  * Return the events of a range as rows.  The arguments from argno on are the
@@ -107,19 +119,16 @@ return_events(FunctionCallInfo fcinfo, const pgraft_kv_range_t *range, int argno
 		memset(nulls, 0, sizeof(nulls));
 		values[0] = Int64GetDatum(event->revision);
 		values[1] = CStringGetTextDatum(event->type == PGRAFT_KV_PUT ? "put" : "delete");
-		values[2] = PointerGetDatum(cstring_to_text_with_len(event->kv.key,
-															 event->kv.key_len));
+		values[2] = bytes_to_text_datum(event->kv.key, event->kv.key_len);
 		if (event->kv.value != NULL)
-			values[3] = PointerGetDatum(cstring_to_text_with_len(event->kv.value,
-																 event->kv.value_len));
+			values[3] = bytes_to_text_datum(event->kv.value, event->kv.value_len);
 		else
 			nulls[3] = true;
 		values[4] = Int64GetDatum(event->kv.create_revision);
 		values[5] = Int64GetDatum(event->kv.mod_revision);
 		values[6] = Int64GetDatum(event->kv.version);
 		if (event->has_prev)
-			values[7] = PointerGetDatum(cstring_to_text_with_len(event->prev.value,
-																 event->prev.value_len));
+			values[7] = bytes_to_text_datum(event->prev.value, event->prev.value_len);
 		else
 			nulls[7] = true;
 		values[8] = Int64GetDatum(event->prev_revision);

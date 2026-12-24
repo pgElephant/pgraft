@@ -63,6 +63,14 @@ the queue to the background worker. It also checks that the code that
 serves HTTP does not call C, and that the C functions the rest of the Go
 layer calls are only those written for any thread.
 
+`client_etcd_test.go` covers the etcd API with stand-ins for raft and the
+store: both spellings of the messages, the exact answers and raft entries of
+the requests Patroni makes, the errors, what clients with a limit are
+refused, the outcome of writes across a change of leader, keepalives,
+watches, also one from the current revision after the history was dropped,
+and that a member that was just started serves no reads before it has caught
+up.
+
 ## Regression tests
 
 `make installcheck` runs the pg_regress suite in `test/sql` against a
@@ -239,6 +247,14 @@ running server.
 | `032_force_new_cluster.pl` | leadership is not transferred to a learner; `pgraft.force_new_cluster` is refused while a member answers and on a learner, and recovers a voter |
 | `033_status.pl` | message counters, the applied index after a restart, a list of more than 16 members, and the commands waiting in the queue |
 | `034_membership_idle.pl` | a learner, after a change of leader, and a voter join a cluster without writes whose snapshots are older than their addition |
+| `040_etcd_api.pl` | the etcd API on three nodes: every request through the leader and the followers, watches, leases, clients with limits, a change of leader, and the error without a majority |
+| `041_etcd_restart.pl` | a restarted member refuses reads on the client port until it has caught up, also after a restart of all nodes without a write; a watch from the current revision after the history was dropped |
+| `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |
+
+`042_etcd_compat.pl` runs the `etcd` in `PATH`, and
+`test/etcd/patroni_calls.py` with `python3`. To use others, for example a
+Python in a virtual environment with Patroni, give `ETCD=` and `PYTHON=` as
+arguments of `make`, not as environment variables.
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.
@@ -254,10 +270,11 @@ make tapcheck PROVE_FLAGS="--timer -j 4"
 tests. The servers' logs and the output of each test are in
 `test/tmp_check/log`.
 
-Two modules in `test/perl` do the common work; `perldoc` shows their
+Three modules in `test/perl` do the common work; `perldoc` shows their
 interface. `PgraftCluster` creates the nodes, waits for a leader, changes the
 membership, runs a client that records the outcome of every write, and
-compares the stores. `PgraftProxy` is a TCP proxy between the peers that cuts,
+compares the stores. `EtcdClient` sends requests to the client port, or to
+etcd. `PgraftProxy` is a TCP proxy between the peers that cuts,
 delays and heals each direction of each link. It needs no privileges, but
 does not work with TLS.
 

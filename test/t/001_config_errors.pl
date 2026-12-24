@@ -207,6 +207,11 @@ refused(
 	qr{/nonexistent/passwords},
 	'pgraft.listen_client_urls' => 'http://127.0.0.1:2379',
 	'pgraft.client_api_password_file' => '/nonexistent/passwords');
+refused(
+	'limits for clients that are not authenticated',
+	qr/pgraft\.client_api_access_file is set, but clients are not authenticated/,
+	'pgraft.listen_client_urls' => 'http://127.0.0.1:2379',
+	'pgraft.client_api_access_file' => '/nonexistent/access');
 
 # A configuration that does not go with the raft state.
 refused(

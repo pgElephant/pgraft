@@ -25,6 +25,7 @@
 #include "utils/elog.h"
 #include "utils/timestamp.h"
 #include "port/pg_crc32c.h"
+#include "mb/pg_wchar.h"
 
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_core.h"
@@ -137,6 +138,18 @@ typedef struct pgraft_kv_file_lease
 	int64		ttl;
 	int64		grant_index;
 } pgraft_kv_file_lease;
+
+/*
+ * The prefix of a lease that has one, followed by its bytes.  These come after
+ * all leases of the section, in ID order.  An image without any has only the
+ * leases, like those written before there were prefixes.
+ */
+typedef struct pgraft_kv_file_lease_prefix
+{
+	int64		lease_id;
+	uint32		len;
+	uint32		reserved;
+} pgraft_kv_file_lease_prefix;
 
 /*
  * An event of the history section, followed by its key.  Then come the
@@ -613,11 +626,49 @@ pgraft_kv_lease_resize(pgraft_kv_lease_table_t *table, int64_t num_leases)
 static void
 pgraft_kv_lease_free(pgraft_kv_lease_table_t *table)
 {
+	int64_t		i;
+
+	for (i = 0; i < table->num_leases; i++)
+	{
+		pgraft_kv_lease_t *lease = &pgraft_kv_lease_array(table)[i];
+
+		if (lease->prefix_len > 0)
+			dsa_free(kv_area, lease->prefix);
+	}
 	if (table->leases != InvalidDsaPointer)
 		dsa_free(kv_area, table->leases);
 	table->leases = InvalidDsaPointer;
+	table->prefix_bytes = 0;
 	table->capacity = 0;
 	table->num_leases = 0;
+}
+
+/*
+ * Give a lease that has none the prefix of the client it is granted for.
+ * Returns false if shared memory runs out.
+ */
+static bool
+pgraft_kv_lease_set_prefix(pgraft_kv_lease_table_t *table, pgraft_kv_lease_t *lease,
+						   const char *prefix, size_t len)
+{
+	dsa_pointer dp = dsa_allocate_extended(kv_area, len, DSA_ALLOC_NO_OOM);
+
+	if (dp == InvalidDsaPointer)
+		return false;
+	memcpy(dsa_get_address(kv_area, dp), prefix, len);
+	lease->prefix = dp;
+	lease->prefix_len = (uint32) len;
+	table->prefix_bytes += (int64_t) (sizeof(pgraft_kv_file_lease_prefix) + len);
+	return true;
+}
+
+/* Whether a client limited to a prefix, or with NULL not limited, may use a lease. */
+static bool
+pgraft_kv_lease_open_to(const pgraft_kv_lease_t *lease, const char *prefix, size_t len)
+{
+	return prefix == NULL ||
+		(len > 0 && lease->prefix_len >= len &&
+		 memcmp(dsa_get_address(kv_area, lease->prefix), prefix, len) == 0);
 }
 
 /*
@@ -642,6 +693,30 @@ pgraft_kv_lease_attach(pgraft_kv_lease_table_t *table, dsa_pointer dp)
 		pgraft_kv_entry_at(lease->keys)->lease_prev = dp;
 	lease->keys = dp;
 	lease->num_keys++;
+}
+
+/*
+ * Whether such a client may attach a key to a lease.  A client with a shorter
+ * prefix, or without a limit, may have attached keys it must not touch.
+ */
+static bool
+pgraft_kv_lease_admits(const pgraft_kv_lease_t *lease, const char *prefix, size_t len)
+{
+	dsa_pointer dp;
+
+	if (prefix == NULL)
+		return true;
+	if (!pgraft_kv_lease_open_to(lease, prefix, len))
+		return false;
+	for (dp = lease->keys; dp != InvalidDsaPointer;
+		 dp = pgraft_kv_entry_at(dp)->lease_next)
+	{
+		const pgraft_kv_entry_t *entry = pgraft_kv_entry_at(dp);
+
+		if (entry->key_len < len || memcmp(PGRAFT_KV_ENTRY_KEY(entry), prefix, len) != 0)
+			return false;
+	}
+	return true;
 }
 
 /* Detach an entry that is about to be freed from its lease, if it has one. */
@@ -673,7 +748,8 @@ static int64_t
 pgraft_kv_size_locked(pgraft_kv_store_t *store)
 {
 	return store->total_bytes +
-		store->leases.num_leases * (int64_t) sizeof(pgraft_kv_file_lease);
+		store->leases.num_leases * (int64_t) sizeof(pgraft_kv_file_lease) +
+		store->leases.prefix_bytes;
 }
 
 /*
@@ -1741,6 +1817,57 @@ pgraft_kv_peek_revision(void)
 	return store ? (int64_t) pg_atomic_read_u64(&store->revision_atomic) : 0;
 }
 
+/* Append an event to a result, which has room for *nalloc. */
+static pgraft_kv_event_item_t *
+pgraft_kv_add_event_item(pgraft_kv_event_result_t *result, int64_t *nalloc)
+{
+	pgraft_kv_event_item_t *item;
+
+	if (result->nevents >= *nalloc)
+	{
+		*nalloc = Max(*nalloc * 2, 16);
+		if (result->events == NULL)
+			result->events = palloc((Size) *nalloc * sizeof(pgraft_kv_event_item_t));
+		else
+			result->events = repalloc_huge(result->events,
+										   (Size) *nalloc * sizeof(pgraft_kv_event_item_t));
+	}
+	item = &result->events[result->nevents++];
+	memset(item, 0, sizeof(*item));
+	return item;
+}
+
+/*
+ * Return the puts of the store's own revision, whose events are gone: they
+ * are the entries that have it.  Caller holds the store lock.
+ */
+static void
+pgraft_kv_current_puts_locked(pgraft_kv_store_t *store, const pgraft_kv_range_t *range,
+							  bool keys_only, pgraft_kv_event_result_t *result)
+{
+	int64_t		nalloc = 0;
+	int64_t		first;
+	int64_t		n = pgraft_kv_locate_range_locked(store, range, &first);
+	dsa_pointer *index;
+	int64_t		i;
+
+	if (n == 0)
+		return;
+	index = pgraft_kv_index(store);
+	for (i = first; i < first + n; i++)
+	{
+		pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[i]);
+		pgraft_kv_event_item_t *item;
+
+		if (entry->mod_revision != store->revision)
+			continue;
+		item = pgraft_kv_add_event_item(result, &nalloc);
+		item->type = PGRAFT_KV_PUT;
+		item->revision = store->revision;
+		(void) pgraft_kv_copy_item(entry, &item->kv, keys_only, 0);
+	}
+}
+
 /*
  * Read the events of a range after a revision (see pgraft_kv.h).
  *
@@ -1769,8 +1896,16 @@ pgraft_kv_read_events(const pgraft_kv_range_t *range, int64_t after_revision,
 	result->oldest_revision = history->compact_revision;
 	if (after_revision < history->compact_revision - 1)
 	{
+		int			rc = PGRAFT_KV_PAST_REVISION;
+
+		if (options->current_puts && after_revision == store->revision - 1)
+		{
+			pgraft_kv_current_puts_locked(store, range, options->keys_only, result);
+			result->revision = store->revision;
+			rc = PGRAFT_KV_OK;
+		}
 		LWLockRelease(store->lock);
-		return PGRAFT_KV_PAST_REVISION;
+		return rc;
 	}
 
 	result->revision = after_revision;
@@ -1795,18 +1930,7 @@ pgraft_kv_read_events(const pgraft_kv_range_t *range, int64_t after_revision,
 		if (!pgraft_kv_range_has_key(range, PGRAFT_KV_ENTRY_KEY(key), key->key_len))
 			continue;
 
-		if (result->nevents >= nalloc)
-		{
-			nalloc = Max(nalloc * 2, 16);
-			if (result->events == NULL)
-				result->events = palloc((Size) nalloc * sizeof(pgraft_kv_event_item_t));
-			else
-				result->events = repalloc_huge(result->events,
-											   (Size) nalloc * sizeof(pgraft_kv_event_item_t));
-		}
-		item = &result->events[result->nevents++];
-		memset(item, 0, sizeof(*item));
-
+		item = pgraft_kv_add_event_item(result, &nalloc);
 		item->revision = event->revision;
 		if (event->entry != InvalidDsaPointer)
 		{
@@ -2058,14 +2182,17 @@ pgraft_kv_get_stats(pgraft_kv_counters_t *stats)
  * PGRAFT_KV_NO_MEMORY, in which case nothing was changed.
  */
 int
-pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl, int64_t log_index)
+pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl, const char *prefix,
+					  size_t prefix_len, int64_t log_index)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	pgraft_kv_lease_t *leases;
+	pgraft_kv_lease_t lease;
 	int64_t		pos;
 	bool		found;
 
-	if (!store || lease_id <= 0 || ttl <= 0 || ttl > PGRAFT_KV_MAX_LEASE_TTL)
+	if (!store || lease_id <= 0 || ttl <= 0 || ttl > PGRAFT_KV_MAX_LEASE_TTL ||
+		(prefix != NULL && (prefix_len == 0 || prefix_len > PGRAFT_KV_MAX_KEY_LEN)))
 		return PGRAFT_KV_REJECTED;
 
 	(void) pgraft_kv_attach();
@@ -2078,7 +2205,16 @@ pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl, int64_t log_index)
 		LWLockRelease(store->lock);
 		return PGRAFT_KV_LEASE_EXISTS;
 	}
-	if (!pgraft_kv_lease_resize(&store->leases, store->leases.num_leases + 1))
+
+	memset(&lease, 0, sizeof(lease));
+	lease.lease_id = lease_id;
+	lease.ttl = ttl;
+	lease.grant_index = log_index;
+	lease.keys = InvalidDsaPointer;
+	lease.prefix = InvalidDsaPointer;
+	if (!pgraft_kv_lease_resize(&store->leases, store->leases.num_leases + 1) ||
+		(prefix != NULL &&
+		 !pgraft_kv_lease_set_prefix(&store->leases, &lease, prefix, prefix_len)))
 	{
 		pgraft_kv_shed_history_locked(store);
 		LWLockRelease(store->lock);
@@ -2091,11 +2227,7 @@ pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl, int64_t log_index)
 	leases = pgraft_kv_lease_array(&store->leases);
 	memmove(&leases[pos + 1], &leases[pos],
 			(size_t) (store->leases.num_leases - pos) * sizeof(pgraft_kv_lease_t));
-	leases[pos].lease_id = lease_id;
-	leases[pos].ttl = ttl;
-	leases[pos].grant_index = log_index;
-	leases[pos].num_keys = 0;
-	leases[pos].keys = InvalidDsaPointer;
+	leases[pos] = lease;
 	store->leases.num_leases++;
 
 	/* A lease without keys is not a change of the keys: no revision. */
@@ -2156,6 +2288,12 @@ pgraft_kv_lease_drop_locked(pgraft_kv_store_t *store, int64_t pos)
 		pgraft_kv_set_revision_locked(store, store->revision + 1);
 	}
 
+	if (lease->prefix_len > 0)
+	{
+		store->leases.prefix_bytes -=
+			(int64_t) (sizeof(pgraft_kv_file_lease_prefix) + lease->prefix_len);
+		dsa_free(kv_area, lease->prefix);
+	}
 	memmove(&leases[pos], &leases[pos + 1],
 			(size_t) (store->leases.num_leases - pos - 1) * sizeof(pgraft_kv_lease_t));
 	store->leases.num_leases--;
@@ -2213,18 +2351,22 @@ pgraft_kv_lease_revoke(const pgraft_kv_lease_ref_t *refs, int nrefs,
 	return (nrevoked > 0) ? PGRAFT_KV_OK : PGRAFT_KV_NO_LEASE;
 }
 
-/* Order strings bytewise, for qsort(). */
+/* Order keys bytewise, for qsort(). */
 static int
-pgraft_kv_string_cmp(const void *a, const void *b)
+pgraft_kv_key_cmp(const void *a, const void *b)
 {
-	return strcmp(*(char *const *) a, *(char *const *) b);
+	const pgraft_kv_key_t *ka = a;
+	const pgraft_kv_key_t *kb = b;
+
+	return pgraft_kv_bytes_cmp(ka->data, ka->len, kb->data, kb->len);
 }
 
 /*
- * Describe one lease, with its keys if keys is not NULL.
+ * Describe one lease, with its keys and its prefix if these are not NULL.
  */
 bool
-pgraft_kv_lease_lookup(int64_t lease_id, pgraft_kv_lease_t *lease, char ***keys)
+pgraft_kv_lease_lookup(int64_t lease_id, pgraft_kv_lease_t *lease,
+					   pgraft_kv_key_t **keys, pgraft_kv_key_t *prefix)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	pgraft_kv_lease_t *found;
@@ -2241,37 +2383,60 @@ pgraft_kv_lease_lookup(int64_t lease_id, pgraft_kv_lease_t *lease, char ***keys)
 		return false;
 	}
 	*lease = *found;
+	if (prefix != NULL)
+	{
+		prefix->data = NULL;
+		prefix->len = lease->prefix_len;
+		if (lease->prefix_len > 0)
+		{
+			prefix->data = palloc(lease->prefix_len);
+			memcpy(prefix->data, dsa_get_address(kv_area, lease->prefix),
+				   lease->prefix_len);
+		}
+	}
 	if (keys != NULL)
 	{
-		*keys = palloc_extended((Size) Max(lease->num_keys, 1) * sizeof(char *),
+		*keys = palloc_extended((Size) Max(lease->num_keys, 1) * sizeof(pgraft_kv_key_t),
 								MCXT_ALLOC_HUGE);
 		for (dp = lease->keys; dp != InvalidDsaPointer;
 			 dp = pgraft_kv_entry_at(dp)->lease_next)
-			(*keys)[n++] = pstrdup(PGRAFT_KV_ENTRY_KEY(pgraft_kv_entry_at(dp)));
+		{
+			pgraft_kv_entry_t *entry = pgraft_kv_entry_at(dp);
+
+			(*keys)[n].data = palloc(entry->key_len + 1);
+			memcpy((*keys)[n].data, PGRAFT_KV_ENTRY_KEY(entry), entry->key_len + 1);
+			(*keys)[n++].len = entry->key_len;
+		}
 	}
 	LWLockRelease(store->lock);
 
 	if (keys != NULL)
-		qsort(*keys, (size_t) n, sizeof(char *), pgraft_kv_string_cmp);
+		qsort(*keys, (size_t) n, sizeof(pgraft_kv_key_t), pgraft_kv_key_cmp);
 	return true;
 }
 
 pgraft_kv_lease_t *
-pgraft_kv_lease_list(int64_t *num_leases)
+pgraft_kv_lease_list(const char *prefix, size_t prefix_len, int64_t *num_leases)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	pgraft_kv_lease_t *result;
+	int64_t		n = 0;
+	int64_t		i;
 
 	(void) pgraft_kv_attach();
 
 	LWLockAcquire(store->lock, LW_SHARED);
-	*num_leases = store->leases.num_leases;
-	result = palloc_extended((Size) Max(*num_leases, 1) * sizeof(pgraft_kv_lease_t),
+	result = palloc_extended((Size) Max(store->leases.num_leases, 1) * sizeof(pgraft_kv_lease_t),
 							 MCXT_ALLOC_HUGE);
-	if (*num_leases > 0)
-		memcpy(result, pgraft_kv_lease_array(&store->leases),
-			   (size_t) *num_leases * sizeof(pgraft_kv_lease_t));
+	for (i = 0; i < store->leases.num_leases; i++)
+	{
+		const pgraft_kv_lease_t *lease = &pgraft_kv_lease_array(&store->leases)[i];
+
+		if (pgraft_kv_lease_open_to(lease, prefix, prefix_len))
+			result[n++] = *lease;
+	}
 	LWLockRelease(store->lock);
+	*num_leases = n;
 
 	return result;
 }
@@ -2289,7 +2454,8 @@ pgraft_kv_leases_to_image(pgraft_kv_store_t *store, char *p,
 	int64_t		i;
 
 	hdr->num_leases = store->leases.num_leases;
-	hdr->lease_section_bytes = hdr->num_leases * (int64) sizeof(pgraft_kv_file_lease);
+	hdr->lease_section_bytes = hdr->num_leases * (int64) sizeof(pgraft_kv_file_lease) +
+		store->leases.prefix_bytes;
 
 	for (i = 0; i < hdr->num_leases; i++)
 	{
@@ -2301,6 +2467,21 @@ pgraft_kv_leases_to_image(pgraft_kv_store_t *store, char *p,
 		fl.grant_index = lease->grant_index;
 		memcpy(p, &fl, sizeof(fl));
 		p += sizeof(fl);
+	}
+	for (i = 0; i < hdr->num_leases; i++)
+	{
+		pgraft_kv_lease_t *lease = &pgraft_kv_lease_array(&store->leases)[i];
+		pgraft_kv_file_lease_prefix fp;
+
+		if (lease->prefix_len == 0)
+			continue;
+		memset(&fp, 0, sizeof(fp));
+		fp.lease_id = lease->lease_id;
+		fp.len = lease->prefix_len;
+		memcpy(p, &fp, sizeof(fp));
+		p += sizeof(fp);
+		memcpy(p, dsa_get_address(kv_area, lease->prefix), fp.len);
+		p += fp.len;
 	}
 	return p;
 }
@@ -2339,14 +2520,17 @@ pgraft_kv_check_image_leases(const char *entries, const char *p, const char *end
 							 const pgraft_kv_file_header *hdr)
 {
 	const char *leases = p;
+	const char *section_end;
 	const char *e;
 	int64		prev_id = 0;
 	int64		i;
 
 	if (hdr->num_leases < 0 ||
 		hdr->num_leases > (int64) ((size_t) (end - p) / sizeof(pgraft_kv_file_lease)) ||
-		hdr->lease_section_bytes != hdr->num_leases * (int64) sizeof(pgraft_kv_file_lease))
+		hdr->lease_section_bytes < hdr->num_leases * (int64) sizeof(pgraft_kv_file_lease) ||
+		hdr->lease_section_bytes > (int64) (end - p))
 		return NULL;
+	section_end = p + hdr->lease_section_bytes;
 
 	for (i = 0; i < hdr->num_leases; i++)
 	{
@@ -2357,6 +2541,23 @@ pgraft_kv_check_image_leases(const char *entries, const char *p, const char *end
 		if (fl.lease_id <= prev_id || fl.ttl <= 0 || fl.ttl > PGRAFT_KV_MAX_LEASE_TTL)
 			return NULL;
 		prev_id = fl.lease_id;
+	}
+
+	prev_id = 0;
+	while (p < section_end)
+	{
+		pgraft_kv_file_lease_prefix fp;
+
+		if ((size_t) (section_end - p) < sizeof(fp))
+			return NULL;
+		memcpy(&fp, p, sizeof(fp));
+		p += sizeof(fp);
+		if (fp.lease_id <= prev_id || fp.len == 0 || fp.len > PGRAFT_KV_MAX_KEY_LEN ||
+			(size_t) (section_end - p) < fp.len ||
+			!pgraft_kv_image_has_lease(leases, hdr->num_leases, fp.lease_id))
+			return NULL;
+		p += fp.len;
+		prev_id = fp.lease_id;
 	}
 
 	for (e = entries; e < leases;)
@@ -2382,12 +2583,14 @@ pgraft_kv_build_leases(const char *image, const pgraft_kv_file_header *hdr,
 					   dsa_pointer index_dp, pgraft_kv_lease_table_t *table)
 {
 	const char *p = image + sizeof(*hdr) + hdr->total_bytes;
+	const char *end = p + hdr->lease_section_bytes;
 	dsa_pointer *index = (dsa_pointer *) dsa_get_address(kv_area, index_dp);
 	int64		i;
 
 	table->leases = InvalidDsaPointer;
 	table->capacity = 0;
 	table->num_leases = 0;
+	table->prefix_bytes = 0;
 	if (hdr->num_leases == 0)
 		return PGRAFT_KV_OK;
 	if (!pgraft_kv_lease_resize(table, hdr->num_leases))
@@ -2405,8 +2608,25 @@ pgraft_kv_build_leases(const char *image, const pgraft_kv_file_header *hdr,
 		lease->grant_index = fl.grant_index;
 		lease->num_keys = 0;
 		lease->keys = InvalidDsaPointer;
+		lease->prefix = InvalidDsaPointer;
+		lease->prefix_len = 0;
 	}
 	table->num_leases = hdr->num_leases;
+
+	while (p < end)
+	{
+		pgraft_kv_file_lease_prefix fp;
+
+		memcpy(&fp, p, sizeof(fp));
+		p += sizeof(fp);
+		if (!pgraft_kv_lease_set_prefix(table, pgraft_kv_lease_find(table, fp.lease_id),
+										p, fp.len))
+		{
+			pgraft_kv_lease_free(table);
+			return PGRAFT_KV_NO_MEMORY;
+		}
+		p += fp.len;
+	}
 
 	for (i = 0; i < hdr->num_entries; i++)
 		pgraft_kv_lease_attach(table, index[i]);
@@ -3591,17 +3811,20 @@ pgraft_kv_reset(void)
  */
 static int64_t
 pgraft_kv_put_growth_locked(pgraft_kv_store_t *store, const char *key,
-							size_t value_len)
+							size_t key_len, size_t value_len)
 {
 	int64_t		pos;
 	bool		found;
 
-	pos = pgraft_kv_search(store, key, strlen(key), &found);
+	pos = pgraft_kv_search(store, key, key_len, &found);
 	if (found)
 		return (int64_t) value_len -
 			(int64_t) pgraft_kv_entry_at(pgraft_kv_index(store)[pos])->value_len;
-	return PGRAFT_KV_ENTRY_BYTES(strlen(key), value_len);
+	return PGRAFT_KV_ENTRY_BYTES(key_len, value_len);
 }
+
+static int64_t pgraft_kv_txn_growth_locked(pgraft_kv_store_t *store,
+										   const pgraft_kv_txn_t *txn);
 
 /* The same for all the puts of one branch of a transaction. */
 static int64_t
@@ -3615,9 +3838,20 @@ pgraft_kv_ops_growth_locked(pgraft_kv_store_t *store,
 	{
 		if (ops[i].type == PGRAFT_KV_PUT)
 			growth += pgraft_kv_put_growth_locked(store, ops[i].key,
-												  strlen(ops[i].value));
+												  ops[i].key_len,
+												  ops[i].value_len);
+		else if (ops[i].type == PGRAFT_KV_TXN)
+			growth += Max(pgraft_kv_txn_growth_locked(store, ops[i].txn), 0);
 	}
 	return growth;
+}
+
+/* Either branch may be the one taken, so there must be room for both. */
+static int64_t
+pgraft_kv_txn_growth_locked(pgraft_kv_store_t *store, const pgraft_kv_txn_t *txn)
+{
+	return Max(pgraft_kv_ops_growth_locked(store, txn->success, txn->nsuccess),
+			   pgraft_kv_ops_growth_locked(store, txn->failure, txn->nfailure));
 }
 
 /*
@@ -3644,6 +3878,36 @@ pgraft_kv_check_leader(void)
 	}
 }
 
+/* Most bytes the store may hold. */
+static int64_t
+pgraft_kv_quota(void)
+{
+	return Min((int64_t) pgraft_guc_quota_backend_bytes,
+			   PGRAFT_KV_STORE_BYTES_MAX);
+}
+
+/*
+ * Whether the store has room for a transaction, or with NULL for one more
+ * lease (see pgraft_kv.h).
+ */
+bool
+pgraft_kv_txn_has_room(const pgraft_kv_txn_t *txn)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int64_t		growth;
+	int64_t		total;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	growth = txn ? pgraft_kv_txn_growth_locked(store, txn) :
+		(int64_t) sizeof(pgraft_kv_file_lease);
+	total = pgraft_kv_size_locked(store);
+	LWLockRelease(store->lock);
+
+	return growth <= 0 || total + growth <= pgraft_kv_quota();
+}
+
 /*
  * Raise an error if the store has no room for "growth" more bytes.  "what"
  * names the write for the message.
@@ -3651,8 +3915,7 @@ pgraft_kv_check_leader(void)
 static void
 pgraft_kv_check_quota(int64_t total, int64_t growth, const char *what)
 {
-	int64_t		quota = Min((int64_t) pgraft_guc_quota_backend_bytes,
-							PGRAFT_KV_STORE_BYTES_MAX);
+	int64_t		quota = pgraft_kv_quota();
 
 	if (growth > 0 && total + growth > quota)
 		ereport(ERROR,
@@ -3737,7 +4000,7 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 		int64_t		total;
 
 		LWLockAcquire(store->lock, LW_SHARED);
-		growth = pgraft_kv_put_growth_locked(store, key, strlen(value));
+		growth = pgraft_kv_put_growth_locked(store, key, strlen(key), strlen(value));
 		total = pgraft_kv_size_locked(store);
 		LWLockRelease(store->lock);
 
@@ -3788,23 +4051,25 @@ pgraft_kv_queue_compaction(int64_t revision, const char *client_id)
 }
 
 /*
- * Set *range to the keys an operation of a transaction covers.  Uses the
- * operation's own strings, except for the end of a prefix, which is palloc'd.
+ * Set *range to the keys that key and span stand for.  Uses the strings given,
+ * except for the end of a prefix, which is palloc'd.
  */
 static void
-pgraft_kv_op_range(const pgraft_kv_txn_op_t *op, pgraft_kv_range_t *range)
+pgraft_kv_span_range(int span, const char *key, size_t key_len,
+					 const char *range_end, size_t range_end_len,
+					 pgraft_kv_range_t *range)
 {
-	range->start = op->key;
-	range->start_len = strlen(op->key);
+	range->start = key;
+	range->start_len = key_len;
 
-	switch (op->span)
+	switch (span)
 	{
 		case PGRAFT_KV_SPAN_RANGE:
-			range->end = op->range_end;
-			range->end_len = strlen(op->range_end);
+			range->end = range_end;
+			range->end_len = range_end_len;
 			break;
 		case PGRAFT_KV_SPAN_PREFIX:
-			pgraft_kv_range_prefix(range, op->key, strlen(op->key));
+			pgraft_kv_range_prefix(range, key, key_len);
 			break;
 		case PGRAFT_KV_SPAN_FROM_KEY:
 			range->end = NULL;
@@ -3812,10 +4077,18 @@ pgraft_kv_op_range(const pgraft_kv_txn_op_t *op, pgraft_kv_range_t *range)
 			break;
 		default:
 			/* The first string after key is key and its terminator. */
-			range->end = op->key;
-			range->end_len = range->start_len + 1;
+			range->end = key;
+			range->end_len = key_len + 1;
 			break;
 	}
+}
+
+/* Set *range to the keys an operation of a transaction covers. */
+static void
+pgraft_kv_op_range(const pgraft_kv_txn_op_t *op, pgraft_kv_range_t *range)
+{
+	pgraft_kv_span_range(op->span, op->key, op->key_len,
+						 op->range_end, op->range_end_len, range);
 }
 
 /* Whether an operation's key may be empty: only as the start of a range. */
@@ -3827,10 +4100,8 @@ pgraft_kv_op_allows_empty_key(const pgraft_kv_txn_op_t *op)
 
 /* What is wrong with a key of a transaction (palloc'd), or NULL. */
 static char *
-pgraft_kv_validate_key(const char *key, bool allow_empty)
+pgraft_kv_validate_key(const char *key, size_t key_len, bool allow_empty)
 {
-	size_t		key_len = strlen(key);
-
 	if (key_len == 0 && !allow_empty)
 		return pstrdup("a key cannot be empty");
 	if (key_len > PGRAFT_KV_MAX_KEY_LEN)
@@ -3858,7 +4129,7 @@ pgraft_kv_validate_branch(const pgraft_kv_txn_op_t *ops, int nops,
 
 	for (i = 0; i < nops; i++)
 	{
-		char	   *err = pgraft_kv_validate_key(ops[i].key,
+		char	   *err = pgraft_kv_validate_key(ops[i].key, ops[i].key_len,
 												 pgraft_kv_op_allows_empty_key(&ops[i]));
 
 		if (err != NULL)
@@ -3873,7 +4144,7 @@ pgraft_kv_validate_branch(const pgraft_kv_txn_op_t *ops, int nops,
 		for (j = 0; j < nops; j++)
 		{
 			if (j == i || ops[j].type == PGRAFT_KV_GET ||
-				!pgraft_kv_range_has_key(&ranges[j], ops[i].key, strlen(ops[i].key)))
+				!pgraft_kv_range_has_key(&ranges[j], ops[i].key, ops[i].key_len))
 				continue;
 			if (ops[j].span == PGRAFT_KV_SPAN_KEY)
 				return psprintf("key \"%s\" is written more than once in the \"%s\" branch",
@@ -3907,7 +4178,8 @@ pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn)
 
 	for (i = 0; i < txn->ncompares; i++)
 	{
-		err = pgraft_kv_validate_key(txn->compares[i].key, false);
+		err = pgraft_kv_validate_key(txn->compares[i].key,
+									 txn->compares[i].key_len, false);
 		if (err != NULL)
 			return err;
 		if (txn->compares[i].target != PGRAFT_KV_TARGET_VALUE &&
@@ -3942,10 +4214,8 @@ pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
 	if (payload == NULL)
 		elog(ERROR, "pgraft_kv: failed to build the raft entry for a transaction");
 
-	/* Either branch may be the one taken, so there must be room for both. */
 	LWLockAcquire(store->lock, LW_SHARED);
-	growth = Max(pgraft_kv_ops_growth_locked(store, txn->success, txn->nsuccess),
-				 pgraft_kv_ops_growth_locked(store, txn->failure, txn->nfailure));
+	growth = pgraft_kv_txn_growth_locked(store, txn);
 	total = pgraft_kv_size_locked(store);
 	LWLockRelease(store->lock);
 
@@ -4015,19 +4285,16 @@ pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
 							client_id, what);
 }
 
-/* Whether a compare holds.  Caller holds the store lock. */
+/*
+ * Whether a compare holds for an entry, or, with a NULL entry, for a key that
+ * does not exist.
+ */
 static bool
-pgraft_kv_compare_holds(pgraft_kv_store_t *store, const pgraft_kv_compare_t *cmp)
+pgraft_kv_compare_entry(const pgraft_kv_compare_t *cmp,
+						const pgraft_kv_entry_t *entry)
 {
-	pgraft_kv_entry_t *entry = NULL;
-	int64_t		pos;
 	int64_t		have = 0;
-	bool		found;
 	int			r;
-
-	pos = pgraft_kv_search(store, cmp->key, strlen(cmp->key), &found);
-	if (found)
-		entry = pgraft_kv_entry_at(pgraft_kv_index(store)[pos]);
 
 	if (cmp->target == PGRAFT_KV_TARGET_VALUE)
 	{
@@ -4035,7 +4302,7 @@ pgraft_kv_compare_holds(pgraft_kv_store_t *store, const pgraft_kv_compare_t *cmp
 		if (entry == NULL || cmp->value == NULL)
 			return false;
 		r = pgraft_kv_bytes_cmp(PGRAFT_KV_ENTRY_VALUE(entry), entry->value_len,
-								cmp->value, strlen(cmp->value));
+								cmp->value, cmp->value_len);
 	}
 	else
 	{
@@ -4070,6 +4337,30 @@ pgraft_kv_compare_holds(pgraft_kv_store_t *store, const pgraft_kv_compare_t *cmp
 	return false;
 }
 
+/* Whether a compare holds.  Caller holds the store lock. */
+static bool
+pgraft_kv_compare_holds(pgraft_kv_store_t *store, const pgraft_kv_compare_t *cmp)
+{
+	pgraft_kv_range_t range;
+	int64_t		first;
+	int64_t		n;
+	int64_t		i;
+
+	/* Not a prefix, whose end would have to be allocated. */
+	pgraft_kv_span_range(cmp->span, cmp->key, cmp->key_len,
+						 cmp->range_end, cmp->range_end_len, &range);
+	n = pgraft_kv_locate_range_locked(store, &range, &first);
+	if (n == 0)
+		return pgraft_kv_compare_entry(cmp, NULL);
+
+	for (i = first; i < first + n; i++)
+	{
+		if (!pgraft_kv_compare_entry(cmp, pgraft_kv_entry_at(pgraft_kv_index(store)[i])))
+			return false;
+	}
+	return true;
+}
+
 /* Whether every key of a transaction is one the store can hold. */
 static bool
 pgraft_kv_txn_keys_ok(const pgraft_kv_txn_t *txn)
@@ -4078,28 +4369,121 @@ pgraft_kv_txn_keys_ok(const pgraft_kv_txn_t *txn)
 
 	for (i = 0; i < txn->ncompares; i++)
 	{
-		if (txn->compares[i].key == NULL ||
-			(txn->compares[i].op < PGRAFT_KV_CMP_EQUAL ||
-			 txn->compares[i].op > PGRAFT_KV_CMP_GREATER))
+		const pgraft_kv_compare_t *cmp = &txn->compares[i];
+
+		if (cmp->key == NULL ||
+			cmp->op < PGRAFT_KV_CMP_EQUAL || cmp->op > PGRAFT_KV_CMP_GREATER ||
+			cmp->span == PGRAFT_KV_SPAN_PREFIX ||
+			(cmp->span == PGRAFT_KV_SPAN_RANGE && cmp->range_end == NULL))
 			return false;
 	}
 	for (i = 0; i < txn->nsuccess + txn->nfailure; i++)
 	{
 		const pgraft_kv_txn_op_t *op = (i < txn->nsuccess) ?
 			&txn->success[i] : &txn->failure[i - txn->nsuccess];
-		size_t		key_len;
 
+		if (op->type == PGRAFT_KV_TXN)
+		{
+			if (op->txn == NULL || !pgraft_kv_txn_keys_ok(op->txn))
+				return false;
+			continue;
+		}
 		if (op->key == NULL ||
 			(op->type == PGRAFT_KV_PUT &&
 			 (op->value == NULL || op->span != PGRAFT_KV_SPAN_KEY)) ||
 			(op->span == PGRAFT_KV_SPAN_RANGE && op->range_end == NULL))
 			return false;
-		key_len = strlen(op->key);
-		if (key_len > PGRAFT_KV_MAX_KEY_LEN ||
-			(key_len == 0 && !pgraft_kv_op_allows_empty_key(op)))
+		if (op->key_len > PGRAFT_KV_MAX_KEY_LEN ||
+			(op->key_len == 0 && !pgraft_kv_op_allows_empty_key(op)))
 			return false;
 	}
 	return true;
+}
+
+/* One operation of a transaction, those of nested ones included */
+typedef struct pgraft_kv_step
+{
+	const pgraft_kv_txn_op_t *op;
+	pgraft_kv_range_t range;	/* the keys it covers */
+	dsa_pointer newdp;			/* the entry a put stores */
+	bool		succeeded;		/* PGRAFT_KV_TXN: its compares held */
+} pgraft_kv_step_t;
+
+/* How many operations a transaction has, in both branches and nested ones. */
+static int
+pgraft_kv_txn_count_ops(const pgraft_kv_txn_t *txn)
+{
+	int			n = txn->nsuccess + txn->nfailure;
+	int			i;
+
+	for (i = 0; i < txn->nsuccess + txn->nfailure; i++)
+	{
+		const pgraft_kv_txn_op_t *op = (i < txn->nsuccess) ?
+			&txn->success[i] : &txn->failure[i - txn->nsuccess];
+
+		if (op->type == PGRAFT_KV_TXN)
+			n += pgraft_kv_txn_count_ops(op->txn);
+	}
+	return n;
+}
+
+/*
+ * List every operation of a transaction in steps, from *next on: the success
+ * branch and then the failure branch, a nested transaction followed by its
+ * own operations.  May allocate memory.
+ */
+static void
+pgraft_kv_txn_list_steps(const pgraft_kv_txn_t *txn, pgraft_kv_step_t *steps,
+						 int *next)
+{
+	int			i;
+
+	for (i = 0; i < txn->nsuccess + txn->nfailure; i++)
+	{
+		const pgraft_kv_txn_op_t *op = (i < txn->nsuccess) ?
+			&txn->success[i] : &txn->failure[i - txn->nsuccess];
+		pgraft_kv_step_t *step = &steps[(*next)++];
+
+		step->op = op;
+		step->newdp = InvalidDsaPointer;
+		if (op->type == PGRAFT_KV_TXN)
+			pgraft_kv_txn_list_steps(op->txn, steps, next);
+		else
+			pgraft_kv_op_range(op, &step->range);
+	}
+}
+
+/*
+ * Evaluate the compares of a transaction and of those nested in the branch
+ * taken, and collect the steps to carry out in chosen.  steps is what
+ * pgraft_kv_txn_list_steps() made and is walked in the same order; nothing of
+ * a transaction that is not itself taken is chosen.  Returns whether the
+ * compares held.  Caller holds the store lock.
+ */
+static bool
+pgraft_kv_txn_choose_locked(pgraft_kv_store_t *store, const pgraft_kv_txn_t *txn,
+							bool taken, pgraft_kv_step_t *steps, int *next,
+							pgraft_kv_step_t **chosen, int *nchosen)
+{
+	bool		succeeded = taken;
+	int			i;
+
+	for (i = 0; i < txn->ncompares && succeeded; i++)
+		succeeded = pgraft_kv_compare_holds(store, &txn->compares[i]);
+
+	for (i = 0; i < txn->nsuccess + txn->nfailure; i++)
+	{
+		pgraft_kv_step_t *step = &steps[(*next)++];
+		bool		use = taken && (i < txn->nsuccess) == succeeded;
+
+		if (use)
+			chosen[(*nchosen)++] = step;
+		if (step->op->type == PGRAFT_KV_TXN)
+			step->succeeded = pgraft_kv_txn_choose_locked(store, step->op->txn, use,
+														  steps, next,
+														  chosen, nchosen);
+	}
+	return succeeded;
 }
 
 /*
@@ -4117,7 +4501,8 @@ pgraft_kv_txn_keys_ok(const pgraft_kv_txn_t *txn)
  * changes nothing leaves the revision alone.
  *
  * A put with a lease that does not exist, in the branch taken, refuses the
- * whole transaction with PGRAFT_KV_NO_LEASE.
+ * whole transaction with PGRAFT_KV_NO_LEASE, and one with a lease the client
+ * may not use with PGRAFT_KV_DENIED.
  *
  * Nothing here depends on this node's settings, or the nodes would end up
  * with different stores.
@@ -4127,20 +4512,20 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 					bool want_items, pgraft_kv_txn_result_t *result)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
-	const pgraft_kv_txn_op_t *ops;
-	pgraft_kv_range_t *ranges;
-	dsa_pointer *newdp;
+	pgraft_kv_step_t *steps;
+	pgraft_kv_step_t **chosen;
 	int64_t		timestamp = GetCurrentTimestamp();
 	int64_t		revision;
 	int64_t		pos;
 	int64_t		n;
 	int			maxops;
-	int			nops;
+	int			nops = 0;
 	int			nputs = 0;
+	int			next = 0;
 	int			i;
 	int64_t		nevents = 0;
 	bool		found;
-	bool		succeeded = true;
+	bool		succeeded;
 	bool		changed = false;
 	bool		shrink = false;
 	bool		have_memory = true;
@@ -4156,51 +4541,51 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	(void) pgraft_kv_attach();
 
 	/* Nothing may be palloc'd while the store is half changed. */
-	maxops = Max(Max(txn->nsuccess, txn->nfailure), 1);
-	newdp = palloc(sizeof(dsa_pointer) * maxops);
+	maxops = Max(pgraft_kv_txn_count_ops(txn), 1);
+	steps = palloc0(sizeof(pgraft_kv_step_t) * maxops);
+	chosen = palloc(sizeof(pgraft_kv_step_t *) * maxops);
 	result->responses = palloc0(sizeof(pgraft_kv_txn_response_t) * maxops);
-	ranges = palloc(sizeof(pgraft_kv_range_t) *
-					Max(txn->nsuccess + txn->nfailure, 1));
-	for (i = 0; i < txn->nsuccess; i++)
-		pgraft_kv_op_range(&txn->success[i], &ranges[i]);
-	for (i = 0; i < txn->nfailure; i++)
-		pgraft_kv_op_range(&txn->failure[i], &ranges[txn->nsuccess + i]);
+	pgraft_kv_txn_list_steps(txn, steps, &next);
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 
-	for (i = 0; i < txn->ncompares && succeeded; i++)
-		succeeded = pgraft_kv_compare_holds(store, &txn->compares[i]);
-
-	ops = succeeded ? txn->success : txn->failure;
-	nops = succeeded ? txn->nsuccess : txn->nfailure;
-	if (!succeeded)
-		ranges += txn->nsuccess;
+	next = 0;
+	succeeded = pgraft_kv_txn_choose_locked(store, txn, true, steps, &next,
+											chosen, &nops);
 
 	for (i = 0; i < nops; i++)
 	{
-		if (ops[i].type == PGRAFT_KV_PUT && ops[i].lease_id != 0 &&
-			pgraft_kv_lease_find(&store->leases, ops[i].lease_id) == NULL)
+		const pgraft_kv_txn_op_t *op = chosen[i]->op;
+
+		const pgraft_kv_lease_t *lease;
+
+		if (op->type != PGRAFT_KV_PUT || op->lease_id == 0)
+			continue;
+		lease = pgraft_kv_lease_find(&store->leases, op->lease_id);
+		if (lease == NULL ||
+			!pgraft_kv_lease_admits(lease, txn->client_prefix, txn->client_prefix_len))
 		{
 			LWLockRelease(store->lock);
-			return PGRAFT_KV_NO_LEASE;
+			return lease == NULL ? PGRAFT_KV_NO_LEASE : PGRAFT_KV_DENIED;
 		}
 	}
 
 	/* Allocate before changing anything, so a failure changes nothing. */
-	for (i = 0; i < nops; i++)
+	for (i = 0; i < nops && have_memory; i++)
 	{
-		newdp[i] = InvalidDsaPointer;
-		if (ops[i].type == PGRAFT_KV_DELETE)
-			nevents += pgraft_kv_locate_range_locked(store, &ranges[i], &pos);
-		if (ops[i].type != PGRAFT_KV_PUT || !have_memory)
+		const pgraft_kv_txn_op_t *op = chosen[i]->op;
+
+		if (op->type == PGRAFT_KV_DELETE)
+			nevents += pgraft_kv_locate_range_locked(store, &chosen[i]->range, &pos);
+		if (op->type != PGRAFT_KV_PUT)
 			continue;
-		newdp[i] = pgraft_kv_new_entry(ops[i].key, strlen(ops[i].key),
-									   ops[i].value, strlen(ops[i].value));
-		if (newdp[i] == InvalidDsaPointer)
+		chosen[i]->newdp = pgraft_kv_new_entry(op->key, op->key_len,
+											   op->value, op->value_len);
+		if (chosen[i]->newdp == InvalidDsaPointer)
 			have_memory = false;
 		else
 		{
-			pgraft_kv_entry_at(newdp[i])->lease_id = ops[i].lease_id;
+			pgraft_kv_entry_at(chosen[i]->newdp)->lease_id = op->lease_id;
 			nputs++;
 		}
 	}
@@ -4211,8 +4596,8 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	{
 		for (i = 0; i < nops; i++)
 		{
-			if (newdp[i] != InvalidDsaPointer)
-				dsa_free(kv_area, newdp[i]);
+			if (chosen[i]->newdp != InvalidDsaPointer)
+				dsa_free(kv_area, chosen[i]->newdp);
 		}
 		pgraft_kv_shed_history_locked(store);
 		LWLockRelease(store->lock);
@@ -4229,20 +4614,39 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	revision = store->revision + 1;
 	for (i = 0; i < nops; i++)
 	{
+		const pgraft_kv_step_t *step = chosen[i];
+		const pgraft_kv_txn_op_t *op = step->op;
 		pgraft_kv_txn_response_t *resp = &result->responses[i];
 
-		resp->type = ops[i].type;
+		resp->type = op->type;
 
-		switch (ops[i].type)
+		/*
+		 * What the operation reads: the entries of a range, or those that a
+		 * put or a delete is about to end.  Without the copy, for want of
+		 * memory or of anyone to give it to, the store is still right; only
+		 * this node's answer is lost.
+		 */
+		if (op->type == PGRAFT_KV_GET || op->want_prev)
+		{
+			resp->keys_only = op->keys_only;
+			if (!want_items ||
+				!pgraft_kv_collect_range_locked(store, &step->range, op->limit,
+												op->keys_only, op->count_only,
+												MCXT_ALLOC_NO_OOM,
+												&resp->range))
+				result->incomplete = true;
+		}
+
+		switch (op->type)
 		{
 			case PGRAFT_KV_PUT:
-				pos = pgraft_kv_search(store, ops[i].key, strlen(ops[i].key), &found);
-				pgraft_kv_place_entry_locked(store, pos, found, newdp[i],
+				pos = pgraft_kv_search(store, op->key, op->key_len, &found);
+				pgraft_kv_place_entry_locked(store, pos, found, step->newdp,
 											 revision, log_index, timestamp);
 				changed = true;
 				break;
 			case PGRAFT_KV_DELETE:
-				n = pgraft_kv_locate_range_locked(store, &ranges[i], &pos);
+				n = pgraft_kv_locate_range_locked(store, &step->range, &pos);
 				if (n > 0)
 				{
 					pgraft_kv_remove_entries_locked(store, pos, n);
@@ -4251,25 +4655,12 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 					shrink = true;
 				}
 				break;
-			case PGRAFT_KV_GET:
-
-				/*
-				 * Without the copy, for want of memory or of anyone to give
-				 * it to, the store is still right; only this node's answer
-				 * is lost.
-				 */
-				resp->keys_only = ops[i].keys_only;
-				if (!want_items ||
-					!pgraft_kv_collect_range_locked(store, &ranges[i],
-													ops[i].limit,
-													ops[i].keys_only,
-													ops[i].count_only,
-													MCXT_ALLOC_NO_OOM,
-													&resp->range))
-					result->incomplete = true;
+			case PGRAFT_KV_TXN:
+				resp->succeeded = step->succeeded;
+				resp->nested = step->succeeded ? op->txn->nsuccess : op->txn->nfailure;
 				break;
 			default:
-				/* Not an operation; every node skips it alike. */
+				/* A read, or not an operation, which every node skips. */
 				break;
 		}
 	}
@@ -4292,12 +4683,60 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	if (changed)
 		ConditionVariableBroadcast(&store->revision_cv);
 
-	pfree(newdp);
+	pfree(chosen);
 
 	elog(DEBUG1, "pgraft_kv: applied a transaction (%s branch, %d operations, revision " INT64_FORMAT ")",
 		 succeeded ? "success" : "failure", nops, result->revision);
 
 	return PGRAFT_KV_OK;
+}
+
+/*
+ * The store revision and the size of the store, out of one state of it.
+ */
+void
+pgraft_kv_get_size(int64_t *revision, int64_t *total_bytes)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	*revision = store->revision;
+	*total_bytes = pgraft_kv_size_locked(store);
+	LWLockRelease(store->lock);
+}
+
+/*
+ * Show a key or a value as text (see pgraft_kv.h).
+ */
+char *
+pgraft_kv_bytes_to_text(const char *data, size_t len, int encoding)
+{
+	static const char digits[] = "0123456789abcdef";
+	char	   *result;
+	size_t		i;
+
+	/* It stops at a NUL, which no encoding allows in text. */
+	if (len <= INT_MAX &&
+		pg_encoding_verifymbstr(encoding, data, (int) len) == (int) len)
+	{
+		result = palloc_extended(len + 1, MCXT_ALLOC_HUGE);
+		memcpy(result, data, len);
+		result[len] = '\0';
+		return result;
+	}
+
+	result = palloc_extended(len * 2 + 3, MCXT_ALLOC_HUGE);
+	result[0] = '\\';
+	result[1] = 'x';
+	for (i = 0; i < len; i++)
+	{
+		result[2 + i * 2] = digits[((unsigned char) data[i]) >> 4];
+		result[3 + i * 2] = digits[((unsigned char) data[i]) & 0x0f];
+	}
+	result[2 + len * 2] = '\0';
+	return result;
 }
 
 /*

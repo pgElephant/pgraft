@@ -19,7 +19,7 @@ typedef enum pgraft_kv_op_type
 	PGRAFT_KV_PUT = 1,
 	PGRAFT_KV_DELETE = 2,
 	PGRAFT_KV_GET = 3,
-	PGRAFT_KV_TXN = 4
+	PGRAFT_KV_TXN = 4			/* in a transaction: a nested one */
 } pgraft_kv_op_type_t;
 
 /* Longest key, in bytes.  Values are bounded by pgraft.max_request_bytes. */
@@ -30,7 +30,8 @@ typedef enum pgraft_kv_op_type
  * shared memory area.  data holds the key, a NUL, the value and a NUL.  The
  * lengths are authoritative and the store compares keys by length, so both
  * may hold any bytes; the terminators are a convenience for callers that
- * handle text, which is all the SQL functions and the raft entries carry.
+ * handle text.  The SQL functions write only text, but clients of the etcd
+ * API may write anything; see pgraft_kv_bytes_to_text().
  *
  * log_index is the raft index of the entry that last wrote the key, the same
  * on every node.
@@ -81,6 +82,11 @@ typedef struct pgraft_kv_entry
  *
  * grant_index is the raft index of the entry that granted the lease.  It
  * tells the lease apart from an earlier one with the same ID.
+ *
+ * A client of the client port may be limited to the keys with a prefix.  A
+ * lease granted for such a client has that prefix here, and only clients whose
+ * own prefix is the same or a shorter part of it, and those without a limit,
+ * may use the lease.  prefix_len is 0 for any other lease.
  */
 typedef struct pgraft_kv_lease
 {
@@ -89,6 +95,8 @@ typedef struct pgraft_kv_lease
 	int64_t		grant_index;	/* Raft index that granted it */
 	int64_t		num_keys;		/* Keys attached to it */
 	dsa_pointer keys;			/* First of them; see lease_next above */
+	dsa_pointer prefix;			/* invalid if prefix_len is 0 */
+	uint32		prefix_len;
 } pgraft_kv_lease_t;
 
 /* The leases of a store: an array in the store's memory area, in ID order */
@@ -97,7 +105,15 @@ typedef struct pgraft_kv_lease_table
 	dsa_pointer leases;			/* pgraft_kv_lease_t[capacity] */
 	int64_t		capacity;
 	int64_t		num_leases;
+	int64_t		prefix_bytes;	/* what the prefixes add to an image */
 } pgraft_kv_lease_table_t;
+
+/* A key by itself: any bytes, followed by a NUL */
+typedef struct pgraft_kv_key
+{
+	char	   *data;
+	size_t		len;
+} pgraft_kv_key_t;
 
 /* Longest time to live, in seconds, as in etcd */
 #define PGRAFT_KV_MAX_LEASE_TTL		INT64CONST(9000000000)
@@ -358,6 +374,14 @@ typedef struct pgraft_kv_event_options
 	size_t		max_bytes;
 	bool		keys_only;		/* leave out the values */
 	bool		want_prev;		/* return the previous entry too */
+
+	/*
+	 * If the history begins only after the store's revision and the events of
+	 * just that revision are asked for, return its puts, in key order and
+	 * without the entries they replaced, instead of
+	 * PGRAFT_KV_PAST_REVISION.  Its deletes are not known any more.
+	 */
+	bool		current_puts;
 } pgraft_kv_event_options_t;
 
 typedef struct pgraft_kv_event_result
@@ -413,16 +437,7 @@ typedef enum pgraft_kv_cmp_op
 	PGRAFT_KV_CMP_GREATER = 4
 } pgraft_kv_cmp_op_t;
 
-typedef struct pgraft_kv_compare
-{
-	char	   *key;
-	int			target;			/* pgraft_kv_cmp_target_t */
-	int			op;				/* pgraft_kv_cmp_op_t */
-	char	   *value;			/* for PGRAFT_KV_TARGET_VALUE */
-	int64_t		number;			/* for the other targets */
-} pgraft_kv_compare_t;
-
-/* The keys an operation of a transaction covers */
+/* The keys an operation or a compare of a transaction covers */
 typedef enum pgraft_kv_span
 {
 	PGRAFT_KV_SPAN_KEY = 0,		/* key alone */
@@ -432,18 +447,48 @@ typedef enum pgraft_kv_span
 } pgraft_kv_span_t;
 
 /*
- * PGRAFT_KV_PUT, PGRAFT_KV_DELETE or PGRAFT_KV_GET.  A put takes one key.  The
- * raft entry holds the span as it was given, not the end of a prefix, which
- * need not be valid text.
+ * Keys and values in a transaction are given by length and may hold any
+ * bytes.  They are followed by a NUL that the length does not count.
+ *
+ * A compare that covers a range holds if it holds for every key in it, and
+ * for a range without keys if it holds for a key that does not exist.
+ */
+typedef struct pgraft_kv_compare
+{
+	char	   *key;
+	size_t		key_len;
+	int			target;			/* pgraft_kv_cmp_target_t */
+	int			op;				/* pgraft_kv_cmp_op_t */
+	char	   *value;			/* for PGRAFT_KV_TARGET_VALUE */
+	size_t		value_len;
+	int64_t		number;			/* for the other targets */
+	int			span;			/* pgraft_kv_span_t; not PREFIX */
+	char	   *range_end;		/* PGRAFT_KV_SPAN_RANGE only */
+	size_t		range_end_len;
+} pgraft_kv_compare_t;
+
+/*
+ * PGRAFT_KV_PUT, PGRAFT_KV_DELETE, PGRAFT_KV_GET or PGRAFT_KV_TXN.  A put
+ * takes one key.  The raft entry holds the span as it was given, not the end
+ * of a prefix, which need not be valid text.
+ *
+ * A nested transaction has only "txn".  As in etcd, its compares look at the
+ * store as it was before the outermost transaction, and its operations are
+ * applied in its place among those around it.
  */
 typedef struct pgraft_kv_txn_op
 {
 	int			type;
 	char	   *key;
+	size_t		key_len;
 	char	   *value;			/* PGRAFT_KV_PUT only */
+	size_t		value_len;
 	int64_t		lease_id;		/* PGRAFT_KV_PUT only; 0 for no lease */
 	int			span;			/* pgraft_kv_span_t */
 	char	   *range_end;		/* PGRAFT_KV_SPAN_RANGE only */
+	size_t		range_end_len;
+	bool		want_prev;		/* put, delete: return what was there before */
+	struct pgraft_kv_txn *txn;	/* PGRAFT_KV_TXN only */
 
 	/* PGRAFT_KV_GET only, as in pgraft_kv_range_options */
 	int64_t		limit;
@@ -459,25 +504,46 @@ typedef struct pgraft_kv_txn
 	pgraft_kv_txn_op_t *success;
 	int			nfailure;
 	pgraft_kv_txn_op_t *failure;
+
+	/*
+	 * The prefix the client is limited to, or NULL.  Its keys were checked
+	 * before; this is for the leases its puts name, also in nested
+	 * transactions.  Only the outermost transaction has it.
+	 */
+	const char *client_prefix;
+	size_t		client_prefix_len;
 } pgraft_kv_txn_t;
 
 /* Most compares, and most operations in a branch, of one transaction */
 #define PGRAFT_KV_TXN_MAX_OPS	128
 
-/* What one operation of the branch taken did */
+/*
+ * What one operation of the branch taken did.  range holds what a
+ * PGRAFT_KV_GET found, and for a put or a delete with want_prev the entries
+ * it replaced or deleted; its revision is not set.
+ */
 typedef struct pgraft_kv_txn_response
 {
 	int			type;			/* as in pgraft_kv_txn_op_t */
 	int64_t		deleted;		/* PGRAFT_KV_DELETE: keys deleted */
 	bool		keys_only;		/* PGRAFT_KV_GET: values were left out */
-	pgraft_kv_range_result_t range; /* PGRAFT_KV_GET; revision is not set */
+	pgraft_kv_range_result_t range;
+
+	/* PGRAFT_KV_TXN: which branch was taken, and how many operations it has */
+	bool		succeeded;
+	int			nested;
 } pgraft_kv_txn_response_t;
 
 typedef struct pgraft_kv_txn_result
 {
 	bool		succeeded;		/* every compare held */
 	int64_t		revision;		/* store revision after the transaction */
-	int			nresponses;		/* one per operation of the branch taken */
+
+	/*
+	 * One per operation of the branch taken, in order.  The response to a
+	 * nested transaction is followed by those of its own operations.
+	 */
+	int			nresponses;
 	pgraft_kv_txn_response_t *responses;
 	bool		incomplete;		/* responses could not be copied out */
 } pgraft_kv_txn_result_t;
@@ -511,6 +577,7 @@ typedef struct pgraft_kv_txn_result
  */
 #define PGRAFT_KV_NO_LEASE			(-7)
 #define PGRAFT_KV_LEASE_EXISTS		(-8)
+#define PGRAFT_KV_DENIED			(-9)	/* a lease the client may not use */
 
 /* Key/Value store functions */
 void		pgraft_kv_init_shared_memory(void);
@@ -680,24 +747,31 @@ void		pgraft_kv_make_client_id(char *buf);
  * entries.  Revoking deletes the keys of each lease named, as one revision
  * per lease that has any, and skips a lease that no longer exists; it returns
  * PGRAFT_KV_OK, or PGRAFT_KV_NO_LEASE if none of them did.  Either way it
- * advances the applied index.
+ * advances the applied index.  A grant takes the prefix the client is limited
+ * to, or NULL.
  *
  * pgraft_kv_lease_lookup() copies a lease's description into *lease and, if
  * keys is not NULL, its keys in key order into a palloc'd array of
- * lease->num_keys strings.  Returns whether the lease exists.
+ * lease->num_keys keys.  If prefix is not NULL it is set to a copy of the
+ * lease's prefix, with data NULL for a lease that has none.  Returns whether
+ * the lease exists.  The pointers in *lease are of no use to the caller.
  *
- * pgraft_kv_lease_list() returns a palloc'd array of all leases in ID order.
+ * pgraft_kv_lease_list() returns a palloc'd array of all leases in ID order,
+ * or, with a prefix, of those that a client limited to it may use.
  *
  * pgraft_kv_queue_lease() queues a grant (COMMAND_LEASE_GRANT) or a revoke
  * (COMMAND_LEASE_REVOKE) like pgraft_kv_queue_operation(), raising the same
  * errors.
  */
-int			pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl, int64_t log_index);
+int			pgraft_kv_lease_grant(int64_t lease_id, int64_t ttl,
+								  const char *prefix, size_t prefix_len,
+								  int64_t log_index);
 int			pgraft_kv_lease_revoke(const pgraft_kv_lease_ref_t *refs, int nrefs,
 								   int64_t log_index);
 bool		pgraft_kv_lease_lookup(int64_t lease_id, pgraft_kv_lease_t *lease,
-								   char ***keys);
-pgraft_kv_lease_t *pgraft_kv_lease_list(int64_t *num_leases);
+								   pgraft_kv_key_t **keys, pgraft_kv_key_t *prefix);
+pgraft_kv_lease_t *pgraft_kv_lease_list(const char *prefix, size_t prefix_len,
+										int64_t *num_leases);
 void		pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
 								  const char *client_id);
 
@@ -721,6 +795,22 @@ char	   *pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn);
 int			pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id);
 int			pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 								bool want_items, pgraft_kv_txn_result_t *result);
+
+/*
+ * Whether the store has room for a transaction, whichever branches it takes,
+ * within pgraft.quota_backend_bytes.  NULL asks about a new lease.
+ */
+bool		pgraft_kv_txn_has_room(const pgraft_kv_txn_t *txn);
+
+/* The store revision and the size of the store, out of one state of it */
+void		pgraft_kv_get_size(int64_t *revision, int64_t *total_bytes);
+
+/*
+ * A palloc'd C string that shows a key or a value to an SQL user: the bytes
+ * themselves if they are valid text in the encoding, and otherwise the way
+ * bytea is shown, "\x" and hexadecimal digits.
+ */
+char	   *pgraft_kv_bytes_to_text(const char *data, size_t len, int encoding);
 
 /*
  * Leave the outcome of the transaction queued under client_id for the

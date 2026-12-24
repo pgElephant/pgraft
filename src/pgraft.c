@@ -1078,7 +1078,8 @@ pgraft_worker_save_kv(int code, Datum arg)
  * The requests are served in here, and not by returning, so that the cadence
  * of the main loop, which counts its rounds, does not depend on how many
  * there are.  Committed entries are applied first, because a request may be
- * waiting for one.
+ * waiting for one.  The descriptor is reset before that, so that an entry or a
+ * request that comes too late for this round starts the next one.
  */
 static void
 pgraft_worker_nap(void)
@@ -1103,6 +1104,7 @@ pgraft_worker_nap(void)
 		if (!(rc & WL_SOCKET_READABLE))
 			break;
 
+		pgraft_go_client_wake(false);
 		pgraft_worker_apply_committed();
 		pgraft_client_serve();
 		timeout = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), end);

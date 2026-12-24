@@ -42,6 +42,7 @@ typedef struct pgraft_go_config {
 	char   *client_api_trusted_ca_file;
 	int		client_api_cert_auth;
 	char   *client_api_password_file;
+	char   *client_api_access_file;
 	int		client_api_max_connections;
 	int		client_api_request_timeout;
 	int		election_timeout;
@@ -152,8 +153,11 @@ extern int pgraft_go_apply_settings(int tick_interval, int election_timeout,
 
 /* The client port and its requests (see client_export.go) */
 extern int pgraft_go_client_start(int *wake_fd, char *reason, size_t reason_size);
+extern void pgraft_go_client_wake(bool again);
 extern bool pgraft_go_client_next(uint64 applied, pgraft_client_request *req);
 extern void pgraft_go_client_complete(uint64 id, int status, const char *data, size_t len);
+extern bool pgraft_go_client_awaits(const char *client_id);
+extern void pgraft_go_client_outcome(const char *client_id, int status, const char *data, size_t len);
 
 /*
  * The leases in the store, for the Go layer to keep their time (see

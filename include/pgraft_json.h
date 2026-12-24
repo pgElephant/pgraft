@@ -39,6 +39,8 @@ typedef struct pgraft_lease_entry
 {
 	int64_t		lease_id;		/* grant and revoke */
 	int64_t		ttl;			/* grant */
+	char	   *key_prefix;		/* grant and revoke: the client is limited to it */
+	size_t		key_prefix_len;
 	int64_t		term;			/* expiry: the term of the leader that decided */
 	pgraft_kv_lease_ref_t *leases;	/* expiry */
 	int			nleases;
@@ -58,6 +60,9 @@ int pgraft_json_parse_kv_txn(const char *json_data, bool is_entry,
 char *pgraft_json_create_kv_txn(const pgraft_kv_txn_t *txn, const char *client_id,
 								size_t *json_len);
 char *pgraft_json_create_kv_txn_result(const pgraft_kv_txn_result_t *res);
+
+/* Make such a document valid text in an encoding; may return it as it is */
+char *pgraft_json_fit_encoding(char *response, int encoding);
 
 /* The keys deleted by the first operation, from such a document; -1 if none */
 int64_t pgraft_json_get_txn_deleted(const char *response);

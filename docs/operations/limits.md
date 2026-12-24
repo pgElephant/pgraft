@@ -200,12 +200,26 @@ the server log for `pgraft:` messages to find the cause.
   kB, request bodies of up to four thirds of `pgraft.max_request_bytes`
   plus 512 kB, `pgraft.client_api_max_connections` connections, and gives
   a request `pgraft.client_api_request_timeout`. An idle connection is
-  closed after two minutes. Requests are held in the memory of the
+  closed after two minutes, or after ten seconds if no client has
+  authenticated on it. Such connections can take at most three quarters of
+  the number allowed, and requests that need no authentication have at most
+  16 kB. Requests are held in the memory of the
   background worker, so the first two limits and the number of
   connections bound what clients can make it use.
 - Requests to the client port that need the key/value store are served by
   the background worker one at a time, between its other work. While it
   waits for a write made over SQL to be committed, they wait too.
+- A key put through the client port has at most 255 bytes, a transaction at
+  most 128 operations and transactions nested at most 8 deep. A key or
+  value that is not UTF-8 text takes a third more room of
+  `pgraft.max_request_bytes`. What else differs from etcd is listed under
+  [etcd API](../user-guide/etcd-api.md#differences-from-etcd).
+- Writes through the client port are refused while a member takes part in the
+  cluster that has not announced that it supports them; see
+  [etcd API](../user-guide/etcd-api.md#every-member-has-to-support-the-api).
+- After a start a member serves the store on the client port only
+  once it has applied everything that was committed up to then. That needs
+  a leader; `GET /health` answers 503 until then.
 - At a shutdown the client port is closed first, and requests still in
   progress are ended after at most about a second.
 - Peers authenticate each other with an HMAC handshake keyed by

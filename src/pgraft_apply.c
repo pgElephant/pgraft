@@ -14,6 +14,7 @@
 
 #include "postgres.h"
 #include "../include/pgraft_apply.h"
+#include "../include/pgraft_client.h"
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_json.h"
 #include "../include/pgraft_kv.h"
@@ -453,6 +454,7 @@ pgraft_apply_lease_entry(uint64 raft_index, uint64 raft_term,
 	pgraft_lease_entry_t entry;
 	pgraft_kv_lease_ref_t revoked;
 	int			rc;
+	int64_t		k;
 	int			i;
 
 	if (pgraft_json_parse_lease_entry(json_data, type, &entry) != 0)
@@ -479,6 +481,37 @@ pgraft_apply_lease_entry(uint64 raft_index, uint64 raft_term,
 	}
 	else if (strcmp(type, "lease_revoke") == 0)
 	{
+		/*
+		 * A client that is limited to a prefix must not delete other keys in
+		 * this way.  Only here is it certain which keys the lease has.
+		 */
+		if (entry.key_prefix != NULL)
+		{
+			pgraft_kv_lease_t lease;
+			pgraft_kv_key_t *keys;
+			pgraft_kv_key_t prefix;
+
+			if (pgraft_kv_lease_lookup(entry.lease_id, &lease, &keys, &prefix))
+			{
+				if (entry.key_prefix != NULL &&
+					(prefix.len < entry.key_prefix_len ||
+					 memcmp(prefix.data, entry.key_prefix, entry.key_prefix_len) != 0))
+				{
+					*reject_reason = "the lease was not granted to a client with this prefix";
+					return PGRAFT_KV_DENIED;
+				}
+				for (k = 0; k < lease.num_keys; k++)
+				{
+					if (keys[k].len < entry.key_prefix_len ||
+						memcmp(keys[k].data, entry.key_prefix, entry.key_prefix_len) != 0)
+					{
+						*reject_reason = "the lease has keys the client may not delete";
+						return PGRAFT_KV_DENIED;
+					}
+				}
+			}
+		}
+
 		revoked.lease_id = entry.lease_id;
 		revoked.grant_index = 0;
 		entry.leases = &revoked;
@@ -493,7 +526,8 @@ pgraft_apply_lease_entry(uint64 raft_index, uint64 raft_term,
 	pgraft_go_lease_changing();
 	if (strcmp(type, "lease_grant") == 0)
 	{
-		rc = pgraft_kv_lease_grant(entry.lease_id, entry.ttl, (int64_t) raft_index);
+		rc = pgraft_kv_lease_grant(entry.lease_id, entry.ttl, entry.key_prefix,
+								   entry.key_prefix_len, (int64_t) raft_index);
 		if (rc == PGRAFT_KV_OK)
 			pgraft_go_lease_granted(entry.lease_id, entry.ttl, raft_index);
 		else if (rc == PGRAFT_KV_LEASE_EXISTS)
@@ -545,6 +579,9 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 	int op_type = -1;
 	int kv_result = PGRAFT_KV_OK;
 	int result = PGRAFT_APPLY_OK;
+	bool awaited = false;
+	pgraft_kv_txn_result_t txn_result;
+	const pgraft_kv_txn_result_t *outcome = NULL;
 	
 	elog(DEBUG1, "pgraft: applying KV operation from raft entry " UINT64_FORMAT, raft_index);
 	
@@ -561,12 +598,14 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 		goto done;
 	}
 	
-	/* A conditional write or a transaction has its own form and its own result. */
+	/* Whether a request on the client port of this node waits for the entry. */
+	awaited = client_id != NULL && pgraft_go_client_awaits(client_id);
+
 	type = pgraft_json_get_string_field(json_data, "type");
+	/* A conditional write or a transaction has its own form and its own result. */
 	if (type != NULL && strcmp(type, "kv_txn") == 0)
 	{
 		pgraft_kv_txn_t txn;
-		pgraft_kv_txn_result_t txn_result;
 		char	   *errmsg = NULL;
 
 		if (pgraft_json_parse_kv_txn(json_data, true, &txn, &errmsg) != 0)
@@ -579,13 +618,16 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 			/* What it read is copied only where somebody waits for it. */
 			bool		ours = pgraft_apply_txn_is_ours(client_id);
 
-			kv_result = pgraft_kv_txn_apply(&txn, (int64_t) raft_index, ours,
-											&txn_result);
+			kv_result = pgraft_kv_txn_apply(&txn, (int64_t) raft_index,
+											ours || awaited, &txn_result);
 			if (kv_result == PGRAFT_KV_OK && ours)
 				pgraft_apply_post_txn_result(client_id, &txn_result);
+			outcome = &txn_result;
 		}
 		if (kv_result == PGRAFT_KV_NO_LEASE)
 			reject_reason = "a put names a lease that does not exist";
+		else if (kv_result == PGRAFT_KV_DENIED)
+			reject_reason = "a put names a lease that the client may not use";
 		goto finish;
 	}
 
@@ -679,7 +721,8 @@ finish:
 		if (kv_result == PGRAFT_KV_OK)
 			elog(DEBUG1, "pgraft: applied KV entry " UINT64_FORMAT, raft_index);
 		else if (kv_result == PGRAFT_KV_NO_LEASE ||
-				 kv_result == PGRAFT_KV_LEASE_EXISTS)
+				 kv_result == PGRAFT_KV_LEASE_EXISTS ||
+				 kv_result == PGRAFT_KV_DENIED)
 		{
 			/*
 			 * An answer to the client rather than a bad entry: a lease may
@@ -723,8 +766,24 @@ finish:
 		 */
 		pgraft_mark_command_applied(client_id);
 	}
-	
+
 done:
+	/* An entry that is to be retried has no outcome yet. */
+	if (awaited && result != PGRAFT_APPLY_RETRY)
+	{
+		int			status = PGRAFT_CLIENT_OK;
+
+		if (result == PGRAFT_APPLY_REJECTED)
+			status = PGRAFT_CLIENT_FAILED;
+		else if (kv_result == PGRAFT_KV_NO_LEASE)
+			status = PGRAFT_CLIENT_NO_LEASE;
+		else if (kv_result == PGRAFT_KV_LEASE_EXISTS)
+			status = PGRAFT_CLIENT_LEASE_EXISTS;
+		else if (kv_result == PGRAFT_KV_DENIED)
+			status = PGRAFT_CLIENT_DENIED;
+		pgraft_client_post_outcome(client_id, status, reject_reason, outcome);
+	}
+
 	if (key) pfree(key);
 	if (value) pfree(value);
 	if (client_id) pfree(client_id);

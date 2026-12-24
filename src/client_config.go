@@ -33,6 +33,7 @@ type clientSettings struct {
 	caFile         string
 	certAuth       bool
 	passwordFile   string
+	accessFile     string
 	maxConnections int
 	requestTimeout time.Duration
 }
@@ -110,7 +111,7 @@ func loadClientConfig(s clientSettings, clusterKey []byte) (*clientConfig, error
 	}
 	if len(listen) == 0 {
 		if len(advertise) > 0 || s.certFile != "" || s.keyFile != "" || s.caFile != "" ||
-			s.certAuth || s.passwordFile != "" {
+			s.certAuth || s.passwordFile != "" || s.accessFile != "" {
 			logWarning("settings of the client port are set, but pgraft.listen_client_urls " +
 				"is empty, so no client port is opened")
 		}
@@ -128,6 +129,20 @@ func loadClientConfig(s clientSettings, clusterKey []byte) (*clientConfig, error
 	cfg.auth.certificates = s.certAuth
 	if s.passwordFile != "" {
 		if cfg.auth.users, err = loadPasswordFile(s.passwordFile, clusterKey); err != nil {
+			return nil, err
+		}
+	}
+
+	if s.accessFile != "" {
+		if !cfg.auth.required() {
+			return nil, errors.New("pgraft.client_api_access_file is set, but clients are not " +
+				"authenticated; set pgraft.client_api_password_file or pgraft.client_api_cert_auth")
+		}
+		known := cfg.auth.users
+		if s.certAuth {
+			known = nil // the names in certificates cannot be known
+		}
+		if cfg.auth.access, err = loadAccessFile(s.accessFile, known); err != nil {
 			return nil, err
 		}
 	}
@@ -243,6 +258,7 @@ const clientTokenLifetime = time.Hour
 type clientAuth struct {
 	certificates bool                  // a verified certificate is accepted
 	users        map[string]clientUser // nil without a password file
+	access       map[string]clientAccess
 }
 
 type clientUser struct {
@@ -346,21 +362,20 @@ func (a *clientAuth) authenticate(r *http.Request, now time.Time) (string, bool)
 	return a.checkToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), now)
 }
 
-// loadPasswordFile reads "name:password" lines.  Errors give the line number
-// and never what is on it.
-func loadPasswordFile(path string, clusterKey []byte) (map[string]clientUser, error) {
-	const setting = "pgraft.client_api_password_file"
-
+// openPrivateFile opens a file that others must not be able to read or
+// change.
+func openPrivateFile(setting, path string) (*os.File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %v", setting, err)
 	}
-	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
+		f.Close()
 		return nil, fmt.Errorf("%s: %v", setting, err)
 	}
 	if !st.Mode().IsRegular() {
+		f.Close()
 		return nil, fmt.Errorf("%s: %s is not a regular file", setting, path)
 	}
 	// The rule PostgreSQL has for private keys: the group may read the file
@@ -370,9 +385,24 @@ func loadPasswordFile(path string, clusterKey []byte) (map[string]clientUser, er
 		forbidden = 0037
 	}
 	if st.Mode().Perm()&forbidden != 0 {
+		f.Close()
 		return nil, fmt.Errorf("%s: %s has group or world access; its permissions must be "+
 			"u=rw (0600) or less, or u=rw,g=r (0640) or less if root owns it", setting, path)
 	}
+
+	return f, nil
+}
+
+// loadPasswordFile reads "name:password" lines.  Errors give the line number
+// and never what is on it.
+func loadPasswordFile(path string, clusterKey []byte) (map[string]clientUser, error) {
+	const setting = "pgraft.client_api_password_file"
+
+	f, err := openPrivateFile(setting, path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 
 	users := make(map[string]clientUser)
 	lines := bufio.NewScanner(io.LimitReader(f, 1<<20))

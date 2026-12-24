@@ -60,6 +60,7 @@ extern char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsign
 // the backends (see pgraft_read.h).
 extern int pgraft_enqueue_position_from_go(unsigned long long raft_index);
 extern unsigned long long pgraft_log_position_from_go(void);
+extern long long pgraft_revision_from_go(void);
 extern unsigned long long pgraft_read_requested_from_go(void);
 extern void pgraft_read_served_from_go(unsigned long long served, unsigned long long read_index);
 
@@ -90,6 +91,7 @@ typedef struct pgraft_go_config {
 	char   *client_api_trusted_ca_file;
 	int		client_api_cert_auth;
 	char   *client_api_password_file;
+	char   *client_api_access_file;
 	int		client_api_max_connections;
 	int		client_api_request_timeout;
 	int		election_timeout;
@@ -1300,6 +1302,10 @@ func pgraft_go_start() C.int {
 	runGoroutine(func() { readIndexes.run(node, ctx, stop, readsRequested, readsServed) })
 	runGoroutine(func() { leases.run(ctx, proposeLeaseExpiry) })
 	runGoroutine(func() { serveLeaseRequests(ctx) })
+	clientMutex.Lock()
+	member := selfDescription(clientConfigured)
+	clientMutex.Unlock()
+	runGoroutine(func() { announceMember(member, ctx, stop) })
 
 	atomic.StoreInt32(&running, 1)
 	logInfo("raft started: Ready processing and ticking every %v", currentRaftTiming().tick)
@@ -1692,6 +1698,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		caFile:         C.GoString(config.client_api_trusted_ca_file),
 		certAuth:       config.client_api_cert_auth != 0,
 		passwordFile:   C.GoString(config.client_api_password_file),
+		accessFile:     C.GoString(config.client_api_access_file),
 		maxConnections: int(config.client_api_max_connections),
 		requestTimeout: time.Duration(config.client_api_request_timeout) * time.Millisecond,
 	}, peerAuthKey)
@@ -3745,6 +3752,11 @@ func storePosition() uint64 {
 	return uint64(C.pgraft_log_position_from_go())
 }
 
+// storeRevision is the store revision.
+func storeRevision() int64 {
+	return int64(C.pgraft_revision_from_go())
+}
+
 // linearizableRead waits until this node's store holds every write that was
 // committed anywhere in the cluster before the call.  A read of the store
 // that starts after it returns nil is linearizable.  It returns the read
@@ -4548,6 +4560,7 @@ func queueSnapshotRestore(snap raftpb.Snapshot, wait bool) bool {
 		if int(rc) == applyEnqueued {
 			logInfo("queued the restore of the state machine from the snapshot "+
 				"at index %d (%d bytes)", index, len(snap.Data))
+			clientWriter.snapshotInstalled(snap.Metadata.Term)
 			clientQueue.entryQueued(index)
 			return true
 		}
@@ -4599,11 +4612,15 @@ func applyEntry(entry raftpb.Entry) bool {
 	debugLog("applying committed entry: index=%d, term=%d, type=%s",
 		entry.Index, entry.Term, entry.Type.String())
 
+	// A client's write that ended up under another leader than it was meant
+	// for is skipped; see client_write.go.
+	skip, awaited := clientWriter.committed(entry.Term, entry.Data)
+
 	// Process different entry types
 	switch entry.Type {
 	case raftpb.EntryNormal:
 		// Apply to PostgreSQL on ALL nodes (leader + followers)
-		if len(entry.Data) == 0 {
+		if len(entry.Data) == 0 || skip {
 			if !enqueuePosition(entry.Index) {
 				return false
 			}
@@ -4620,6 +4637,9 @@ func applyEntry(entry raftpb.Entry) bool {
 		}
 		atomic.StoreUint64(&appliedIndex, entry.Index)
 		clientQueue.entryQueued(entry.Index)
+		if awaited || clientsWatching.Load() {
+			clientQueue.wake()
+		}
 		notifyWaiter(dataWaiters, string(entry.Data), nil)
 		debugLog("committed entry %d (%d bytes) enqueued for application",
 			entry.Index, len(entry.Data))
@@ -6011,8 +6031,15 @@ func handleConnectionMessages(nodeID uint64, conn net.Conn) {
 			return
 		}
 
+		// Not raft's: what the members tell each other for their clients.
+		if msg.Type == peerClientMessage {
+			receivePeerMessage(nodeID, msg.Context)
+			continue
+		}
+
 		debugLog("received %s from node %d (term %d)", msg.Type, nodeID, msg.Term)
 		notePeerHeard(msg.From)
+		clientMembers.heard(nodeID)
 
 		select {
 		case messageChan <- msg:

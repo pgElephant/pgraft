@@ -12,6 +12,7 @@ This section contains detailed documentation for operating pgraft clusters, from
 - [Complete Tutorial](tutorial.md){ .md-button .md-button--primary } — Step-by-step guide covering installation, configuration, and advanced usage scenarios
 - [Configuration Guide](configuration.md){ .md-button } — Complete reference of all configuration parameters and tuning guidelines
 - [SQL Functions](sql-functions.md){ .md-button } — Comprehensive reference for all SQL functions provided by pgraft
+- [etcd API](etcd-api.md){ .md-button } — The endpoints of etcd's JSON API that the client port serves, and how they differ from etcd
 - [Cluster Operations](cluster-operations.md){ .md-button } — Learn how to add/remove nodes, handle elections, and perform maintenance
 
 ## Quick Links

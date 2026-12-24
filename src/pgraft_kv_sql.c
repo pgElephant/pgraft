@@ -8,6 +8,7 @@
 #include "storage/proc.h"
 #include "access/tupdesc.h"
 #include "funcapi.h"
+#include "mb/pg_wchar.h"
 #include "utils/jsonb.h"
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_core.h"
@@ -93,6 +94,20 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 			 errhint("Check pgraft.command_status for client_id \"%s\".",
 					 client_id)));
 	return KV_OUTCOME_UNKNOWN;
+}
+
+/*
+ * A key or a value as text.  Clients of the etcd API may store bytes that are
+ * not text in this database's encoding; those are shown as bytea is.
+ */
+static text *
+bytes_to_text(const char *data, size_t len)
+{
+	char	   *str = pgraft_kv_bytes_to_text(data, len, GetDatabaseEncoding());
+	text	   *result = cstring_to_text(str);
+
+	pfree(str);
+	return result;
 }
 
 /*
@@ -190,8 +205,8 @@ pgraft_kv_get_sql(PG_FUNCTION_ARGS)
 {
 	text *key_text;
 	char *key;
-	char *value;
-	int64_t version;
+	pgraft_kv_item_t item;
+	bool found;
 	
 	/* Handle NULL values properly - check before getting arguments */
 	if (PG_ARGISNULL(0)) {
@@ -214,12 +229,12 @@ pgraft_kv_get_sql(PG_FUNCTION_ARGS)
 	consistent_read_if_asked(fcinfo, 1);
 
 	/* Get the value */
-	value = pgraft_kv_get(key, &version);
+	found = pgraft_kv_get_entry(key, &item, NULL);
 	
 	pfree(key);
 	
-	if (value != NULL) {
-		PG_RETURN_TEXT_P(cstring_to_text(value));
+	if (found) {
+		PG_RETURN_TEXT_P(bytes_to_text(item.value, item.value_len));
 	} else {
 		PG_RETURN_NULL();
 	}
@@ -528,6 +543,7 @@ conditional_write(FunctionCallInfo fcinfo, int op_type, char *key, char *value,
 	/* A key that does not exist has modification revision 0. */
 	memset(&compare, 0, sizeof(compare));
 	compare.key = key;
+	compare.key_len = strlen(key);
 	compare.target = PGRAFT_KV_TARGET_MOD;
 	compare.op = PGRAFT_KV_CMP_EQUAL;
 	compare.number = expected_revision;
@@ -535,7 +551,9 @@ conditional_write(FunctionCallInfo fcinfo, int op_type, char *key, char *value,
 	memset(&op, 0, sizeof(op));
 	op.type = op_type;
 	op.key = key;
+	op.key_len = strlen(key);
 	op.value = value;
+	op.value_len = value ? strlen(value) : 0;
 
 	memset(&txn, 0, sizeof(txn));
 	txn.ncompares = 1;
@@ -609,7 +627,9 @@ pgraft_kv_txn_sql(PG_FUNCTION_ARGS)
 	if (replicate_kv_txn(&txn, &succeeded, &revision, &response) != KV_OUTCOME_APPLIED)
 		PG_RETURN_NULL();
 
-	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(response)));
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
+										CStringGetDatum(pgraft_json_fit_encoding(response,
+																				 GetDatabaseEncoding()))));
 }
 
 /*
@@ -640,7 +660,7 @@ pgraft_kv_get_entry_sql(PG_FUNCTION_ARGS)
 
 	if (pgraft_kv_get_entry(key, &item, &revision))
 	{
-		values[0] = CStringGetTextDatum(item.value);
+		values[0] = PointerGetDatum(bytes_to_text(item.value, item.value_len));
 		values[1] = Int64GetDatum(item.create_revision);
 		values[2] = Int64GetDatum(item.mod_revision);
 		values[3] = Int64GetDatum(item.version);
@@ -767,10 +787,9 @@ return_range(FunctionCallInfo fcinfo, pgraft_kv_range_t *range, int argno)
 		CHECK_FOR_INTERRUPTS();
 
 		memset(nulls, 0, sizeof(nulls));
-		values[0] = PointerGetDatum(cstring_to_text_with_len(item->key, item->key_len));
+		values[0] = PointerGetDatum(bytes_to_text(item->key, item->key_len));
 		if (item->value != NULL)
-			values[1] = PointerGetDatum(cstring_to_text_with_len(item->value,
-																 item->value_len));
+			values[1] = PointerGetDatum(bytes_to_text(item->value, item->value_len));
 		else
 		{
 			values[1] = (Datum) 0;
@@ -899,6 +918,7 @@ pgraft_kv_delete_prefix_sql(PG_FUNCTION_ARGS)
 	memset(&op, 0, sizeof(op));
 	op.type = PGRAFT_KV_DELETE;
 	op.key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	op.key_len = strlen(op.key);
 	op.span = PGRAFT_KV_SPAN_PREFIX;
 
 	/* Too easily an unset variable to be taken as "delete everything". */

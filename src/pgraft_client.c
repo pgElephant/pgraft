@@ -16,6 +16,7 @@
 #include "postgres.h"
 
 #include "lib/stringinfo.h"
+#include "portability/instr_time.h"
 #include "storage/lwlock.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
@@ -26,6 +27,7 @@
 
 /* Requests served before the worker looks after its other duties. */
 #define PGRAFT_CLIENT_SERVE_MAX		64
+#define PGRAFT_CLIENT_SERVE_MS		20
 
 /* How often to try to open the port, and how many failures to log one of. */
 #define PGRAFT_CLIENT_RETRY_MS		5000
@@ -47,6 +49,12 @@ static int	pgraft_client_health(const char *data, size_t len, StringInfo answer)
 /* The handlers, by kind of request */
 static const pgraft_client_handler pgraft_client_handlers[] = {
 	[PGRAFT_CLIENT_REQ_HEALTH] = pgraft_client_health,
+	[PGRAFT_CLIENT_REQ_RANGE] = pgraft_client_range,
+	[PGRAFT_CLIENT_REQ_STATUS] = pgraft_client_status,
+	[PGRAFT_CLIENT_REQ_CHECK] = pgraft_client_check_write,
+	[PGRAFT_CLIENT_REQ_EVENTS] = pgraft_client_events,
+	[PGRAFT_CLIENT_REQ_LEASE] = pgraft_client_lease,
+	[PGRAFT_CLIENT_REQ_LEASES] = pgraft_client_leases,
 };
 
 static pgsocket client_wake_fd = PGINVALID_SOCKET;
@@ -65,11 +73,16 @@ pgraft_client_start(void)
 		return;
 
 	rc = pgraft_go_client_start(&fd, reason, sizeof(reason));
+
+	/*
+	 * Without an open port this node still serves what other members forward
+	 * to it as the leader.
+	 */
+	if (fd >= 0)
+		client_wake_fd = fd;
 	if (rc >= 0)
 	{
 		done = true;
-		if (rc == 0)
-			client_wake_fd = fd;
 		if (failures > 0)
 			ereport(LOG,
 					(errmsg("pgraft: the client port is open after %d failed attempts",
@@ -114,6 +127,8 @@ pgraft_client_serve(void)
 	static MemoryContext client_ctx = NULL;
 	MemoryContext caller_ctx = CurrentMemoryContext;
 	pgraft_client_request req;
+	instr_time	start;
+	instr_time	now;
 	int			n;
 
 	if (client_ctx == NULL)
@@ -121,11 +136,23 @@ pgraft_client_serve(void)
 										   "pgraft client request",
 										   ALLOCSET_DEFAULT_SIZES);
 
-	for (n = 0; n < PGRAFT_CLIENT_SERVE_MAX; n++)
+	INSTR_TIME_SET_CURRENT(start);
+	for (n = 0;; n++)
 	{
 		volatile int status = PGRAFT_CLIENT_UNKNOWN;
 		StringInfoData answer;
 
+		if (n > 0)
+		{
+			INSTR_TIME_SET_CURRENT(now);
+			INSTR_TIME_SUBTRACT(now, start);
+			if (n >= PGRAFT_CLIENT_SERVE_MAX ||
+				INSTR_TIME_GET_MILLISEC(now) >= PGRAFT_CLIENT_SERVE_MS)
+			{
+				pgraft_go_client_wake(true);
+				break;
+			}
+		}
 		if (!pgraft_go_client_next((uint64) pgraft_kv_get_log_position(), &req))
 			break;
 

@@ -20,11 +20,24 @@
  * pgraft_client.c and a constant in client_export.go.
  */
 #define PGRAFT_CLIENT_REQ_HEALTH	1	/* no payload, no answer: is it alive */
+#define PGRAFT_CLIENT_REQ_RANGE		2	/* read a range */
+#define PGRAFT_CLIENT_REQ_STATUS	3	/* revision, cluster ID, size */
+#define PGRAFT_CLIENT_REQ_CHECK		4	/* is there room for a raft entry */
+#define PGRAFT_CLIENT_REQ_EVENTS	5	/* read changes from the history */
+#define PGRAFT_CLIENT_REQ_LEASE		6	/* describe a lease */
+#define PGRAFT_CLIENT_REQ_LEASES	7	/* list the leases */
 
 /* Outcome of a request.  Anything but OK comes with a message as answer. */
 #define PGRAFT_CLIENT_OK			0
 #define PGRAFT_CLIENT_FAILED		1	/* the handler raised an ERROR */
 #define PGRAFT_CLIENT_UNKNOWN		2	/* no handler for the kind */
+#define PGRAFT_CLIENT_COMPACTED		3	/* a revision that is no longer kept */
+#define PGRAFT_CLIENT_FUTURE		4	/* a revision not reached yet */
+#define PGRAFT_CLIENT_NO_SPACE		5	/* pgraft.quota_backend_bytes */
+#define PGRAFT_CLIENT_NO_ANSWER		6	/* applied, but the outcome is lost */
+#define PGRAFT_CLIENT_NO_LEASE		7	/* no such lease */
+#define PGRAFT_CLIENT_LEASE_EXISTS	8	/* a grant of a lease there is */
+#define PGRAFT_CLIENT_DENIED		9	/* it would touch keys it may not */
 
 /* One request.  data is malloc'd, followed by a NUL, and the worker frees it. */
 typedef struct pgraft_client_request

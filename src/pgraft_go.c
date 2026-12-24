@@ -74,6 +74,8 @@ typedef int (*pgraft_go_apply_settings_func) (int tick_interval, int election_ti
 static pgraft_go_apply_settings_func pgraft_go_apply_settings_ptr = NULL;
 typedef int (*pgraft_go_client_start_func) (int *wake_fd, char *reason, unsigned long reason_size);
 static pgraft_go_client_start_func pgraft_go_client_start_ptr = NULL;
+typedef void (*pgraft_go_client_wake_func) (int again);
+static pgraft_go_client_wake_func pgraft_go_client_wake_ptr = NULL;
 typedef int (*pgraft_go_client_next_func) (unsigned long long applied, pgraft_client_request *req);
 static pgraft_go_client_next_func pgraft_go_client_next_ptr = NULL;
 typedef void (*pgraft_go_client_complete_func) (unsigned long long id, int status,
@@ -88,6 +90,11 @@ static pgraft_go_lease_mark_func pgraft_go_lease_changed_ptr = NULL;
 static pgraft_go_lease_granted_func pgraft_go_lease_granted_ptr = NULL;
 static pgraft_go_lease_removed_func pgraft_go_lease_removed_ptr = NULL;
 static pgraft_go_lease_load_func pgraft_go_lease_load_ptr = NULL;
+typedef int (*pgraft_go_client_awaits_func) (const char *client_id);
+static pgraft_go_client_awaits_func pgraft_go_client_awaits_ptr = NULL;
+typedef void (*pgraft_go_client_outcome_func) (const char *client_id, int status,
+											   const char *data, unsigned long len);
+static pgraft_go_client_outcome_func pgraft_go_client_outcome_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -128,6 +135,7 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_get_stats_ptr = NULL;
 	pgraft_go_apply_settings_ptr = NULL;
 	pgraft_go_client_start_ptr = NULL;
+	pgraft_go_client_wake_ptr = NULL;
 	pgraft_go_client_next_ptr = NULL;
 	pgraft_go_client_complete_ptr = NULL;
 	pgraft_go_lease_changing_ptr = NULL;
@@ -135,6 +143,8 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_lease_granted_ptr = NULL;
 	pgraft_go_lease_removed_ptr = NULL;
 	pgraft_go_lease_load_ptr = NULL;
+	pgraft_go_client_awaits_ptr = NULL;
+	pgraft_go_client_outcome_ptr = NULL;
 }
 
 /*
@@ -881,8 +891,8 @@ pgraft_go_apply_settings(int tick_interval, int election_timeout,
 
 /*
  * Open the client port.  Returns 0 and sets *wake_fd to a descriptor that is
- * readable while requests wait, 1 if no client port is configured, or -1 with
- * the reason.
+ * readable while requests wait, 1 if no client port is configured, in which
+ * case *wake_fd is set as well, or -1 with the reason.
  */
 int
 pgraft_go_client_start(int *wake_fd, char *reason, size_t reason_size)
@@ -894,14 +904,22 @@ pgraft_go_client_start(int *wake_fd, char *reason, size_t reason_size)
 		return -1;
 	}
 
-	/* All three or none, so that the other two need no check of their own. */
+	/* All or none, so that the others need no check of their own. */
 	if (pgraft_go_client_start_ptr == NULL)
 	{
+		pgraft_go_client_wake_ptr = (pgraft_go_client_wake_func)
+			dlsym(go_lib_handle, "pgraft_go_client_wake");
 		pgraft_go_client_next_ptr = (pgraft_go_client_next_func)
 			dlsym(go_lib_handle, "pgraft_go_client_next");
 		pgraft_go_client_complete_ptr = (pgraft_go_client_complete_func)
 			dlsym(go_lib_handle, "pgraft_go_client_complete");
-		if (pgraft_go_client_next_ptr != NULL && pgraft_go_client_complete_ptr != NULL)
+		pgraft_go_client_awaits_ptr = (pgraft_go_client_awaits_func)
+			dlsym(go_lib_handle, "pgraft_go_client_awaits");
+		pgraft_go_client_outcome_ptr = (pgraft_go_client_outcome_func)
+			dlsym(go_lib_handle, "pgraft_go_client_outcome");
+		if (pgraft_go_client_wake_ptr != NULL &&
+			pgraft_go_client_next_ptr != NULL && pgraft_go_client_complete_ptr != NULL &&
+			pgraft_go_client_awaits_ptr != NULL && pgraft_go_client_outcome_ptr != NULL)
 			pgraft_go_client_start_ptr = (pgraft_go_client_start_func)
 				dlsym(go_lib_handle, "pgraft_go_client_start");
 		if (pgraft_go_client_start_ptr == NULL)
@@ -915,9 +933,20 @@ pgraft_go_client_start(int *wake_fd, char *reason, size_t reason_size)
 }
 
 /*
+ * The worker has been woken by the descriptor and will now apply entries and
+ * take requests; or, with "again", it has left requests and wants to be woken
+ * at once.  Only for use after pgraft_go_client_start() has set a descriptor.
+ */
+void
+pgraft_go_client_wake(bool again)
+{
+	pgraft_go_client_wake_ptr(again ? 1 : 0);
+}
+
+/*
  * Take the next request from a client that a store which reflects the raft
  * log up to "applied" can serve.  Returns false if there is none.  Only for use
- * after pgraft_go_client_start() has returned 0.
+ * after pgraft_go_client_start() has set a descriptor.
  */
 bool
 pgraft_go_client_next(uint64 applied, pgraft_client_request *req)
@@ -1004,6 +1033,25 @@ pgraft_go_lease_load(const pgraft_go_lease *leases, size_t nleases)
 {
 	pgraft_go_resolve_leases();
 	pgraft_go_lease_load_ptr(leases, (unsigned long) nleases);
+}
+
+/*
+ * Whether a request on this node waits for the outcome of the raft entry
+ * with this client ID.  Entries are applied before the client port is open,
+ * and nobody can be waiting then.
+ */
+bool
+pgraft_go_client_awaits(const char *client_id)
+{
+	return pgraft_go_client_start_ptr != NULL &&
+		pgraft_go_client_awaits_ptr(client_id) != 0;
+}
+
+/* Deliver the outcome of such an entry; data is copied. */
+void
+pgraft_go_client_outcome(const char *client_id, int status, const char *data, size_t len)
+{
+	pgraft_go_client_outcome_ptr(client_id, status, data, (unsigned long) len);
 }
 
 int

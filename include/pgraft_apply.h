@@ -139,6 +139,7 @@ extern PGDLLEXPORT int pgraft_enqueue_snapshot_take_from_go(unsigned long long r
  */
 extern PGDLLEXPORT int pgraft_enqueue_position_from_go(unsigned long long raft_index);
 extern PGDLLEXPORT unsigned long long pgraft_log_position_from_go(void);
+extern PGDLLEXPORT long long pgraft_revision_from_go(void);
 extern PGDLLEXPORT char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len);
 
 /*

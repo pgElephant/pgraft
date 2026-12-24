@@ -155,6 +155,7 @@ object depends on it, so a Go change also recompiles the C sources.
 | `pgraft_util.c` | Utility functions |
 | `pgraft_go.c` | CGO wrapper for Go library |
 | `pgraft_client.c` | Serves requests from the client port in the worker |
+| `pgraft_client_kv.c` | Key/value requests of the client port, and the outcome of its writes |
 
 ### Header Files (`include/`)
 
@@ -176,6 +177,14 @@ object depends on it, so a Go change also recompiles the C sources.
 - `src/client_server.go` - HTTP server: endpoints, limits, streams, shutdown
 - `src/client_queue.go` - Queue from HTTP requests to the background worker
 - `src/client_export.go` - Functions the worker calls to run the client port
+- `src/client_etcd.go` - Endpoints of the etcd API for keys, members and status
+- `src/client_lease.go`, `src/client_watch.go` - Those for leases and watches
+- `src/client_message.go` - Reads, checks and builds the JSON messages
+- `src/client_access.go` - What a client may do
+- `src/client_worker.go` - Binary form of what goes to and from the worker
+- `src/client_write.go` - Proposes writes and waits for their outcome
+- `src/client_peer.go` - Forwards writes to the leader, and learns the
+  other members' client URLs
 
 Goroutines run on threads PostgreSQL does not know and must not call any
 PostgreSQL function. Code that serves HTTP therefore does not import

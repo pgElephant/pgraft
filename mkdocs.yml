@@ -156,6 +156,7 @@ nav:
     - Complete Tutorial: user-guide/tutorial.md
     - Configuration Reference: user-guide/configuration.md
     - SQL Functions: user-guide/sql-functions.md
+    - etcd API: user-guide/etcd-api.md
     - Cluster Operations: user-guide/cluster-operations.md
     - Cluster Script (Docker): user-guide/pgraft-cluster-script.md
   - Core Concepts:

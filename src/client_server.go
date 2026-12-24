@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -31,18 +32,29 @@ const (
 	clientIdleTimeout    = 2 * time.Minute // a connection between requests
 	clientStopTimeout    = time.Second     // for requests in progress at shutdown
 	clientLogInterval    = 10 * time.Second
+
+	// publicMaxBody is the most a client that need not authenticate may
+	// send, which is plenty for a name and a password.
+	publicMaxBody = 16 << 10
+
+	// strangerIdleTimeout is how long a connection on which no client has
+	// authenticated yet may keep the server waiting.
+	strangerIdleTimeout = 10 * time.Second
 )
 
 // Error codes, which are those of gRPC as in etcd's answers.
 const (
-	codeInvalidArgument  = 3
-	codeDeadlineExceeded = 4
-	codeNotFound         = 5
-	codePermissionDenied = 7
-	codeUnimplemented    = 12
-	codeInternal         = 13
-	codeUnavailable      = 14
-	codeUnauthenticated  = 16
+	codeInvalidArgument    = 3
+	codeDeadlineExceeded   = 4
+	codeNotFound           = 5
+	codePermissionDenied   = 7
+	codeResourceExhausted  = 8
+	codeFailedPrecondition = 9
+	codeOutOfRange         = 11
+	codeUnimplemented      = 12
+	codeInternal           = 13
+	codeUnavailable        = 14
+	codeUnauthenticated    = 16
 )
 
 // apiError is an error a handler returns for the client to see.  It is sent
@@ -61,7 +73,7 @@ func (e *apiError) httpStatus() int {
 		return e.status
 	}
 	switch e.code {
-	case codeInvalidArgument:
+	case codeInvalidArgument, codeFailedPrecondition, codeOutOfRange:
 		return http.StatusBadRequest
 	case codeDeadlineExceeded:
 		return http.StatusGatewayTimeout
@@ -69,6 +81,8 @@ func (e *apiError) httpStatus() int {
 		return http.StatusNotFound
 	case codePermissionDenied:
 		return http.StatusForbidden
+	case codeResourceExhausted:
+		return http.StatusTooManyRequests
 	case codeUnimplemented:
 		return http.StatusNotImplemented
 	case codeUnavailable:
@@ -90,8 +104,9 @@ var (
 // clientRequest is a request whose body has been read and whose sender has
 // been authenticated.
 type clientRequest struct {
-	user string // empty without authentication
-	body []byte
+	user  string // empty without authentication
+	body  []byte
+	query url.Values
 }
 
 // clientHandler answers a request with a value that is sent as JSON.  ctx
@@ -106,11 +121,12 @@ type clientStreamHandler func(ctx context.Context, st *clientStream) error
 
 // clientRoute is one endpoint.  It has either a handler or a stream handler.
 type clientRoute struct {
-	method string
-	path   string
-	public bool // answered without authentication
-	handle clientHandler
-	stream clientStreamHandler
+	method    string
+	path      string
+	public    bool // answered without authentication
+	usesStore bool // refused until the store has caught up
+	handle    clientHandler
+	stream    clientStreamHandler
 }
 
 // clientReply is what a handler returns to set the HTTP status itself.
@@ -125,11 +141,17 @@ type clientServer struct {
 	queue   *workerQueue
 	leader  func() uint64 // the raft leader's ID, 0 if there is none
 	maxBody func() int64  // most bytes in one message from a client
+	raft    raftSide
+	hub     *watchHub // reads new changes for all watches
+
+	clusterID atomic.Uint64 // 0 until it is known
+	caughtUp  atomic.Bool   // see catchUp
 
 	routes    map[string]map[string]clientRoute // by path, then method
 	http      *http.Server
 	listeners []net.Listener
 	conns     atomic.Int64
+	strangers atomic.Int64    // of these, the ones where nobody has authenticated
 	ctx       context.Context // ends when the server stops
 	cancel    context.CancelFunc
 	noise     logLimiter
@@ -137,6 +159,7 @@ type clientServer struct {
 
 func newClientServer(cfg *clientConfig, queue *workerQueue, leader func() uint64, maxBody func() int64) *clientServer {
 	s := &clientServer{cfg: cfg, queue: queue, leader: leader, maxBody: maxBody,
+		raft: liveRaft{}, hub: newWatchHub(),
 		routes: make(map[string]map[string]clientRoute)}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	for _, r := range s.clientRoutes() {
@@ -145,6 +168,7 @@ func newClientServer(cfg *clientConfig, queue *workerQueue, leader func() uint64
 	s.http = &http.Server{
 		Handler:           s,
 		BaseContext:       func(net.Listener) context.Context { return s.ctx },
+		ConnContext:       withConnection,
 		ReadHeaderTimeout: cfg.requestTimeout, // covers the TLS handshake too
 		IdleTimeout:       clientIdleTimeout,
 		MaxHeaderBytes:    clientMaxHeaderBytes,
@@ -158,9 +182,9 @@ func newClientServer(cfg *clientConfig, queue *workerQueue, leader func() uint64
 
 // clientRoutes lists the endpoints.
 func (s *clientServer) clientRoutes() []clientRoute {
-	return []clientRoute{
+	return append([]clientRoute{
 		{method: http.MethodGet, path: "/health", handle: s.serveHealth},
-	}
+	}, s.etcdRoutes()...)
 }
 
 func (s *clientServer) addRoute(r clientRoute) {
@@ -170,15 +194,19 @@ func (s *clientServer) addRoute(r clientRoute) {
 	s.routes[r.path][r.method] = r
 }
 
-// serveHealth reports the node as healthy if it knows a leader and its
-// background worker answers.  The body is the one etcd sends.
-func (s *clientServer) serveHealth(ctx context.Context, _ *clientRequest) (any, error) {
+// serveHealth reports the node as healthy if it knows a leader, serves the
+// store and its background worker answers.  The body is the one etcd sends, and so is the
+// meaning of ?serializable=true: the node is not asked to know a leader.
+func (s *clientServer) serveHealth(ctx context.Context, req *clientRequest) (any, error) {
 	type health struct {
 		Health string `json:"health"`
 		Reason string `json:"reason"`
 	}
-	if s.leader() == 0 {
+	if req.query.Get("serializable") != "true" && s.leader() == 0 {
 		return clientReply{http.StatusServiceUnavailable, health{"false", "RAFT NO LEADER"}}, nil
+	}
+	if !s.caughtUp.Load() {
+		return clientReply{http.StatusServiceUnavailable, health{"false", errNotCaughtUp.message}}, nil
 	}
 	if _, err := s.queue.do(ctx, workerReqHealth, nil, 0); err != nil {
 		logWarning("client health request failed: %v", err)
@@ -230,37 +258,83 @@ func (s *clientServer) stop() {
 
 // limitedListener closes connections beyond
 // pgraft.client_api_max_connections at once, so that the client can turn to
-// another member instead of waiting in the backlog.
+// another member instead of waiting in the backlog.  Connections on which
+// nobody has authenticated do not get the last quarter, so that they cannot
+// take the place of every client.
 type limitedListener struct {
 	net.Listener
 	s *clientServer
 }
 
 func (l *limitedListener) Accept() (net.Conn, error) {
+	most := int64(l.s.cfg.maxConnections)
 	for {
 		conn, err := l.Listener.Accept()
 		if err != nil {
 			return nil, err
 		}
-		if l.s.conns.Add(1) <= int64(l.s.cfg.maxConnections) {
+		all, strangers := l.s.conns.Add(1), l.s.strangers.Add(1)
+		if all <= most && strangers <= most-most/4 {
 			return &limitedConn{Conn: conn, s: l.s}, nil
 		}
 		l.s.conns.Add(-1)
+		l.s.strangers.Add(-1)
 		conn.Close()
-		l.s.noise.log("refused a client connection: there are %d already "+
-			"(pgraft.client_api_max_connections)", l.s.cfg.maxConnections)
+		l.s.noise.log("refused a client connection: there are %d already, %d of them not authenticated "+
+			"(pgraft.client_api_max_connections)", all-1, strangers-1)
 	}
 }
 
 type limitedConn struct {
 	net.Conn
-	s    *clientServer
-	once sync.Once
+	s *clientServer
+
+	mu     sync.Mutex
+	known  bool // a client has authenticated
+	closed bool
 }
 
 func (c *limitedConn) Close() error {
-	c.once.Do(func() { c.s.conns.Add(-1) })
+	c.mu.Lock()
+	if !c.closed {
+		c.s.conns.Add(-1)
+		if !c.known {
+			c.s.strangers.Add(-1)
+		}
+	}
+	c.closed = true
+	c.mu.Unlock()
 	return c.Conn.Close()
+}
+
+func (c *limitedConn) authenticated() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.known && !c.closed {
+		c.s.strangers.Add(-1)
+	}
+	c.known = true
+}
+
+// SetReadDeadline is how net/http limits the wait for a request.
+func (c *limitedConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	known := c.known
+	c.mu.Unlock()
+	if limit := time.Now().Add(strangerIdleTimeout); !known && t.After(limit) {
+		t = limit
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+type connectionKey struct{}
+
+// withConnection lets a request find its connection.
+func withConnection(ctx context.Context, conn net.Conn) context.Context {
+	if secure, ok := conn.(*tls.Conn); ok {
+		conn = secure.NetConn()
+	}
+	return context.WithValue(ctx, connectionKey{}, conn)
 }
 
 // ServeHTTP takes a request through the limits and authentication to its
@@ -311,19 +385,30 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.sendError(tw, errBadToken)
 			return
 		}
+		if conn, ok := r.Context().Value(connectionKey{}).(*limitedConn); ok {
+			conn.authenticated()
+			rc.SetReadDeadline(time.Now().Add(s.cfg.requestTimeout))
+		}
+	}
+	if route.usesStore && !s.caughtUp.Load() {
+		s.sendError(tw, errNotCaughtUp)
+		return
 	}
 	if route.stream != nil {
 		s.serveStream(tw, r, rc, user, route.stream)
 	} else {
-		s.serveRequest(tw, r, rc, user, route.handle)
+		s.serveRequest(tw, r, rc, user, route)
 	}
 }
 
-func (s *clientServer) serveRequest(w *trackingWriter, r *http.Request, rc *http.ResponseController, user string, handle clientHandler) {
+func (s *clientServer) serveRequest(w *trackingWriter, r *http.Request, rc *http.ResponseController, user string, route clientRoute) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.requestTimeout)
 	defer cancel()
 
 	limit := s.maxBody()
+	if route.public {
+		limit = min(limit, publicMaxBody)
+	}
 	if r.ContentLength > limit {
 		w.Header().Set("Connection", "close")
 		s.sendError(w, errRequestTooLarge)
@@ -346,7 +431,7 @@ func (s *clientServer) serveRequest(w *trackingWriter, r *http.Request, rc *http
 	// and must not report a deadline as that.
 	rc.SetReadDeadline(time.Time{})
 
-	value, err := handle(ctx, &clientRequest{user: user, body: body})
+	value, err := route.handle(ctx, &clientRequest{user: user, body: body, query: r.URL.Query()})
 	rc.SetWriteDeadline(time.Now().Add(s.cfg.requestTimeout))
 	if err != nil {
 		s.sendError(w, err)
@@ -370,14 +455,19 @@ func (s *clientServer) sendJSON(w http.ResponseWriter, status int, value any) {
 	w.Write(data)
 }
 
-// sendError answers with an error.  One that is not an apiError is logged,
-// and the client is told only that something failed.
-func (s *clientServer) sendError(w http.ResponseWriter, err error) {
+// clientError returns what a client is told about an error.  One that is not
+// an apiError is logged, and the client learns only that something failed.
+func (s *clientServer) clientError(err error) *apiError {
 	var e *apiError
 	if !errors.As(err, &e) {
 		logError("client request failed: %v", err)
 		e = errInternal
 	}
+	return e
+}
+
+func (s *clientServer) sendError(w http.ResponseWriter, err error) {
+	e := s.clientError(err)
 	s.sendJSON(w, e.httpStatus(), struct {
 		Error   string `json:"error"`
 		Code    int    `json:"code"`
@@ -403,6 +493,8 @@ type clientStream struct {
 	w   *trackingWriter
 	rc  *http.ResponseController
 	err atomic.Pointer[apiError]
+
+	lost bool // a message could not be sent
 }
 
 // send writes one value to the client.  Only the goroutine the handler runs on
@@ -417,10 +509,25 @@ func (st *clientStream) send(value any) error {
 	if !st.w.begun {
 		st.w.Header().Set("Content-Type", "application/json")
 	}
-	if _, err := st.w.Write(append(data, '\n')); err != nil {
-		return err
+	_, err = st.w.Write(append(data, '\n'))
+	if err == nil {
+		err = st.rc.Flush()
 	}
-	return st.rc.Flush()
+	st.lost = st.lost || err != nil
+	return err
+}
+
+// streamError gives an error the form it has in a stream.
+func streamError(e *apiError) any {
+	type status struct {
+		GRPCCode   int    `json:"grpc_code"`
+		HTTPCode   int    `json:"http_code"`
+		Message    string `json:"message"`
+		HTTPStatus string `json:"http_status"`
+	}
+	return struct {
+		Error status `json:"error"`
+	}{status{e.code, e.httpStatus(), e.message, http.StatusText(e.httpStatus())}}
 }
 
 // receive reads the request body until it ends, fails or ctx ends.
@@ -501,7 +608,14 @@ func (s *clientServer) serveStream(w *trackingWriter, r *http.Request, rc *http.
 	if refused := st.err.Load(); refused != nil {
 		err = refused
 	}
-	if err == nil || w.begun {
+	if err == nil || st.lost {
+		return
+	}
+	if w.begun {
+		// The status has been sent, so the error is one more message.
+		if r.Context().Err() == nil {
+			st.send(streamError(s.clientError(err)))
+		}
 		return
 	}
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {

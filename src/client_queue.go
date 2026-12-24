@@ -12,8 +12,10 @@ package main
 //
 // The worker sleeps in WaitLatchOrSocket.  SetLatch is not an option to wake
 // it: it is written for the threads and signal handlers of PostgreSQL itself.
-// So the worker also waits for a pipe to become readable, and the pipe holds
-// one byte for as long as there may be a request it can take.
+// So the worker also waits for a pipe to become readable, which gets a byte
+// when a request or an entry that one waits for arrives.  The worker empties
+// the pipe first, then applies the entries it has and then takes requests, so
+// that whatever arrives meanwhile wakes it again.
 
 import (
 	"context"
@@ -117,8 +119,7 @@ func (q *workerQueue) withdraw(req *workerRequest) {
 }
 
 // next returns the oldest request that can be served by a store that reflects
-// the raft log up to "applied", or nil.  The pipe is emptied only when there is
-// none, so a worker that stops early is woken again at once.
+// the raft log up to "applied", or nil.
 func (q *workerQueue) next(applied uint64) *workerRequest {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -129,11 +130,17 @@ func (q *workerQueue) next(applied uint64) *workerRequest {
 			return req
 		}
 	}
+	return nil
+}
+
+// awake empties the pipe: the worker is about to look at everything there is.
+func (q *workerQueue) awake() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.signalled {
 		q.pipe.clear()
 		q.signalled = false
 	}
-	return nil
 }
 
 // complete delivers the worker's answer.  The request may have been given up
@@ -159,6 +166,14 @@ func (q *workerQueue) entryQueued(index uint64) {
 	if len(q.waiting) > 0 {
 		q.wakeLocked()
 	}
+}
+
+// wake wakes the worker, which applies the entries it has been given and then
+// looks for requests.
+func (q *workerQueue) wake() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.wakeLocked()
 }
 
 // lastQueuedEntry returns the last raft entry handed to the apply queue.
