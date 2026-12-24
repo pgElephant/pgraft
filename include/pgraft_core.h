@@ -23,9 +23,7 @@ typedef enum
 	COMMAND_INIT = 1,			/* no longer queued; raft starts with the worker */
 	COMMAND_ADD_NODE = 2,
 	COMMAND_REMOVE_NODE = 3,
-	COMMAND_LOG_APPEND = 4,
-	COMMAND_LOG_COMMIT = 5,
-	COMMAND_LOG_APPLY = 6,
+	/* 4 to 6 were the log commands of 2.0 */
 	COMMAND_SHUTDOWN = 7,
 	COMMAND_KV_PUT = 8,
 	COMMAND_KV_DELETE = 9,
@@ -49,11 +47,6 @@ typedef enum
 	((type) == COMMAND_ADD_NODE || (type) == COMMAND_REMOVE_NODE || \
 	 (type) == COMMAND_ADD_LEARNER || (type) == COMMAND_PROMOTE_LEARNER)
 
-/* Commands on the log of pgraft.log_append(), which raft does not use */
-#define PGRAFT_IS_LOG_COMMAND(type) \
-	((type) == COMMAND_LOG_APPEND || (type) == COMMAND_LOG_COMMIT || \
-	 (type) == COMMAND_LOG_APPLY)
-
 /* Command status enum */
 typedef enum
 {
@@ -72,9 +65,6 @@ typedef struct
 	char		address[256];
 	int			port;
 	char		cluster_id[256];
-	/* Log operation fields */
-	char		log_data[1024];		/* For log append/commit data */
-	int64		log_index;			/* Term to append with, or index */
 	/* KV operation fields */
 	char		kv_key[256];		/* For KV operations */
 
@@ -302,8 +292,6 @@ pgraft_worker_state_t *pgraft_worker_get_state(void);
 /* Command queue functions */
 bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port,
 								 const char *cluster_id, const char *client_id);
-bool		pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int64 log_index,
-									 const char *client_id);
 bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload, size_t payload_len, const char *client_id);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
 bool		pgraft_queue_is_empty(void);
@@ -400,7 +388,6 @@ uint32		pgraft_wait_event_kv_apply(void);
 uint32		pgraft_wait_event_kv_watch(void);
 uint32		pgraft_wait_event_membership_change(void);
 uint32		pgraft_wait_event_leadership_transfer(void);
-uint32		pgraft_wait_event_log_command(void);
 
 /* Update cluster state from Go layer */
 void		pgraft_update_shared_memory_from_go(void);

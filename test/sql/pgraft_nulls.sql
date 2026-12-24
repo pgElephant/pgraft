@@ -17,11 +17,6 @@ SELECT pgraft.add_learner(NULL, NULL, NULL) IS NULL AS add_learner,
        pgraft.add_learner(4, NULL, 7001) IS NULL AS add_learner_address,
        pgraft.promote_learner(NULL) IS NULL AS promote_learner;
 
-SELECT pgraft.log_append(NULL, NULL) IS NULL AS log_append,
-       pgraft.log_commit(NULL) IS NULL AS log_commit,
-       pgraft.log_apply(NULL) IS NULL AS log_apply,
-       pgraft.log_get_entry(NULL) IS NULL AS log_get_entry;
-
 SELECT pgraft.kv_put(NULL, 'v') IS NULL AS kv_put_key,
        pgraft.kv_put('k', NULL) IS NULL AS kv_put_value,
        pgraft.kv_get(NULL) IS NULL AS kv_get,

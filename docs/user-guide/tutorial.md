@@ -519,18 +519,15 @@ for port in 5433 5434 5435; do
             FROM pgraft.get_cluster_status();
         " 2>/dev/null
         
-        # Get log statistics
+        # Get the progress of the other members (rows on the leader only)
         psql -h 127.0.0.1 -p $port -U postgres -c "
             SELECT 
-                log_size,
-                last_index,
-                commit_index,
-                last_applied,
-                replicated,
-                committed,
-                applied,
-                errors
-            FROM pgraft.log_get_stats();
+                node_id,
+                state,
+                match_index,
+                lag_entries,
+                last_contact_ms
+            FROM pgraft.peer_stats;
         " 2>/dev/null
         
         echo ""

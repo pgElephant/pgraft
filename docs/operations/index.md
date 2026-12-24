@@ -51,7 +51,7 @@ SELECT
 ```sql
 SELECT * FROM pgraft.get_cluster_status();
 SELECT * FROM pgraft.get_nodes();
-SELECT * FROM pgraft.log_get_stats();
+SELECT * FROM pgraft.peer_stats;  -- has rows on the leader only
 ```
 
 ### Common Issues
@@ -143,7 +143,7 @@ pgraft provides SQL functions for monitoring:
 
 - `pgraft.get_cluster_status()` - Overall cluster state
 - `pgraft.get_nodes()` - All cluster members
-- `pgraft.log_get_stats()` - Log statistics
+- `pgraft.peer_stats` - On the leader, the progress and lag of every other member
 - `pgraft.get_worker_state()` - Background worker status
 - `pgraft.is_leader()` - Leadership status
 

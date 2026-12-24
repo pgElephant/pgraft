@@ -585,7 +585,6 @@ pgraft_core_get_shared_memory(void)
 /* Commands whose kv_client_id is set by the caller and may be looked up */
 #define PGRAFT_HAS_CLIENT_ID(c) \
 	(PGRAFT_IS_KV_COMMAND(c) || PGRAFT_IS_MEMBERSHIP_COMMAND((c)->type) || \
-	 PGRAFT_IS_LOG_COMMAND((c)->type) || \
 	 (c)->type == COMMAND_TRANSFER_LEADERSHIP)
 
 /*

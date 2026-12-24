@@ -33,7 +33,6 @@
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_state.h"
-#include "../include/pgraft_log.h"
 #include "../include/pgraft_guc.h"
 #include "../include/pgraft_json.h"
 
@@ -56,17 +55,6 @@ PG_FUNCTION_INFO_V1(pgraft_get_queue_status);
 PG_FUNCTION_INFO_V1(pgraft_get_command_status_sql);
 PG_FUNCTION_INFO_V1(pgraft_get_apply_queue_stats);
 PG_FUNCTION_INFO_V1(pgraft_get_version);
-
-/* Function info macros for log functions */
-PG_FUNCTION_INFO_V1(pgraft_log_append);
-PG_FUNCTION_INFO_V1(pgraft_log_commit);
-PG_FUNCTION_INFO_V1(pgraft_log_apply);
-PG_FUNCTION_INFO_V1(pgraft_log_get_entry_sql);
-PG_FUNCTION_INFO_V1(pgraft_log_get_stats_table);
-PG_FUNCTION_INFO_V1(pgraft_log_get_replication_status_table);
-
-/* Background worker functions - removed as they are now handled automatically */
-PG_FUNCTION_INFO_V1(pgraft_log_sync_with_leader_sql);
 
 /* New function to get nodes from Go Raft layer (works on replicas) */
 PG_FUNCTION_INFO_V1(pgraft_get_nodes_from_raft);
@@ -986,204 +974,13 @@ PGRAFT_REMOVED_FUNCTION(pgraft_test, "pgraft.test()")
 PGRAFT_REMOVED_FUNCTION(pgraft_set_debug, "pgraft.set_debug()")
 PGRAFT_REMOVED_FUNCTION(pgraft_replicate_entry_func, "pgraft.replicate_entry()")
 PGRAFT_REMOVED_FUNCTION(pgraft_record_applied_index_func, "pgraft.record_applied_index()")
-
-/*
- * The log of pgraft.log_append(), kept in shared memory on this node only.
- * raft has its own log and uses nothing of this one.
- *
- * Hand a command on it to the background worker and wait for the outcome:
- * true if it was carried out, false with a warning if it was not, and NULL
- * if no outcome was reported within pgraft.write_timeout.
- */
-static Datum
-pgraft_run_log_command(FunctionCallInfo fcinfo, COMMAND_TYPE type,
-					   const char *data, int64 index)
-{
-	static uint64 call_counter = 0;
-	char		client_id[64];
-	pgraft_command_t cmd;
-
-	snprintf(client_id, sizeof(client_id), "pg_%d_l" UINT64_FORMAT,
-			 MyProcPid, ++call_counter);
-
-	if (!pgraft_queue_log_command(type, data, index, client_id))
-		ereport(ERROR,
-				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-				 errmsg("pgraft: could not queue the log command"),
-				 errhint("The command queue is full; try again later.")));
-
-	switch (pgraft_wait_for_command(client_id, pgraft_wait_event_log_command(), &cmd))
-	{
-		case PGRAFT_WAIT_APPLIED:
-			PG_RETURN_BOOL(true);
-		case PGRAFT_WAIT_FAILED:
-			ereport(WARNING, (errmsg("pgraft: %s", cmd.error_message)));
-			PG_RETURN_BOOL(false);
-		case PGRAFT_WAIT_TIMED_OUT:
-			break;
-	}
-
-	ereport(WARNING,
-			(errmsg("pgraft: log command was not confirmed within %d ms",
-					pgraft_write_timeout),
-			 errdetail("It may still take effect later."),
-			 errhint("Check pgraft.command_status for client_id \"%s\".",
-					 client_id)));
-	PG_RETURN_NULL();
-}
-
-/*
- * Append log entry
- */
-Datum
-pgraft_log_append(PG_FUNCTION_ARGS)
-{
-    int64_t term;
-    text *data_text;
-    char *data;
-    
-    /* Declared STRICT; guard anyway in case of an older declaration. */
-    if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
-        PG_RETURN_NULL();
-    
-    term = PG_GETARG_INT64(0);
-    data_text = PG_GETARG_TEXT_PP(1);
-    data = text_to_cstring(data_text);
-
-    /*
-     * The queued command and the log entry both hold at most 1023 bytes;
-     * reject longer data here rather than truncating it silently.
-     */
-    if (strlen(data) >= sizeof(((pgraft_log_entry_t *) 0)->data))
-        ereport(ERROR,
-                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-                 errmsg("pgraft: log entry data is too long (%zu bytes, maximum %zu)",
-                        strlen(data), sizeof(((pgraft_log_entry_t *) 0)->data) - 1)));
-
-    return pgraft_run_log_command(fcinfo, COMMAND_LOG_APPEND, data, term);
-}
-
-/*
- * Commit log entry
- */
-Datum
-pgraft_log_commit(PG_FUNCTION_ARGS)
-{
-    return pgraft_run_log_command(fcinfo, COMMAND_LOG_COMMIT, NULL, PG_GETARG_INT64(0));
-}
-
-/*
- * Apply log entry
- */
-Datum
-pgraft_log_apply(PG_FUNCTION_ARGS)
-{
-    return pgraft_run_log_command(fcinfo, COMMAND_LOG_APPLY, NULL, PG_GETARG_INT64(0));
-}
-
-/*
- * Get log entry
- */
-Datum
-pgraft_log_get_entry_sql(PG_FUNCTION_ARGS)
-{
-    int64_t index = PG_GETARG_INT64(0);
-    pgraft_log_entry_t entry;
-    StringInfoData result;
-    
-    if (pgraft_log_get_entry(index, &entry) != 0) {
-        elog(ERROR, "pgraft: failed to get log entry %lld", (long long)index);
-        PG_RETURN_NULL();
-    }
-    initStringInfo(&result);
-    
-    appendStringInfo(&result, "Index: %lld, Term: %lld, Timestamp: %lld, Data: %s, Committed: %s, Applied: %s",
-                    (long long)entry.index, (long long)entry.term, (long long)entry.timestamp, entry.data,
-                    entry.committed ? "yes" : "no", entry.applied ? "yes" : "no");
-    
-    PG_RETURN_TEXT_P(cstring_to_text(result.data));
-}
-
-
-/*
- * Get log statistics as table with individual columns
- */
-Datum
-pgraft_log_get_stats_table(PG_FUNCTION_ARGS)
-{
-    pgraft_log_stats_t stats;
-    TupleDesc	tupdesc;
-    Datum		values[8];
-    bool		nulls[8];
-    HeapTuple	tuple;
-    
-    if (pgraft_log_get_statistics(&stats) != 0) {
-        elog(ERROR, "pgraft: failed to get log statistics");
-        PG_RETURN_NULL();
-    }
-    
-    /* Build tuple descriptor */
-    if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-        elog(ERROR, "pgraft: return type must be a row type");
-    
-    /* Prepare values */
-    values[0] = Int64GetDatum(stats.log_size);
-    values[1] = Int64GetDatum(stats.last_index);
-    values[2] = Int64GetDatum(stats.commit_index);
-    values[3] = Int64GetDatum(stats.last_applied);
-    values[4] = Int64GetDatum(stats.entries_replicated);
-    values[5] = Int64GetDatum(stats.entries_committed);
-    values[6] = Int64GetDatum(stats.entries_applied);
-    values[7] = Int64GetDatum(stats.replication_errors);
-    
-    /* Set nulls */
-    memset(nulls, 0, sizeof(nulls));
-    
-    /* Build and return tuple */
-    tuple = heap_form_tuple(tupdesc, values, nulls);
-    PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
-}
-
-
-/*
- * Get replication status as table with individual columns
- */
-Datum
-pgraft_log_get_replication_status_table(PG_FUNCTION_ARGS)
-{
-    pgraft_log_stats_t stats;
-    TupleDesc	tupdesc;
-    Datum		values[8];
-    bool		nulls[8];
-    HeapTuple	tuple;
-    
-    if (pgraft_log_get_statistics(&stats) != 0) {
-        elog(ERROR, "pgraft: failed to get replication status");
-        PG_RETURN_NULL();
-    }
-    
-    /* Build tuple descriptor */
-    if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-        elog(ERROR, "pgraft: return type must be a row type");
-    
-    /* Prepare values */
-    values[0] = Int64GetDatum(stats.log_size);
-    values[1] = Int64GetDatum(stats.last_index);
-    values[2] = Int64GetDatum(stats.commit_index);
-    values[3] = Int64GetDatum(stats.last_applied);
-    values[4] = Int64GetDatum(stats.entries_replicated);
-    values[5] = Int64GetDatum(stats.entries_committed);
-    values[6] = Int64GetDatum(stats.entries_applied);
-    values[7] = Int64GetDatum(stats.replication_errors);
-    
-    /* Set nulls */
-    memset(nulls, 0, sizeof(nulls));
-    
-    /* Build and return tuple */
-    tuple = heap_form_tuple(tupdesc, values, nulls);
-    PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
-}
-
+PGRAFT_REMOVED_FUNCTION(pgraft_log_append, "pgraft.log_append()")
+PGRAFT_REMOVED_FUNCTION(pgraft_log_commit, "pgraft.log_commit()")
+PGRAFT_REMOVED_FUNCTION(pgraft_log_apply, "pgraft.log_apply()")
+PGRAFT_REMOVED_FUNCTION(pgraft_log_get_entry_sql, "pgraft.log_get_entry()")
+PGRAFT_REMOVED_FUNCTION(pgraft_log_get_stats_table, "pgraft.log_get_stats()")
+PGRAFT_REMOVED_FUNCTION(pgraft_log_get_replication_status_table, "pgraft.log_get_replication_status()")
+PGRAFT_REMOVED_FUNCTION(pgraft_log_sync_with_leader_sql, "pgraft.log_sync_with_leader()")
 
 /*
  * pgraft.get_queue_status()
@@ -1234,7 +1031,6 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 			int32		node_id;
 			int32		port;
 			char		address[sizeof(((pgraft_command_t *) 0)->address)];
-			char		log_data[sizeof(((pgraft_command_t *) 0)->log_data)];
 		} queue_row;
 		queue_row  *rows = palloc(sizeof(queue_row) * MAX_COMMANDS);
 		int			nrows;
@@ -1250,7 +1046,6 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 			rows[i].node_id = cmd->node_id;
 			rows[i].port = cmd->port;
 			memcpy(rows[i].address, cmd->address, sizeof(rows[i].address));
-			memcpy(rows[i].log_data, cmd->log_data, sizeof(rows[i].log_data));
 		}
 		SpinLockRelease(&state->mutex);
 
@@ -1260,15 +1055,18 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 			bool		nulls[6];
 
 			memset(nulls, 0, sizeof(nulls));
+
+			/* Until the extension is updated, 2.0 declares a sixth column. */
+			values[5] = (Datum) 0;
+			nulls[5] = true;
+
 			rows[i].address[sizeof(rows[i].address) - 1] = '\0';
-			rows[i].log_data[sizeof(rows[i].log_data) - 1] = '\0';
 
 			values[0] = Int32GetDatum(i);
 			values[1] = Int32GetDatum(rows[i].type);
 			values[2] = Int32GetDatum(rows[i].node_id);
 			values[3] = CStringGetTextDatum(rows[i].address);
 			values[4] = Int32GetDatum(rows[i].port);
-			values[5] = CStringGetTextDatum(rows[i].log_data);
 
 			tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 		}
@@ -1281,20 +1079,6 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 	return (Datum) 0;
 }
 
-
-/*
- * Sync with leader
- */
-Datum
-pgraft_log_sync_with_leader_sql(PG_FUNCTION_ARGS)
-{
-    if (pgraft_log_sync_with_leader() != 0) {
-        elog(ERROR, "pgraft: failed to sync with leader");
-        PG_RETURN_BOOL(false);
-    }
-
-    PG_RETURN_BOOL(true);
-}
 
 /* Network worker functions removed - handled automatically by background worker */
 
@@ -1354,12 +1138,6 @@ pgraft_command_type_name(COMMAND_TYPE type)
 			return "add_learner";
 		case COMMAND_PROMOTE_LEARNER:
 			return "promote_learner";
-		case COMMAND_LOG_APPEND:
-			return "log_append";
-		case COMMAND_LOG_COMMIT:
-			return "log_commit";
-		case COMMAND_LOG_APPLY:
-			return "log_apply";
 		case COMMAND_SHUTDOWN:
 			return "shutdown";
 		case COMMAND_KV_PUT:

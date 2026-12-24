@@ -46,9 +46,6 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.get_stats()` | `PUBLIC` |
 | `pgraft.get_peer_stats()` | `PUBLIC` |
 | `pgraft.get_applied_index()` | `PUBLIC` |
-| `pgraft.log_get_entry(bigint)` | `PUBLIC` |
-| `pgraft.log_get_stats()` | `PUBLIC` |
-| `pgraft.log_get_replication_status()` | `PUBLIC` |
 | `pgraft.kv_get(text)` | `PUBLIC` |
 | `pgraft.kv_exists(text)` | `PUBLIC` |
 | `pgraft.kv_list_keys()` | `PUBLIC` |
@@ -76,10 +73,6 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.transfer_leadership()` | superuser, or granted roles |
 | `pgraft.add_learner(integer, text, integer)` | superuser, or granted roles |
 | `pgraft.promote_learner(integer)` | superuser, or granted roles |
-| `pgraft.log_append(bigint, text)` | superuser, or granted roles |
-| `pgraft.log_commit(bigint)` | superuser, or granted roles |
-| `pgraft.log_apply(bigint)` | superuser, or granted roles |
-| `pgraft.log_sync_with_leader()` | superuser, or granted roles |
 | `pgraft.kv_put(text, text)` | superuser, or granted roles |
 | `pgraft.kv_put(text, text, bigint)` | superuser, or granted roles |
 | `pgraft.kv_delete(text)` | superuser, or granted roles |
@@ -416,125 +409,6 @@ SELECT pgraft.get_version();
 ```
 
 **Returns:** `text` - Version string
-
----
-
-## Log Functions
-
-These functions work on a log of their own, in the shared memory of the
-node they are called on. It is **not the raft log**: its entries are not
-replicated, nothing in pgraft reads them, and a server restart empties it.
-It keeps the last 1000 entries. To replicate data use the
-[key/value store](#key-value-store-functions).
-
-`pgraft.log_append()`, `pgraft.log_commit()` and `pgraft.log_apply()` hand
-their change to the background worker and wait for it, at most
-`pgraft.write_timeout`; see [Waiting for a commit](#waiting-for-a-commit).
-They return `true` once it is done, `false`, with a warning that gives the
-reason, if it was refused, and `NULL`, with a warning, if there was no
-outcome in time.
-
-### `pgraft.log_append(term bigint, data text)`
-Append an entry with this term and data, at most 1023 bytes. It gets the
-index after the last one, which `last_index` of `pgraft.log_get_stats()`
-shows.
-
-```sql
-SELECT pgraft.log_append(1, 'test data');
-```
-
-**Returns:** `boolean`
-
----
-
-### `pgraft.log_commit(index bigint)`
-Mark an entry as committed. Refused if the log does not have it.
-
-```sql
-SELECT pgraft.log_commit(100);
-```
-
-**Returns:** `boolean`
-
----
-
-### `pgraft.log_apply(index bigint)`
-Mark a committed entry as applied. Refused if the log does not have the
-entry or it is not committed.
-
-```sql
-SELECT pgraft.log_apply(100);
-```
-
-**Returns:** `boolean`
-
----
-
-### `pgraft.log_get_entry(index bigint)`
-Get an entry of this log. An index that is not in the log is an error.
-
-```sql
-SELECT pgraft.log_get_entry(100);
-```
-
-**Returns:** `text` - one line with the entry, for example
-`Index: 100, Term: 1, Timestamp: 818000000000000, Data: test data, Committed: yes, Applied: no`.
-The timestamp is in microseconds since 2000-01-01 00:00 UTC.
-
----
-
-### `pgraft.log_get_stats()`
-Get the size, indexes and counters of this log.
-
-```sql
-SELECT * FROM pgraft.log_get_stats();
-```
-
-**Returns TABLE:**
-
-| Column        | Type   | Description                              |
-|---------------|--------|------------------------------------------|
-| log_size      | bigint | Entries currently in the log             |
-| last_index    | bigint | Index of the newest entry                |
-| commit_index  | bigint | Highest index marked as committed        |
-| last_applied  | bigint | Highest index marked as applied          |
-| replicated    | bigint | Always 0; the log is not replicated      |
-| committed     | bigint | Calls that committed an entry            |
-| applied       | bigint | Calls that applied an entry              |
-| errors        | bigint | Always 0                                 |
-
----
-
-### `pgraft.log_get_replication_status()`
-The same as `pgraft.log_get_stats()`, for this node only.
-
-```sql
-SELECT * FROM pgraft.log_get_replication_status();
-```
-
-**Returns TABLE:**
-
-| Column        | Type   | Description                              |
-|---------------|--------|------------------------------------------|
-| log_size      | bigint | Entries currently in the log             |
-| last_index    | bigint | Index of the newest entry                |
-| commit_index  | bigint | Highest index marked as committed        |
-| last_applied  | bigint | Highest index marked as applied          |
-| replicated    | bigint | Always 0; the log is not replicated      |
-| committed     | bigint | Calls that committed an entry            |
-| applied       | bigint | Calls that applied an entry              |
-| errors        | bigint | Always 0                                 |
-
----
-
-### `pgraft.log_sync_with_leader()`
-Does nothing and returns `true`.
-
-```sql
-SELECT pgraft.log_sync_with_leader();
-```
-
-**Returns:** `boolean`
 
 ---
 
@@ -1527,7 +1401,6 @@ SELECT * FROM pgraft.get_queue_status();
 | node_id      | integer | Node the command refers to, or 0              |
 | address      | text    | Node address, for membership commands         |
 | port         | integer | Node port, for membership commands            |
-| log_data     | text    | Data, for `pgraft.log_append()`               |
 
 ---
 
@@ -1640,9 +1513,9 @@ against etcd needs little or no translation.
 
 In `pgraft.endpoint_status` and `pgraft.cluster_info`, `"raftIndex"` is
 NULL: pgraft does not expose the last entry in the Raft log to SQL. Use
-`"raftAppliedIndex"` for the last entry applied locally. The `last_index`
-in `pgraft.log_get_stats()` describes the separate log used by the legacy
-`pgraft.log_append()` function.
+`"raftAppliedIndex"` for the last entry applied locally. On
+the leader, `match_index` of `pgraft.peer_stats` shows what every other
+member has.
 
 ```sql
 SELECT * FROM pgraft.member_list;
@@ -1679,7 +1552,6 @@ a single row rather than a function call.
 | `pgraft.cluster_overview` | the same, trimmed to what a dashboard needs |
 | `pgraft.worker_status` | `worker_state`, `is_running` |
 | `pgraft.nodes` | `pgraft.get_nodes()`, each member's role and progress included, plus the current term and state |
-| `pgraft.log_status` | size and indexes of the log of `pgraft.log_append()`, not of the raft log |
 | `pgraft.kv_store_status` | key/value store health, derived from `pgraft.kv_get_stats()` |
 | `pgraft.command_status` | `pgraft.get_command_status()`: queued commands and the outcome of recent ones |
 | `pgraft.apply_queue_status` | `pgraft.get_apply_queue_stats()`: health of the path that applies committed entries |
@@ -1751,7 +1623,6 @@ SELECT pgraft.get_applied_index();
 |----------------------|------------------------------------------------------------------------|
 | Cluster Management   | `pgraft.add_learner`, `pgraft.promote_learner`, `pgraft.add_node`, `pgraft.remove_node`, `pgraft.transfer_leadership` (`pgraft.init` is compatibility only) |
 | Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
-| Separate log         | `pgraft.log_*` functions                                               |
 | Key-Value Store      | `pgraft.kv_*` functions                                                |
 | Leases               | `pgraft.lease_*` functions                                             |
 | Diagnostics          | `pgraft.get_command_status`, `pgraft.get_queue_status`, `pgraft.get_stats` |

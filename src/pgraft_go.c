@@ -55,7 +55,6 @@ static pgraft_go_is_leader_func pgraft_go_is_leader_ptr = NULL;
 static pgraft_go_append_start_func pgraft_go_append_start_ptr = NULL;
 static pgraft_go_append_poll_func pgraft_go_append_poll_ptr = NULL;
 static pgraft_go_get_nodes_func pgraft_go_get_nodes_ptr = NULL;
-static pgraft_go_log_replicate_func pgraft_go_log_replicate_ptr = NULL;
 static pgraft_go_version_func pgraft_go_version_ptr = NULL;
 static pgraft_go_start_network_server_func pgraft_go_start_network_server_ptr = NULL;
 static pgraft_go_trigger_heartbeat_func pgraft_go_trigger_heartbeat_ptr = NULL;
@@ -114,7 +113,6 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_append_start_ptr = NULL;
 	pgraft_go_append_poll_ptr = NULL;
 	pgraft_go_get_nodes_ptr = NULL;
-	pgraft_go_log_replicate_ptr = NULL;
 	pgraft_go_version_ptr = NULL;
 	pgraft_go_start_network_server_ptr = NULL;
 	pgraft_go_trigger_heartbeat_ptr = NULL;
@@ -375,12 +373,6 @@ pgraft_go_get_nodes_func
 pgraft_go_get_get_nodes_func(void)
 {
 	return pgraft_go_get_nodes_ptr;
-}
-
-pgraft_go_log_replicate_func
-pgraft_go_get_log_replicate_func(void)
-{
-	return pgraft_go_log_replicate_ptr;
 }
 
 pgraft_go_version_func
@@ -717,12 +709,6 @@ pgraft_go_load_symbols(void)
 	
 	dlerror(); /* Clear error */
 	pgraft_go_get_nodes_ptr = (pgraft_go_get_nodes_func) dlsym(go_lib_handle, "pgraft_go_get_nodes");
-	
-	dlerror(); /* Clear error */
-	pgraft_go_log_replicate_ptr = (pgraft_go_log_replicate_func) dlsym(go_lib_handle, "pgraft_go_log_replicate");
-	if (pgraft_go_log_replicate_ptr == NULL) {
-		elog(DEBUG1, "pgraft: log_replicate function not found (optional)");
-	}
 	
 	dlerror(); /* Clear error */
 	pgraft_go_start_network_server_ptr = (pgraft_go_start_network_server_func) dlsym(go_lib_handle, "pgraft_go_start_network_server");

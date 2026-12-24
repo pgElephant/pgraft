@@ -72,7 +72,6 @@ pgraft/
 │   ├── pgraft_sql.c       # SQL functions
 │   ├── pgraft_guc.c       # Configuration
 │   ├── pgraft_state.c     # State management
-│   ├── pgraft_log.c       # Log replication
 │   ├── pgraft_kv.c        # Key-value store
 │   ├── pgraft_util.c      # Utilities
 │   ├── pgraft_client.c    # Worker side of the client port
@@ -84,7 +83,6 @@ pgraft/
 │   ├── pgraft_guc.h
 │   ├── pgraft_sql.h
 │   ├── pgraft_state.h
-│   ├── pgraft_log.h
 │   └── pgraft_kv.h
 ├── scripts/               # Docker cluster script and checks
 ├── packaging/             # Debian and RPM packaging

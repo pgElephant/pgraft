@@ -67,15 +67,8 @@ my $all = join ',', '1=voter,2=voter,3=voter', map { "$_=learner" } 101 .. 114;
 ok($cluster->wait_members($_, $all), "node$_ lists all 17 members")
   foreach 1 .. 3;
 
-# The queue shows what is waiting.  Its 100 slots have held log entries before,
-# which must not show in the key/value command that comes next.
+# The queue shows what is waiting.
 $leader = $cluster->wait_leader;
-is( $cluster->sql_ok(
-		$leader,
-		"SELECT count(*) FROM generate_series(1, 100) AS i "
-		  . "WHERE pgraft.log_append(i, 'old')"),
-	'100',
-	'100 log entries are appended');
 is($cluster->sql_ok($leader, 'SELECT count(*) FROM pgraft.get_queue_status()'),
 	'0', 'no processed command is in the queue');
 
@@ -86,11 +79,11 @@ my ($status, $queue) = $cluster->try_sql(
 SET client_min_messages = error;
 SET pgraft.write_timeout = 200;
 SELECT pgraft.kv_put('waiting', 'v') IS NULL;
-SELECT pgraft.log_append(1, 'new') IS NULL;
-SELECT cmd_position, command_type, log_data FROM pgraft.get_queue_status();
+SELECT pgraft.kv_delete('waiting') IS NULL;
+SELECT cmd_position, command_type FROM pgraft.get_queue_status();
 });
 kill 'CONT', $worker;
 is($status, 0, 'the queue can be read while the worker is stopped');
-is($queue, "t\nt\n0|8|\n1|4|new", 'both commands wait, in order, with their own data');
+is($queue, "t\nt\n0|8\n1|9", 'both commands wait, in order');
 
 done_testing();

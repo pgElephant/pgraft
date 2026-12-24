@@ -59,7 +59,6 @@ SELECT pgraft.transfer_leadership(2);
 SELECT pgraft.transfer_leadership();
 SELECT pgraft.add_learner(4, '127.0.0.1', 7004);
 SELECT pgraft.promote_learner(4);
-SELECT pgraft.log_append(1, 'x');
 SELECT pgraft.stats_reset();
 
 RESET ROLE;

@@ -136,79 +136,6 @@ RETURNS text
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_version';
 
--- ============================================================================
--- Log Functions
---
--- A log of their own in this node's shared memory, separate from the raft
--- log and not replicated.  log_append(), log_commit() and log_apply() return
--- true once done, false (with a WARNING) if refused, and NULL (with a
--- WARNING) if the worker did not answer within pgraft.write_timeout.
--- ============================================================================
-
--- Append log entry
-CREATE OR REPLACE FUNCTION pgraft.log_append(term bigint, data text)
-RETURNS boolean
-LANGUAGE C
-STRICT
-AS 'pgraft', 'pgraft_log_append';
-
--- Commit log entry
-CREATE OR REPLACE FUNCTION pgraft.log_commit(index bigint)
-RETURNS boolean
-LANGUAGE C
-STRICT
-AS 'pgraft', 'pgraft_log_commit';
-
--- Apply log entry
-CREATE OR REPLACE FUNCTION pgraft.log_apply(index bigint)
-RETURNS boolean
-LANGUAGE C
-STRICT
-AS 'pgraft', 'pgraft_log_apply';
-
--- Get log entry
-CREATE OR REPLACE FUNCTION pgraft.log_get_entry(index bigint)
-RETURNS text
-LANGUAGE C
-STRICT
-AS 'pgraft', 'pgraft_log_get_entry_sql';
-
--- Get log statistics as table with individual columns
-CREATE OR REPLACE FUNCTION pgraft.log_get_stats()
-RETURNS TABLE(
-    log_size bigint,
-    last_index bigint,
-    commit_index bigint,
-    last_applied bigint,
-    replicated bigint,
-    committed bigint,
-    applied bigint,
-    errors bigint
-)
-LANGUAGE C
-AS 'pgraft', 'pgraft_log_get_stats_table';
-
--- Get replication status as table with individual columns
-CREATE OR REPLACE FUNCTION pgraft.log_get_replication_status()
-RETURNS TABLE(
-    log_size bigint,
-    last_index bigint,
-    commit_index bigint,
-    last_applied bigint,
-    replicated bigint,
-    committed bigint,
-    applied bigint,
-    errors bigint
-)
-LANGUAGE C
-AS 'pgraft', 'pgraft_log_get_replication_status_table';
-
--- Sync with leader
-CREATE OR REPLACE FUNCTION pgraft.log_sync_with_leader()
-RETURNS boolean
-LANGUAGE C
-AS 'pgraft', 'pgraft_log_sync_with_leader_sql';
-
 -- Get current leader ID
 CREATE OR REPLACE FUNCTION pgraft.get_leader()
 RETURNS bigint
@@ -228,8 +155,7 @@ RETURNS TABLE(
     command_type integer,
     node_id integer,
     address text,
-    port integer,
-    log_data text
+    port integer
 )
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_queue_status';
@@ -832,21 +758,6 @@ SELECT
 FROM pgraft.get_nodes() n
 CROSS JOIN pgraft.get_cluster_status() c;
 
--- Log replication status view
-CREATE OR REPLACE VIEW pgraft.log_status AS
-SELECT
-    NULLIF(c.node_id, 0) AS node_id,
-    l.log_size,
-    l.last_index,
-    l.commit_index,
-    l.last_applied,
-    l.replicated,
-    l.committed,
-    l.applied,
-    l.errors
-FROM pgraft.log_get_stats() l
-CROSS JOIN pgraft.get_cluster_status() c;
-
 -- Command outcomes; see pgraft.get_command_status().
 CREATE OR REPLACE VIEW pgraft.command_status AS
 SELECT * FROM pgraft.get_command_status();
@@ -966,10 +877,6 @@ REVOKE ALL ON FUNCTION pgraft.transfer_leadership(integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.transfer_leadership() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.add_learner(integer, text, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.promote_learner(integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.log_append(bigint, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.log_commit(bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.log_apply(bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.log_sync_with_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_put(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_delete(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_put_local(text, text) FROM PUBLIC;
@@ -1001,9 +908,6 @@ REVOKE ALL ON FUNCTION pgraft.get_queue_status() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_command_status() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_apply_queue_stats() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_applied_index() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.log_get_entry(bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.log_get_stats() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgraft.log_get_replication_status() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_exists(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_list_keys() FROM PUBLIC;
@@ -1039,9 +943,6 @@ GRANT EXECUTE ON FUNCTION pgraft.get_queue_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_command_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_apply_queue_stats() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_applied_index() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.log_get_entry(bigint) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.log_get_stats() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.log_get_replication_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys() TO PUBLIC;
@@ -1075,7 +976,6 @@ GRANT SELECT ON pgraft.cluster_state TO PUBLIC;
 GRANT SELECT ON pgraft.worker_status TO PUBLIC;
 GRANT SELECT ON pgraft.cluster_overview TO PUBLIC;
 GRANT SELECT ON pgraft.nodes TO PUBLIC;
-GRANT SELECT ON pgraft.log_status TO PUBLIC;
 GRANT SELECT ON pgraft.member_list TO PUBLIC;
 GRANT SELECT ON pgraft.member_list_legacy TO PUBLIC;
 GRANT SELECT ON pgraft.endpoint_status TO PUBLIC;

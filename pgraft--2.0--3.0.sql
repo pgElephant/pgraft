@@ -712,3 +712,30 @@ DROP FUNCTION pgraft.test();
 DROP FUNCTION pgraft.set_debug(boolean);
 DROP FUNCTION pgraft.replicate_entry(text);
 DROP FUNCTION pgraft.record_applied_index(bigint);
+
+-- The log_*() functions worked on a log in the memory of one node, which raft
+-- does not use.  The rows of the command queue lose the column that only
+-- log_append() filled.
+DROP VIEW pgraft.log_status;
+DROP FUNCTION pgraft.log_append(bigint, text);
+DROP FUNCTION pgraft.log_commit(bigint);
+DROP FUNCTION pgraft.log_apply(bigint);
+DROP FUNCTION pgraft.log_get_entry(bigint);
+DROP FUNCTION pgraft.log_get_stats();
+DROP FUNCTION pgraft.log_get_replication_status();
+DROP FUNCTION pgraft.log_sync_with_leader();
+
+DROP FUNCTION pgraft.get_queue_status();
+CREATE FUNCTION pgraft.get_queue_status()
+RETURNS TABLE(
+    cmd_position integer,
+    command_type integer,
+    node_id integer,
+    address text,
+    port integer
+)
+LANGUAGE C
+AS 'pgraft', 'pgraft_get_queue_status';
+
+REVOKE ALL ON FUNCTION pgraft.get_queue_status() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.get_queue_status() TO PUBLIC;

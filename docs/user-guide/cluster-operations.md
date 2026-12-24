@@ -437,29 +437,24 @@ pgraft.max_log_entries = 1000
 
 Currently automatic only. Future versions may support manual snapshots.
 
-### Viewing Log Statistics
+### Viewing Replication Progress
+
+On the leader:
 
 ```sql
-SELECT * FROM pgraft.log_get_stats();
+SELECT node_id, match_index, lag_entries FROM pgraft.peer_stats;
 ```
 
-Output:
-```
- log_size | last_index | commit_index | last_applied 
-----------+------------+--------------+--------------
-     5432 |       5432 |         5432 |         5432
-```
+`match_index` is the last raft log entry known to be on the member. The
+size of the raft log is not shown by any function.
 
 ## Monitoring During Operations
 
 ### During Node Addition
 
 ```sql
--- Monitor replication to new node
-SELECT * FROM pgraft.log_get_replication_status();
-
--- Check if new node caught up
-SELECT * FROM pgraft.log_get_stats();
+-- On the leader: the new node has caught up when its lag is near 0
+SELECT node_id, state, lag_entries FROM pgraft.peer_stats;
 ```
 
 ### During Maintenance

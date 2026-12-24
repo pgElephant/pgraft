@@ -254,6 +254,23 @@ maintained on the `V2_STABLE` branch.
   with any number it was given. Drop views and functions of your own that
   use one of these before `ALTER EXTENSION pgraft UPDATE`, which fails
   while a view depends on one (#101).
+- The functions on a separate log in the memory of one node, and the view
+  on it. Raft and the key/value store never used that log. It was not
+  replicated and was lost at a restart. To replicate data use
+  `pgraft.kv_put()`; to watch replication use `pgraft.peer_stats` on the
+  leader. Drop views of your own on them before
+  `ALTER EXTENSION pgraft UPDATE`, as above. They had no settings, so
+  `postgresql.conf` needs no change for this (#106). Removed are:
+    - `pgraft.log_append(bigint, text)`
+    - `pgraft.log_commit(bigint)`
+    - `pgraft.log_apply(bigint)`
+    - `pgraft.log_get_entry(bigint)`
+    - `pgraft.log_get_stats()`
+    - `pgraft.log_get_replication_status()`
+    - `pgraft.log_sync_with_leader()`
+    - the view `pgraft.log_status`
+    - the column `log_data` of `pgraft.get_queue_status()`, which only
+      `pgraft.log_append()` filled
 
 ### Fixed
 
@@ -273,14 +290,9 @@ maintained on the `V2_STABLE` branch.
     - `pgraft.get_applied_index()` is right after a restart; it was 0
       until the next write.
     - `pgraft.get_queue_status()` lists the commands that are waiting. It
-      listed processed ones, and could show the data of an earlier log
-      command with a later command of another kind.
+      listed processed ones.
     - `pgraft.command_status` shows the node and the client ID of
       leadership transfers.
-- `pgraft.log_append()`, `pgraft.log_commit()` and `pgraft.log_apply()`
-  wait for the background worker and return false, with a warning, when it
-  refuses the change; they returned true as soon as it was queued. Terms
-  and indexes are no longer cut to 32 bits (#101).
 - `pgraft.add_node()` and `pgraft.add_learner()` refuse an address that is
   neither a host name nor an IP address, such as one with a URL scheme or
   a port. IPv6 addresses work there, in `pgraft.initial_cluster` and in

@@ -149,7 +149,6 @@ object depends on it, so a Go change also recompiles the C sources.
 | `pgraft_sql.c` | SQL function implementations |
 | `pgraft_guc.c` | GUC (configuration) parameters |
 | `pgraft_state.c` | State management, shared memory |
-| `pgraft_log.c` | Log replication functions |
 | `pgraft_kv.c` | Key-value store implementation |
 | `pgraft_kv_sql.c` | KV SQL interface |
 | `pgraft_lease.c` | Lease SQL functions, and requests to the Go layer |
@@ -166,7 +165,6 @@ object depends on it, so a Go change also recompiles the C sources.
 | `pgraft_guc.h` | GUC declarations |
 | `pgraft_sql.h` | SQL function declarations |
 | `pgraft_state.h` | State structures |
-| `pgraft_log.h` | Log function declarations |
 | `pgraft_kv.h` | KV store declarations |
 
 ### Go Implementation

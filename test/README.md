@@ -101,7 +101,6 @@ checks:
   the deletes a watch reports
 - what the status functions and views report on a healthy node, and that
   those that report the same fact agree
-- the legacy log of `pgraft.log_append()`
 - membership: arguments that are refused, repeated calls, and a learner
   that never answers
 - who may change a setting, when, and within which range

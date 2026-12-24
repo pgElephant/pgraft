@@ -161,68 +161,6 @@ pgraft_queue_is_empty(void)
 }
 
 /*
- * Add log command to queue (called by SQL log functions)
- */
-bool
-pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int64 log_index,
-						 const char *client_id)
-{
-	pgraft_worker_state_t *state;
-	pgraft_command_t *cmd;
-	int			command_count;
-
-	state = pgraft_worker_get_state();
-	if (state == NULL) {
-		return false;
-	}
-
-	SpinLockAcquire(&state->mutex);
-
-	/* Check if queue is full */
-	if (state->command_count >= MAX_COMMANDS) {
-		SpinLockRelease(&state->mutex);
-		elog(WARNING, "pgraft: command queue is full, cannot queue log command");
-		return false;
-	}
-
-	/* Get pointer to next slot in circular buffer */
-	cmd = &state->commands[state->command_tail];
-
-	/* Clear what an earlier command left in the slot */
-	memset(cmd, 0, sizeof(*cmd));
-	cmd->type = type;
-	cmd->node_id = 0;  /* Not applicable for log commands */
-	cmd->address[0] = '\0';  /* Not applicable for log commands */
-	cmd->port = 0;  /* Not applicable for log commands */
-	cmd->cluster_id[0] = '\0';  /* Not applicable for log commands */
-
-	/* Set log-specific fields */
-	if (log_data) {
-		strncpy(cmd->log_data, log_data, sizeof(cmd->log_data) - 1);
-		cmd->log_data[sizeof(cmd->log_data) - 1] = '\0';
-	} else {
-		cmd->log_data[0] = '\0';
-	}
-	cmd->log_index = log_index;
-	strlcpy(cmd->kv_client_id, client_id, sizeof(cmd->kv_client_id));
-
-	/* Initialize status tracking (unique, collision-free command id) */
-	cmd->status = COMMAND_STATUS_PENDING;
-	cmd->error_message[0] = '\0';
-	cmd->timestamp = state->next_command_id++;
-
-	/* Update circular buffer pointers */
-	state->command_tail = (state->command_tail + 1) % MAX_COMMANDS;
-	command_count = ++state->command_count;
-
-	SpinLockRelease(&state->mutex);
-
-	elog(LOG, "pgraft: log command %d queued (index=" INT64_FORMAT ", count=%d)",
-		 type, log_index, command_count);
-	return true;
-}
-
-/*
  * Add KV command to queue (called by SQL KV functions)
  */
 bool

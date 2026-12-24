@@ -115,7 +115,6 @@ typedef char *(*pgraft_go_get_nodes_func) (void);
 typedef int64_t (*pgraft_go_get_node_id_func) (void);
 typedef char *(*pgraft_go_version_func) (void);
 typedef void (*pgraft_go_cleanup_func) (void);
-typedef int (*pgraft_go_log_replicate_func) (unsigned long long leader_id, unsigned long long from_index);
 
 
 /* C wrappers for Go functions */
@@ -187,6 +186,5 @@ extern pgraft_go_start_network_server_func pgraft_go_get_start_network_server_fu
 extern pgraft_go_trigger_heartbeat_func pgraft_go_get_trigger_heartbeat_func(void);
 extern pgraft_go_free_string_func pgraft_go_get_free_string_func(void);
 extern pgraft_go_update_cluster_state_func pgraft_go_get_update_cluster_state_func(void);
-extern pgraft_go_log_replicate_func pgraft_go_get_log_replicate_func(void);
 
 #endif

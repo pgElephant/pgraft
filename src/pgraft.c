@@ -40,7 +40,6 @@
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_state.h"
-#include "../include/pgraft_log.h"
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_guc.h"
 #include "../include/pgraft_sql.h"
@@ -58,9 +57,6 @@ static int pgraft_add_node_system(int node_id, const char *address, int port,
 static int pgraft_promote_learner_system(int node_id);
 static int pgraft_remove_node_system(int node_id);
 static int pgraft_transfer_leadership_system(int node_id, char *reason, size_t reason_size);
-static int pgraft_log_append_system(const char *log_data, int64 term);
-static int pgraft_log_commit_system(int64 log_index);
-static int pgraft_log_apply_system(int64 log_index);
 static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
 static void pgraft_worker_apply_committed(void);
 static void pgraft_worker_compact_history(void);
@@ -112,9 +108,6 @@ pgraft_shmem_request_hook(void)
 	/* Request shared memory for Go state persistence */
 	RequestAddinShmemSpace(sizeof(pgraft_go_state_t));
 	
-	/* Request shared memory for log replication */
-	RequestAddinShmemSpace(sizeof(pgraft_log_state_t));
-	
 	/* Request shared memory for key/value store */
 	RequestAddinShmemSpace(sizeof(pgraft_kv_store_t));
 	
@@ -130,9 +123,8 @@ pgraft_shmem_request_hook(void)
 	/* Request shared memory for lease keepalives */
 	RequestAddinShmemSpace(pgraft_lease_shmem_size());
 	
-	/* LWLocks for the key/value store and the shared-memory log */
+	/* LWLocks for the key/value store */
 	RequestNamedLWLockTranche("pgraft_kv", 3);
-	RequestNamedLWLockTranche("pgraft_log", 1);
 
 	elog(LOG, "pgraft: shared memory request hook completed");
 }
@@ -171,7 +163,6 @@ pgraft_shmem_startup_hook(void)
 	pgraft_core_init_shared_memory();
 	pgraft_state_init_shared_memory();
 	pgraft_go_init_shared_memory();
-	pgraft_log_init_shared_memory();
 	pgraft_kv_init_shared_memory();
 	pgraft_worker_init_shared_memory();
 	pgraft_stats_init_shared_memory();
@@ -512,50 +503,6 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			}
 			break;
 
-		case COMMAND_LOG_APPEND:
-			if (pgraft_log_append_system(cmd->log_data, cmd->log_index) != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Could not append the log entry");
-			}
-			else
-			{
-				cmd->status = COMMAND_STATUS_APPLIED;
-			}
-			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
-			break;
-			
-		case COMMAND_LOG_COMMIT:
-			if (pgraft_log_commit_system(cmd->log_index) != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Could not commit log entry " INT64_FORMAT ": it is not in the log",
-						cmd->log_index);
-			}
-			else
-			{
-				cmd->status = COMMAND_STATUS_APPLIED;
-			}
-			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
-			break;
-			
-		case COMMAND_LOG_APPLY:
-			if (pgraft_log_apply_system(cmd->log_index) != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Could not apply log entry " INT64_FORMAT ": it is not in the log or not committed",
-						cmd->log_index);
-			}
-			else
-			{
-				cmd->status = COMMAND_STATUS_APPLIED;
-			}
-			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
-			break;
-			
 		case COMMAND_KV_PUT:
 		case COMMAND_KV_DELETE:
 		case COMMAND_KV_TXN:
@@ -976,20 +923,6 @@ pgraft_wait_event_leadership_transfer(void)
 
 	if (wait_event == 0)
 		wait_event = WaitEventExtensionNew("PgraftLeadershipTransfer");
-	return wait_event;
-#else
-	return PG_WAIT_EXTENSION;
-#endif
-}
-
-uint32
-pgraft_wait_event_log_command(void)
-{
-#if PG_VERSION_NUM >= 170000
-	static uint32 wait_event = 0;
-
-	if (wait_event == 0)
-		wait_event = WaitEventExtensionNew("PgraftLogCommand");
 	return wait_event;
 #else
 	return PG_WAIT_EXTENSION;
@@ -2039,28 +1972,6 @@ pgraft_transfer_leadership_system(int node_id, char *reason, size_t reason_size)
 	}
 	elog(WARNING, "pgraft: %s", reason);
 	return -1;
-}
-
-/*
- * The commands of pgraft.log_append() and its companions.  The functions of
- * pgraft_log.c say in the server log why they refuse something.
- */
-static int
-pgraft_log_append_system(const char *log_data, int64 term)
-{
-	return pgraft_log_append_entry(term, log_data, (int32_t) strlen(log_data));
-}
-
-static int
-pgraft_log_commit_system(int64 log_index)
-{
-	return pgraft_log_commit_entry(log_index);
-}
-
-static int
-pgraft_log_apply_system(int64 log_index)
-{
-	return pgraft_log_apply_entry(log_index);
 }
 
 /*

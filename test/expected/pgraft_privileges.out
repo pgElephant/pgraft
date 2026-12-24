@@ -44,11 +44,8 @@ SELECT public_function
  pgraft.kv_watch_prefix(text,bigint,bigint,integer,boolean)
  pgraft.kv_watch_range(text,text,bigint,bigint,integer,boolean)
  pgraft.lease_list()
- pgraft.log_get_entry(bigint)
- pgraft.log_get_replication_status()
- pgraft.log_get_stats()
  pgraft.member_id(text)
-(38 rows)
+(35 rows)
 
 -- The consistent reads are as public as the plain ones.
 SELECT count(*) AS consistent_reads,
@@ -124,8 +121,6 @@ SELECT pgraft.add_learner(4, '127.0.0.1', 7004);
 ERROR:  permission denied for function add_learner
 SELECT pgraft.promote_learner(4);
 ERROR:  permission denied for function promote_learner
-SELECT pgraft.log_append(1, 'x');
-ERROR:  permission denied for function log_append
 SELECT pgraft.stats_reset();
 ERROR:  permission denied for function stats_reset
 RESET ROLE;

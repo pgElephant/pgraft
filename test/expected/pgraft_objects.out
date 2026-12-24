@@ -74,13 +74,6 @@ SELECT object
  function pgraft.lease_list()
  function pgraft.lease_revoke(bigint)
  function pgraft.lease_time_to_live(bigint)
- function pgraft.log_append(bigint,text)
- function pgraft.log_apply(bigint)
- function pgraft.log_commit(bigint)
- function pgraft.log_get_entry(bigint)
- function pgraft.log_get_replication_status()
- function pgraft.log_get_stats()
- function pgraft.log_sync_with_leader()
  function pgraft.member_id(text)
  function pgraft.promote_learner(integer)
  function pgraft.remove_node(integer)
@@ -95,7 +88,6 @@ SELECT object
  view pgraft.endpoint_health
  view pgraft.endpoint_status
  view pgraft.kv_store_status
- view pgraft.log_status
  view pgraft.member_details
  view pgraft.member_list
  view pgraft.member_list_legacy
@@ -103,7 +95,7 @@ SELECT object
  view pgraft.peer_stats
  view pgraft.stats
  view pgraft.worker_status
-(82 rows)
+(74 rows)
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside

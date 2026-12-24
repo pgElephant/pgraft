@@ -2,7 +2,7 @@
 # PostgreSQL extension using etcd-io/raft for distributed consensus
 
 MODULE_big = pgraft
-OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_log.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o src/pgraft_client.o src/pgraft_watch.o src/pgraft_lease.o
+OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o src/pgraft_client.o src/pgraft_watch.o src/pgraft_lease.o
 
 EXTENSION = pgraft
 DATA = pgraft--3.0.sql pgraft--1.0--2.0.sql pgraft--2.0--3.0.sql
@@ -12,7 +12,7 @@ PGFILEDESC = "pgraft - PostgreSQL extension with etcd-io/raft integration"
 # pgraft in shared_preload_libraries.  test/README.md has the details.
 REGRESS = pgraft_objects pgraft_nulls pgraft_privileges pgraft_stats \
 	pgraft_kv pgraft_kv_edge pgraft_txn pgraft_watch pgraft_lease pgraft_limits \
-	pgraft_status pgraft_log pgraft_membership \
+	pgraft_status pgraft_membership \
 	pgraft_views pgraft_settings pgraft_guc
 REGRESS_OPTS = --inputdir=test --outputdir=test
 

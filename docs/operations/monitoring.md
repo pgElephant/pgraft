@@ -79,40 +79,33 @@ SHOW shared_preload_libraries;
 -- Should include 'pgraft'
 ```
 
-## Log Monitoring
+## Replication Monitoring
 
-### Get Log Statistics
-
-```sql
-SELECT * FROM pgraft.log_get_stats();
-```
-
-**Output:**
-```
- log_size | last_index | commit_index | last_applied 
-----------+------------+--------------+--------------
-     1000 |       1000 |          995 |          995
-```
-
-**What to monitor:**
-
-- **log_size**: Total number of log entries
-- **last_index**: Index of last log entry
-- **commit_index**: Last committed entry
-- **last_applied**: Last applied entry
-
-!!! warning "Lag Detection"
-    If `commit_index` is significantly behind `last_index`, followers may be lagging.
-
-### Check Replication Status
+### Lag of Each Member
 
 On the leader:
 
 ```sql
-SELECT * FROM pgraft.log_get_replication_status();
+SELECT node_id, state, lag_entries, last_contact_ms FROM pgraft.peer_stats;
 ```
 
-Shows replication progress for each follower.
+**What to monitor:**
+
+- **lag_entries**: Raft log entries the member does not have yet
+- **state**: `replicate` in normal operation
+- **last_contact_ms**: Time since the leader last heard from the member
+
+The view is empty on every other node; [below](#pgraftpeer_stats) are all
+its columns.
+
+### Applied Index
+
+On any node, the raft index of the last entry it has applied to its
+key/value store:
+
+```sql
+SELECT pgraft.get_applied_index();
+```
 
 ## Cumulative Statistics
 
@@ -220,7 +213,6 @@ that has been granted `EXECUTE` on the function, can call it.
 | Term stability | `SELECT pgraft.get_term();` | Stable | Frequent changes |
 | Leader stability | `SELECT pgraft.get_leader();` | Stable | Frequent changes |
 | Worker state | `SELECT pgraft.get_worker_state();` | RUNNING | Not RUNNING |
-| Log lag | `SELECT * FROM pgraft.log_get_stats();` | commit_index ≈ last_index | Large difference |
 | Elections | `SELECT elections, leader_changes FROM pgraft.stats;` | Not increasing | Increasing |
 | Follower lag | `SELECT max(lag_entries) FROM pgraft.peer_stats;` (leader) | Near 0 | Growing |
 | Send failures | `SELECT peer_send_failures FROM pgraft.stats;` | Not increasing | Increasing |
@@ -338,10 +330,10 @@ SELECT leader_changes FROM pgraft.stats;
 
 ### Warning Alerts
 
-**Log Lag:**
+**Replication Lag:**
 ```sql
-SELECT last_index - commit_index > 100 
-FROM pgraft.log_get_stats();
+-- On the leader
+SELECT max(lag_entries) > 100 FROM pgraft.peer_stats;
 -- Alert if true
 ```
 
@@ -441,9 +433,9 @@ SELECT
 SELECT * FROM pgraft.get_nodes();
 
 \echo ''
-\echo 'Log Statistics'
-\echo '=============='
-SELECT * FROM pgraft.log_get_stats();
+\echo 'Replication (on the leader)'
+\echo '==========================='
+SELECT node_id, state, lag_entries, last_contact_ms FROM pgraft.peer_stats;
 
 \echo ''
 \echo 'Node Status'

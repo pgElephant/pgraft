@@ -28,7 +28,6 @@ SELECT c.relname AS view
  endpoint_health
  endpoint_status
  kv_store_status
- log_status
  member_details
  member_list
  member_list_legacy
@@ -36,7 +35,7 @@ SELECT c.relname AS view
  peer_stats
  stats
  worker_status
-(16 rows)
+(15 rows)
 
 SELECT count(*) AS rows FROM pgraft.worker_status;
  rows 
@@ -62,12 +61,12 @@ SELECT queue_capacity > 0 AS has_capacity FROM pgraft.apply_queue_status;
  t
 (1 row)
 
--- The last entry in the Raft log is not the legacy log's last index.
+-- The last entry in the Raft log is not known to SQL.
 DO $$
 BEGIN
     IF EXISTS (SELECT FROM pgraft.endpoint_status WHERE "raftIndex" IS NOT NULL)
        OR EXISTS (SELECT FROM pgraft.cluster_info WHERE "raftIndex" IS NOT NULL) THEN
-        RAISE EXCEPTION 'legacy index reported as the Raft log index';
+        RAISE EXCEPTION 'something else reported as the Raft log index';
     END IF;
 END
 $$;

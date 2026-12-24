@@ -433,11 +433,11 @@ make PG_CONFIG=/path/to/pg_config
 ### Diagnosis
 
 ```sql
--- Check log lag
-SELECT * FROM pgraft.log_get_stats();
+-- On the leader: lag and last contact of every other member
+SELECT node_id, state, lag_entries, last_contact_ms FROM pgraft.peer_stats;
 
--- Monitor replication
-SELECT * FROM pgraft.log_get_replication_status();
+-- On any node: entries waiting to be applied
+SELECT queue_depth, retry_index FROM pgraft.apply_queue_status;
 ```
 
 ### Solution
@@ -538,7 +538,7 @@ tail -100 /path/to/postgresql/log/postgresql-*.log | grep pgraft
 SELECT pgraft.get_version();
 SELECT * FROM pgraft.get_cluster_status();
 SELECT * FROM pgraft.get_nodes();
-SELECT * FROM pgraft.log_get_stats();
+SELECT * FROM pgraft.peer_stats;  -- on the leader
 SELECT pgraft.get_worker_state();
 ```
 

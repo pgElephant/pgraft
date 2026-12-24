@@ -224,8 +224,8 @@ SELECT pgraft.get_leader();                        -- current leader id
 SELECT * FROM pgraft.get_cluster_status();         -- full status
 SELECT * FROM pgraft.get_nodes();                  -- all members
 
-SELECT * FROM pgraft.log_get_replication_status(); -- replication progress
-SELECT * FROM pgraft.log_get_stats();              -- log statistics
+SELECT * FROM pgraft.peer_stats;                   -- on the leader: how far each member is
+SELECT pgraft.get_applied_index();                 -- raft index this node has applied
 ```
 
 ### Key/value store (etcd-compatible)
