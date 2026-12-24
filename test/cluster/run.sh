@@ -17,7 +17,9 @@
 #                        with pgraft.initial_cluster_state = 'existing'
 #   7. snapshot members  a node that catches up from a snapshot takes over
 #                        the membership the snapshot carries
-#   8. peer auth         a node with the wrong cluster token is rejected
+#   8. membership kept   a follower that restarts knows of a node added or
+#                        removed after its last snapshot
+#   9. peer auth         a node with the wrong cluster token is rejected
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -363,7 +365,74 @@ wait_for 15 "three members on node$lagger" members_are "$lagger" 3 \
     || fail "node$lagger lists $(q "$lagger" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)") members, not three"
 
 # ---------------------------------------------------------------------------
-log "8. peer authentication"
+log "8. membership after a restart"
+# A change that follows the last snapshot is only in the log, and the write
+# after it moves the store past it.  The restarted node has to apply the
+# change again.
+restarter=$(others "$leader" | awk '{print $1}')
+count_logged() { grep -c "$2" "$WORKDIR/node$1.log" || true; }
+
+# new_snapshot NODE: write until NODE has just taken a snapshot, so that it
+# does not take another one within the next few entries.
+new_snapshot() {
+    local before i
+    before=$(count_logged "$1" "snapshotted at index")
+    for i in $(seq 1 300); do
+        q "$leader" "SELECT pgraft.kv_put('filler', 'v$i')" >/dev/null
+        [ "$(count_logged "$1" "snapshotted at index")" -gt "$before" ] && return 0
+    done
+    return 1
+}
+
+# restart_keeps_members KEY COUNT: write KEY, restart the follower, and
+# expect it to list COUNT members, as the leader does, after replaying.
+restart_keeps_members() {
+    local replays
+    r=$(q "$leader" "SELECT pgraft.kv_put('$1', 'yes')")
+    [ "$r" = "t" ] && pass "kv_put after the change returned true" \
+                   || fail "kv_put after the change returned '$r'"
+    wait_for 30 "$1 on node$restarter" kv_is "$restarter" "$1" yes \
+        || fail "node$restarter did not apply $1"
+    replays=$(count_logged "$restarter" "replaying the raft log from index")
+    stop_node "$restarter"
+    start_node "$restarter"
+    wait_for 30 "$2 members on node$restarter" members_are "$restarter" "$2" \
+        && pass "node$restarter lists $2 members after a restart" \
+        || fail "node$restarter lists $(q "$restarter" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)") members after a restart, not $2"
+    members_are "$leader" "$2" && pass "the leader lists $2 members too" \
+                               || fail "the leader does not list $2 members"
+    [ "$(count_logged "$restarter" "replaying the raft log from index")" -gt "$replays" ] \
+        && pass "node$restarter applied the change again" \
+        || fail "node$restarter had nothing to replay, so the restart tested nothing"
+    kv_is "$restarter" "$1" yes && pass "node$restarter still holds $1" \
+                                || fail "node$restarter lost $1"
+}
+
+create_node 4
+configure 4 existing "$TOKEN" 1 2 3 4
+new_snapshot "$restarter" || fail "node$restarter took no snapshot"
+r=$(q "$leader" "SELECT pgraft.add_node(4, '127.0.0.1', $(peerport 4))")
+[ "$r" = "t" ] && pass "add_node(4) returned true" \
+               || fail "add_node(4) returned '$r'"
+start_node 4
+q 4 "CREATE EXTENSION pgraft" >/dev/null
+# With one of four nodes down the other three have to be up to date.
+wait_for 120 "node4 to catch up" kv_is 4 snap_9_20 r8 \
+    && pass "node4 caught up" || fail "node4 did not catch up"
+restart_keeps_members restart_add 4
+
+new_snapshot "$restarter" || fail "node$restarter took no snapshot"
+r=$(q "$leader" "SELECT pgraft.remove_node(4)")
+[ "$r" = "t" ] && pass "remove_node(4) returned true" \
+               || fail "remove_node(4) returned '$r'"
+stop_node 4
+restart_keeps_members restart_remove 3
+leader=$(wait_leader 30 1 2 3) || fail "no leader agreed by nodes 1 2 3"
+# The next step starts another node 4 and reads its log.
+mv "$WORKDIR/node4.log" "$WORKDIR/node4-restart.log"
+
+# ---------------------------------------------------------------------------
+log "9. peer authentication"
 # Peers with the lower raft ID dial the higher ones, so the impostor lists
 # itself first: as ID 1 it dials nodes 2 and 3 claiming to be node 1, with
 # the wrong token.

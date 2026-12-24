@@ -10,6 +10,11 @@ version.
 
 ### Fixed
 
+- A node that restarts keeps a membership change made since its last
+  raft snapshot. If a key/value write had followed the change, the node
+  came back with the membership of the snapshot, counted majorities by
+  it, and could store it in its next snapshot. Such a change is now
+  applied again at startup (#97).
 - A node that catches up from a raft snapshot takes over the membership
   the snapshot carries. It kept the membership it had before, so a member
   removed in the meantime was still listed and connected to, and one added

@@ -541,9 +541,11 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 
 			/*
 			 * An entry the store has already applied must not be applied
-			 * again; that happens only to entries a restored snapshot already
-			 * covers.  Applying entries in order means everything at or below
-			 * the store's applied index is done with.
+			 * again.  That happens to entries a restored snapshot covers, and
+			 * to those raft delivers again after a restart to get at a
+			 * configuration change among them.  Applying entries in order
+			 * means everything at or below the store's applied index is done
+			 * with, so there is nothing to save either.
 			 */
 			if ((int64_t) slot->raft_index <= pgraft_kv_get_last_applied_index())
 			{
