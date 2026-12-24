@@ -220,7 +220,7 @@ pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index)
  * Add KV command to queue (called by SQL KV functions)
  */
 bool
-pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, const char *value, const char *client_id)
+pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload, size_t payload_len, const char *client_id)
 {
 	pgraft_worker_state_t *state;
 	pgraft_command_t *cmd;
@@ -258,12 +258,8 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, const char *value, c
 		cmd->kv_key[0] = '\0';
 	}
 
-	if (value) {
-		strncpy(cmd->kv_value, value, sizeof(cmd->kv_value) - 1);
-		cmd->kv_value[sizeof(cmd->kv_value) - 1] = '\0';
-	} else {
-		cmd->kv_value[0] = '\0';
-	}
+	cmd->kv_payload = payload;
+	cmd->kv_payload_len = payload_len;
 
 	if (client_id) {
 		strncpy(cmd->kv_client_id, client_id, sizeof(cmd->kv_client_id) - 1);
@@ -283,7 +279,7 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, const char *value, c
 
 	SpinLockRelease(&state->mutex);
 
-	elog(LOG, "pgraft: KV command %d queued (key=%s, count=%d)", type, key ? key : "NULL", command_count);
+	elog(DEBUG1, "pgraft: KV command %d queued (key=%s, count=%d)", type, key ? key : "NULL", command_count);
 	return true;
 }
 
@@ -552,7 +548,7 @@ pgraft_apply_queue_attach(pgraft_worker_state_t *state)
  */
 static int
 pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
-						  size_t data_len, char *snapshot)
+						  size_t data_len, char *payload)
 {
 	pgraft_worker_state_t *state = apply_queue_state;
 	pgraft_apply_entry_t *entry;
@@ -567,14 +563,13 @@ pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
 		return PGRAFT_ENQUEUE_RETRY;
 
 	/*
-	 * Reject payloads that would not leave room for a NUL terminator.  The
-	 * data is later treated as a C string (data[0] == '{' checks, json-c
-	 * parsing), so it must be terminated.  Retrying cannot help here; the Go
-	 * layer refuses such proposals, so this is only reached by an entry that
-	 * some other node proposed.  A snapshot image is not copied into the
-	 * slot, so this does not apply to it.
+	 * An entry copied into the slot must leave room for a NUL terminator.
+	 * The data is later treated as a C string (data[0] == '{' checks, json-c
+	 * parsing), so it must be terminated.  The Go layer passes larger
+	 * entries, like snapshot images, by pointer, so this is not reached.
 	 */
-	if (kind == PGRAFT_APPLY_KIND_ENTRY && data_len > PGRAFT_APPLY_MAX_PAYLOAD)
+	if (kind == PGRAFT_APPLY_KIND_ENTRY && payload == NULL &&
+		data_len > PGRAFT_APPLY_INLINE_PAYLOAD)
 	{
 		pg_atomic_fetch_add_u64(&state->apply_dropped_size, 1);
 		return PGRAFT_ENQUEUE_TOO_LARGE;
@@ -599,9 +594,9 @@ pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
 	entry = &state->apply_queue[write_pos % MAX_APPLY_ENTRIES];
 	entry->raft_index = raft_index;
 	entry->kind = kind;
-	entry->snapshot = snapshot;
+	entry->payload = payload;
 	entry->data_len = data_len;
-	if (kind == PGRAFT_APPLY_KIND_ENTRY)
+	if (kind == PGRAFT_APPLY_KIND_ENTRY && payload == NULL)
 	{
 		if (data != NULL && data_len > 0)
 			memcpy(entry->data, data, data_len);
@@ -630,6 +625,18 @@ pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len)
 {
 	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_ENTRY, raft_index,
 									 data, data_len, NULL);
+}
+
+/*
+ * Queue a committed entry too large for a slot.  payload is a malloc'd copy
+ * of len bytes followed by a NUL; when this returns PGRAFT_ENQUEUE_OK the
+ * consumer owns it, otherwise the caller still does.
+ */
+int
+pgraft_enqueue_large_apply_entry(uint64 raft_index, char *payload, size_t len)
+{
+	return pgraft_enqueue_apply_slot(PGRAFT_APPLY_KIND_ENTRY, raft_index,
+									 NULL, len, payload);
 }
 
 /*
@@ -778,7 +785,7 @@ pgraft_apply_queue_report_drops(void)
 	if (size > 0)
 		elog(WARNING, "pgraft: skipped " UINT64_FORMAT
 			 " committed entries whose payload exceeded %zu bytes",
-			 size, PGRAFT_APPLY_MAX_PAYLOAD);
+			 size, PGRAFT_APPLY_INLINE_PAYLOAD);
 }
 
 /*

@@ -52,6 +52,9 @@ checks:
 - privileges: what `PUBLIC` may call and read, and what it may not
 - that every view can be selected
 - that `pgraft.write_timeout` can be set by any role
+- the key/value store: a value of 120 kB, keys listed in byte order, the
+  refusal of an entry larger than `pgraft.max_request_bytes`, and the
+  store's size returning to what it was once the keys are deleted
 - that the counters in `pgraft.stats` move with a write and return to
   zero on `pgraft.stats_reset()`
 
@@ -85,7 +88,9 @@ the learner checks, and checks:
   snapshot, and the peers in `pgraft.peer_stats`
 - refusal of writes on followers
 - failover and catch-up after a restart
-- catch-up from a snapshot
+- catch-up from a snapshot of a store with more than 1300 keys, values of
+  2 kB and one of 200 kB, and that the store survives a restart and a
+  crash
 - `remove_node` and `add_node` with a node rejoining as `existing`
 - `add_learner` and `promote_learner`: a learner is not counted towards a
   commit and is promoted only once it has caught up

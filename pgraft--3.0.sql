@@ -327,13 +327,14 @@ RETURNS TABLE(
     deletes bigint,
     gets bigint,
     active_entries integer,
-    deleted_entries integer
+    deleted_entries integer,
+    total_bytes bigint
 )
 LANGUAGE C
 AS 'pgraft', 'pgraft_kv_get_stats_table';
 
--- COMPACT operation - reclaim deleted entries left by older releases.  Does
--- not change the store's contents.
+-- COMPACT operation - does nothing: a deleted key's space is freed at once.
+-- Kept so that callers of earlier releases keep working.
 CREATE OR REPLACE FUNCTION pgraft.kv_compact()
 RETURNS boolean
 LANGUAGE C
@@ -362,6 +363,7 @@ SELECT
     s.gets,
     s.deletes,
     s.last_applied_index,
+    s.total_bytes,
     CASE 
         WHEN s.num_entries = 0 THEN 'EMPTY'
         WHEN s.deleted_entries > s.active_entries THEN 'NEEDS_COMPACTION'

@@ -543,6 +543,12 @@ confirmed the operation within `pgraft.write_timeout`. A timed-out operation
 can still be applied; use the client ID shown in the warning to check
 `pgraft.command_status`. See [Waiting for a commit](#waiting-for-a-commit).
 
+The key is 1 to 255 bytes long. The value may be as large as fits, with
+the key, in a raft entry of `pgraft.max_request_bytes`, and the store may
+grow to `pgraft.quota_backend_bytes`; a write beyond either limit raises an
+error and changes nothing. See
+[Limits](../operations/limits.md#keyvalue-store).
+
 !!! note "Leader Only"
     Must be called on the leader node.
 
@@ -607,19 +613,22 @@ SELECT * FROM pgraft.kv_get_stats();
 
 | Column             | Type    | Description                             |
 |--------------------|---------|-----------------------------------------|
-| num_entries        | integer | Entries in the store, live and deleted  |
+| num_entries        | integer | Keys in the store                       |
 | total_operations   | bigint  | Operations served since startup         |
 | last_applied_index | bigint  | Raft index of the last applied write    |
 | puts               | bigint  | Puts served                             |
 | deletes            | bigint  | Deletes served                          |
 | gets               | bigint  | Gets served                             |
-| active_entries     | integer | Live entries                            |
-| deleted_entries    | integer | Entries tombstoned, awaiting compaction |
+| active_entries     | integer | Same as `num_entries`                   |
+| deleted_entries    | integer | Always 0; deleted keys leave nothing    |
+| total_bytes        | bigint  | Size of the store: keys, values and 64 bytes for each key; bounded by `pgraft.quota_backend_bytes` |
 
 ---
 
 ### `pgraft.kv_compact()`
-Compact the key-value store.
+Does nothing and returns `true`. A deleted key's space is freed when it is
+deleted, so there is nothing to compact; the function is kept so that
+callers written for earlier releases keep working.
 
 ```sql
 SELECT pgraft.kv_compact();

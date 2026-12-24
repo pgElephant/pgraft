@@ -25,7 +25,7 @@ int pgraft_parse_nodes_progress_json(const char *nodes_json, int32_t *node_ids,
 PgRaftLogEntry *pgraft_parse_kv_json_entry(const char *data, size_t len);
 
 /* Create KV operation JSON using json-c library */
-int pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id, char *json_buffer, size_t buffer_size);
+char *pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id, size_t *json_len);
 
 /* Parse KV operation from JSON using json-c library */
 int pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, char **key, char **value);
@@ -37,7 +37,7 @@ char *pgraft_json_get_string_field(const char *json_data, const char *field);
 int pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size_t buffer_size);
 
 /* Create key list JSON array using json-c library */
-char *pgraft_json_create_key_list(pgraft_kv_store_t *store);
+char *pgraft_json_create_key_list(const pgraft_kv_item_t *items, int64_t nitems);
 
 /* Parse the worker's cluster_state.json file */
 int pgraft_json_parse_state_file(const char *content, int64_t *leader_id,

@@ -219,3 +219,47 @@ FROM pgraft.member_list m
 JOIN json_array_elements(pgraft.get_nodes_from_raft()::json) AS node
   ON (node->>'id')::text = m."memberID"
 ORDER BY m."memberID"::int;
+
+-- pgraft.kv_get_stats() reports the size of the store, so its result type
+-- changes, and with it the view built on it.
+DROP VIEW pgraft.kv_store_status;
+DROP FUNCTION pgraft.kv_get_stats();
+
+-- Get key/value store statistics
+CREATE OR REPLACE FUNCTION pgraft.kv_get_stats()
+RETURNS TABLE(
+    num_entries integer,
+    total_operations bigint,
+    last_applied_index bigint,
+    puts bigint,
+    deletes bigint,
+    gets bigint,
+    active_entries integer,
+    deleted_entries integer,
+    total_bytes bigint
+)
+LANGUAGE C
+AS 'pgraft', 'pgraft_kv_get_stats_table';
+
+-- Key/Value store status view
+CREATE OR REPLACE VIEW pgraft.kv_store_status AS
+SELECT 
+    s.num_entries,
+    s.active_entries,
+    s.deleted_entries,
+    s.total_operations,
+    s.puts,
+    s.gets,
+    s.deletes,
+    s.last_applied_index,
+    s.total_bytes,
+    CASE 
+        WHEN s.num_entries = 0 THEN 'EMPTY'
+        WHEN s.deleted_entries > s.active_entries THEN 'NEEDS_COMPACTION'
+        ELSE 'HEALTHY'
+    END as status
+FROM pgraft.kv_get_stats() s;
+
+REVOKE ALL ON FUNCTION pgraft.kv_get_stats() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get_stats() TO PUBLIC;
+GRANT SELECT ON pgraft.kv_store_status TO PUBLIC;

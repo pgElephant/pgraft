@@ -168,9 +168,38 @@ messages to find the cause.
 - Reads (`pgraft.kv_get()`, `pgraft.kv_exists()`,
   `pgraft.kv_list_keys()`) return the state applied on the node you ask.
   On a follower that can lag behind the leader, so reads may be stale.
-- Limits: keys up to **255 bytes**, values up to **1023 bytes**, and at
-  most **1000** entries. A deleted key keeps its slot, and still counts
-  towards the 1000, until `pgraft.kv_compact()` is run.
+- Keys are up to **255 bytes** long, and may not be empty or contain a
+  tab, a newline or a carriage return. Keys and values are text.
+- A value is as large as fits in one raft entry of
+  `pgraft.max_request_bytes` (1.5 MB by default, 64 MB at most) together
+  with its key and about 100 bytes more. Quotes, backslashes and control
+  characters count two to six bytes each, because the entry is JSON. A
+  larger write fails with an error.
+- There is no fixed number of keys. The store holds up to
+  `pgraft.quota_backend_bytes` (2 GB by default, which is also the most
+  it can ever hold) of keys and values, counting 64 bytes more for each
+  key; `total_bytes` in `pgraft.kv_store_status` shows the current size.
+  A write that would grow a full store fails with an error. Both limits
+  are applied by the leader, so set them alike on every node.
+- A deleted key's space is free at once. `pgraft.kv_compact()` has
+  nothing left to do and is kept only for compatibility.
+- The store lives in dynamic shared memory, outside `shared_buffers`,
+  and uses about as much memory as it holds data, plus about 100 bytes
+  for each key. Taking a snapshot, saving the store and restoring it from
+  a snapshot each need a copy of it for a moment, so leave memory for
+  two to three times its size.
+- The store is saved as a whole to `kv_store.dat` in `pgraft.data_dir`:
+  when the server shuts down, and while it runs no more than once a
+  second and no more than about a twentieth of the time. A write is
+  durable once it is committed to the raft log, not when the file is
+  written. After a crash the node reads the file and applies the
+  committed entries that follow it from its raft log, or from a snapshot
+  if the log has been compacted further.
+- A snapshot carries the whole store in one raft message. A store of
+  hundreds of megabytes takes long to send, and a follower that needs it
+  cannot catch up if the transfer does not finish within the peer write
+  timeout of five seconds. Keep the store small compared with what the
+  network between the nodes moves in that time.
 
 ## Statistics
 

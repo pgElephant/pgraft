@@ -15,7 +15,9 @@
 #                        the old leader catches up when it returns
 #   5. snapshot          a node that misses more entries than the leader
 #                        keeps after compacting its log (1000) catches up
-#                        from a snapshot
+#                        from a snapshot, which holds more than 1300 keys
+#                        and values of 2 kB and 200 kB, and keeps them over
+#                        a restart and a crash
 #   6. membership        remove_node and add_node, with the node rejoining
 #                        with pgraft.initial_cluster_state = 'existing'
 #   7. learners          add_learner and promote_learner: a learner
@@ -254,6 +256,12 @@ kv_is()    { [ "$(q "$1" "SELECT pgraft.kv_get('$2')")" = "$3" ]; }
 kv_count() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k WHERE k LIKE '$2%'"; }
 # shellcheck disable=SC2329  # called through wait_for
 kv_count_is() { [ "$(kv_count "$1" "$2")" = "$3" ]; }
+# kv_wide NODE: how many of the "wide" keys hold the value written for them.
+kv_wide() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k WHERE k LIKE 'wide%' AND pgraft.kv_get(k) = repeat(md5(k), 63)"; }
+# shellcheck disable=SC2329  # called through wait_for
+kv_wide_is() { [ "$(kv_wide "$1")" = "$2" ]; }
+# shellcheck disable=SC2329  # called through wait_for
+kv_large_ok() { [ "$(q "$1" "SELECT pgraft.kv_get('blob') = repeat('0123456789', 20000)")" = "t" ]; }
 # stat NODE EXPRESSION: evaluate EXPRESSION over the node's pgraft.stats.
 stat() { q "$1" "SELECT $2 FROM pgraft.stats"; }
 # shellcheck disable=SC2329  # called through wait_for
@@ -442,8 +450,7 @@ lagger=$(others "$leader" | awk '{print $1}')
 stop_node "$lagger"
 # 1600 writes from ten sessions at once, each overwriting its own 20 keys
 # eight times: enough log for the leader to snapshot and compact past
-# everything the stopped node has, while staying well inside the store's
-# 1000-key capacity.
+# everything the stopped node has.
 for w in 0 1 2 3 4 5 6 7 8 9; do
     q "$leader" "SELECT count(*) FROM generate_series(1, 8) r, generate_series(1, 20) k
                  WHERE pgraft.kv_put('snap_${w}_' || k, 'r' || r)" >/dev/null &
@@ -451,6 +458,29 @@ done
 wait
 r=$(kv_count "$leader" snap_)
 [ "$r" = 200 ] && pass "leader holds 200 keys" || fail "leader holds $r keys"
+# A store larger than a fixed table could hold: 1100 more keys with values of
+# about 2 kB, and one value of 200 kB, which is larger than a slot of the
+# apply queue and than one raft message batch.
+for w in 0 1 2 3 4 5 6 7 8 9; do
+    q "$leader" "SELECT count(*) FROM generate_series(1, 110) k
+                 WHERE pgraft.kv_put('wide${w}x' || k, repeat(md5('wide${w}x' || k), 63))" >/dev/null &
+done
+wait
+r=$(q "$leader" "SELECT pgraft.kv_put('blob', repeat('0123456789', 20000))")
+[ "$r" = "t" ] && pass "kv_put of a 200 kB value returned true" \
+               || fail "kv_put of a 200 kB value returned '$r'"
+r=$(kv_count "$leader" wide)
+[ "$r" = 1100 ] && pass "leader holds 1100 more keys" || fail "leader holds $r of 1100 keys"
+r=$(q "$leader" "SELECT num_entries > 1300 AND total_bytes > 2400000 FROM pgraft.kv_store_status")
+[ "$r" = "t" ] && pass "leader reports the size of the store" \
+               || fail "leader's kv_store_status does not show the store's size"
+for n in $(others "$lagger"); do
+    wait_for 60 "the large value on node$n" kv_large_ok "$n" \
+        && pass "node$n holds the 200 kB value" || fail "node$n lacks the 200 kB value"
+    wait_for 60 "the wide keys on node$n" kv_wide_is "$n" 1100 \
+        && pass "node$n holds all 1100 values of 2 kB" \
+        || fail "node$n holds $(kv_wide "$n") of 1100 values of 2 kB"
+done
 grep -q "compacted log to" "$WORKDIR/node$leader.log" \
     && pass "leader compacted its log" || fail "leader never compacted its log"
 start_node "$lagger"
@@ -461,6 +491,55 @@ r=$(q "$lagger" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_ke
                  WHERE k LIKE 'snap_%' AND pgraft.kv_get(k) = 'r8'")
 [ "$r" = 200 ] && pass "node$lagger has all 200 final values" \
     || fail "node$lagger has $r of 200 final values"
+grep -q "restored the store from raft snapshot" "$WORKDIR/node$lagger.log" \
+    && pass "node$lagger restored its store from a snapshot" \
+    || fail "node$lagger never restored its store from a snapshot"
+wait_for 60 "the wide keys on node$lagger" kv_wide_is "$lagger" 1100 \
+    && pass "node$lagger got all 1100 values of 2 kB from the snapshot" \
+    || fail "node$lagger has $(kv_wide "$lagger") of 1100 values of 2 kB"
+wait_for 30 "the large value on node$lagger" kv_large_ok "$lagger" \
+    && pass "node$lagger got the 200 kB value" || fail "node$lagger lacks the 200 kB value"
+
+# The store survives a restart.  A fast shutdown saves it, so the node reads
+# it back whole; after an immediate one the file is as old as the last
+# periodic save, and the raft log supplies the rest.
+stop_node "$lagger"
+loads=$(grep -c "pgraft_kv: loaded store from" "$WORKDIR/node$lagger.log")
+start_node "$lagger"
+wait_for 60 "node$lagger to read its store" kv_wide_is "$lagger" 1100 \
+    && pass "node$lagger holds all 1100 values after a restart" \
+    || fail "node$lagger has $(kv_wide "$lagger") of 1100 values after a restart"
+kv_large_ok "$lagger" && pass "node$lagger holds the 200 kB value after a restart" \
+    || fail "node$lagger lacks the 200 kB value after a restart"
+[ "$(grep -c "pgraft_kv: loaded store from" "$WORKDIR/node$lagger.log")" -gt "$loads" ] \
+    && pass "node$lagger read the store from its file" \
+    || fail "node$lagger did not read the store from its file"
+r=$(q "$leader" "SELECT pgraft.kv_put('after_restart', 'yes')")
+[ "$r" = "t" ] && pass "kv_put after the restart returned true" \
+               || fail "kv_put after the restart returned '$r'"
+wait_for 60 "node$lagger to apply a new write" kv_is "$lagger" after_restart yes \
+    && pass "node$lagger applies new writes" || fail "node$lagger does not apply new writes"
+"$bindir/pg_ctl" -D "$(datadir "$lagger")" -m immediate -w stop >/dev/null
+start_node "$lagger"
+wait_for 60 "node$lagger to recover its store" kv_is "$lagger" after_restart yes \
+    && pass "node$lagger recovered its store after a crash" \
+    || fail "node$lagger lost a write in a crash"
+wait_for 60 "the wide keys on node$lagger" kv_wide_is "$lagger" 1100 \
+    && pass "node$lagger holds all 1100 values after a crash" \
+    || fail "node$lagger has $(kv_wide "$lagger") of 1100 values after a crash"
+
+# A deleted key is gone everywhere and its space is given back.
+before=$(q "$leader" "SELECT total_bytes FROM pgraft.kv_store_status")
+r=$(q "$leader" "SELECT pgraft.kv_delete('blob')")
+[ "$r" = "t" ] && pass "kv_delete of the 200 kB value returned true" \
+               || fail "kv_delete of the 200 kB value returned '$r'"
+r=$(q "$leader" "SELECT $before - total_bytes >= 200000 FROM pgraft.kv_store_status")
+[ "$r" = "t" ] && pass "the store shrank by the deleted value" \
+               || fail "the store did not shrink by the deleted value"
+for n in 1 2 3; do
+    wait_for 30 "the delete on node$n" kv_is "$n" blob "" \
+        && pass "node$n no longer has the 200 kB value" || fail "node$n still has the 200 kB value"
+done
 wait_for 15 "the snapshot to be counted" stat_is_true "$leader" "snapshots_sent >= 1" \
     && pass "leader counted the snapshot it sent" \
     || fail "leader snapshots_sent is $(stat "$leader" snapshots_sent)"

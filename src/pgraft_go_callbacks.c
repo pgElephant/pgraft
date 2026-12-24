@@ -22,6 +22,7 @@
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_apply.h"
 #include "../include/pgraft_kv.h"
+#include "../include/pgraft_guc.h"
 
 /*
  * Callback from Go when a Raft entry is committed.
@@ -41,15 +42,42 @@ pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data
 }
 
 /*
- * Largest entry payload the apply queue accepts.  The Go layer refuses to
- * propose anything bigger.
+ * Queue a committed entry too large for a slot of the apply queue.  data is
+ * a malloc'd copy of data_len bytes followed by a NUL; when this returns
+ * PGRAFT_ENQUEUE_OK the worker owns it, otherwise (RETRY) the caller still
+ * does.
+ *
+ * EXPORTED FOR GO. Runs on a Go thread: must not log or allocate.
+ */
+PGDLLEXPORT int
+pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, char *data, unsigned long data_len)
+{
+	return pgraft_enqueue_large_apply_entry((uint64) raft_index, data, (size_t) data_len);
+}
+
+/*
+ * Largest entry payload a slot of the apply queue carries itself.  The Go
+ * layer hands over anything larger by pointer.
  *
  * EXPORTED FOR GO.  Pure; safe on any thread.
  */
 PGDLLEXPORT unsigned long
+pgraft_apply_inline_payload_from_go(void)
+{
+	return (unsigned long) PGRAFT_APPLY_INLINE_PAYLOAD;
+}
+
+/*
+ * Largest entry that may be proposed: pgraft.max_request_bytes.  The Go layer
+ * refuses to propose anything bigger.
+ *
+ * EXPORTED FOR GO.  Reads one integer that only a configuration reload in
+ * this process changes, so it is safe on any thread.
+ */
+PGDLLEXPORT unsigned long
 pgraft_apply_max_payload_from_go(void)
 {
-	return (unsigned long) PGRAFT_APPLY_MAX_PAYLOAD;
+	return (unsigned long) pgraft_guc_max_request_bytes;
 }
 
 /*

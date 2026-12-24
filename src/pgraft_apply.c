@@ -419,16 +419,12 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 	client_id = pgraft_json_get_string_field(json_data, "client_id");
 	
 	/*
-	 * Already reflected in the store: this is a retry after the change was
-	 * made in shared memory but could not be saved, or a redelivery after a
-	 * restart.  Applying it again would bump versions a second time, so only
-	 * make sure the store is on disk.
+	 * Already reflected in the store: a redelivery.  Applying it again would
+	 * bump versions a second time.
 	 */
 	if ((int64_t) raft_index <= pgraft_kv_get_last_applied_index())
 	{
-		if (pgraft_kv_save_to_disk_default() != 0)
-			result = PGRAFT_APPLY_RETRY;
-		else if (client_id)
+		if (client_id)
 			pgraft_mark_command_applied(client_id);
 		goto done;
 	}
@@ -475,19 +471,19 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 			elog(DEBUG1, "pgraft: applied KV entry " UINT64_FORMAT, raft_index);
 		else if (kv_result == PGRAFT_KV_REJECTED)
 		{
-			/* Key or value too long, or the store is full. */
-			reject_reason = "key/value entry refused by the store (too long, or the store is full)";
+			/* The key is empty or too long, on every node alike. */
+			reject_reason = "key/value entry refused by the store (invalid key)";
 			result = PGRAFT_APPLY_REJECTED;
 		}
 		else
-			result = PGRAFT_APPLY_RETRY;	/* could not be saved */
+			result = PGRAFT_APPLY_RETRY;	/* no shared memory for it here */
 	}
 	
 	if (result == PGRAFT_APPLY_REJECTED)
 	{
 		elog(WARNING, "pgraft: rejecting raft entry " UINT64_FORMAT ": %s",
 			 raft_index, reject_reason);
-		/* Move the persisted applied index past it, like any other entry. */
+		/* Move the applied index past it, like any other entry. */
 		if (pgraft_kv_advance_applied_index((int64_t) raft_index) != PGRAFT_KV_OK)
 			result = PGRAFT_APPLY_RETRY;
 		else if (client_id)

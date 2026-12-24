@@ -13,6 +13,21 @@ maintained on the `V2_STABLE` branch.
 
 ### Added
 
+- The key/value store has no fixed size. It was a table of 1000 slots in
+  shared memory with values of up to 1023 bytes, and a deleted key kept
+  its slot. It now lives in dynamic shared memory that grows and shrinks
+  with its contents: a value may be as large as fits in a raft entry of
+  `pgraft.max_request_bytes`, the store may grow to
+  `pgraft.quota_backend_bytes`, and a deleted key's space is free at
+  once. Both settings existed but did nothing; the leader now applies
+  them, and a write beyond either fails with an error.
+  `pgraft.kv_list_keys()` returns the keys in byte order,
+  `pgraft.kv_get_stats()` and `pgraft.kv_store_status` have a
+  `total_bytes` column, and `pgraft.kv_compact()` does nothing. Snapshots
+  and `kv_store.dat` carry the whole store in a new layout. The file is
+  no longer rewritten for every write: it is saved at most once a second
+  and at shutdown, and after a crash the raft log supplies what it lacks
+  (#77).
 - `pgraft.write_timeout` (milliseconds, default 10000, settable by any
   role) bounds how long `pgraft.kv_put()`, `pgraft.kv_delete()`,
   `pgraft.add_node()` and `pgraft.remove_node()` wait for their change to

@@ -437,105 +437,58 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			break;
 			
 		case COMMAND_KV_PUT:
-			{
-				char json_data[2048];
-				int result;
-				
-				elog(LOG, "pgraft: processing COMMAND_KV_PUT for key=%s", cmd->kv_key);
-				
-				if (pgraft_go_is_loaded())
-				{
-					/* Create JSON data for Raft replication using json-c */
-					if (pgraft_json_create_kv_operation(PGRAFT_KV_PUT, cmd->kv_key, cmd->kv_value, cmd->kv_client_id, json_data, sizeof(json_data)) != 0) {
-						/* Fail just this command; do NOT elog(ERROR) here,
-						 * which would abort (and restart) the whole worker. */
-						cmd->status = COMMAND_STATUS_FAILED;
-						snprintf(cmd->error_message, sizeof(cmd->error_message),
-								"Failed to create JSON for KV PUT operation");
-						elog(WARNING, "pgraft: %s", cmd->error_message);
-						pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
-						break;
-					}
-
-					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-					
-					/* Replicate through Raft */
-					result = pgraft_go_append_log(json_data, strlen(json_data));
-					
-					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-					
-					if (result < 0)
-					{
-						cmd->status = COMMAND_STATUS_FAILED;
-						snprintf(cmd->error_message, sizeof(cmd->error_message), 
-								"Failed to replicate KV PUT operation through Raft (result=%d)", result);
-						elog(WARNING, "pgraft: %s", cmd->error_message);
-					}
-					else
-					{
-						cmd->status = COMMAND_STATUS_COMPLETED;
-						elog(LOG, "pgraft: KV PUT operation successfully replicated");
-					}
-				}
-				else
-				{
-					cmd->status = COMMAND_STATUS_FAILED;
-					snprintf(cmd->error_message, sizeof(cmd->error_message), 
-							"Go layer not loaded, cannot replicate KV operation");
-					elog(WARNING, "pgraft: %s", cmd->error_message);
-				}
-				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
-			}
-			break;
-			
 		case COMMAND_KV_DELETE:
 			{
-				char json_data[2048];
-				int result;
-				
-				elog(LOG, "pgraft: processing COMMAND_KV_DELETE for key=%s", cmd->kv_key);
-				
-				if (pgraft_go_is_loaded())
-				{
-					/* Create JSON data for Raft replication using json-c */
-					if (pgraft_json_create_kv_operation(PGRAFT_KV_DELETE, cmd->kv_key, NULL, cmd->kv_client_id, json_data, sizeof(json_data)) != 0) {
-						/* Fail just this command; do NOT elog(ERROR) here,
-						 * which would abort (and restart) the whole worker. */
-						cmd->status = COMMAND_STATUS_FAILED;
-						snprintf(cmd->error_message, sizeof(cmd->error_message),
-								"Failed to create JSON for KV DELETE operation");
-						elog(WARNING, "pgraft: %s", cmd->error_message);
-						pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
-						break;
-					}
+				const char *opname = (cmd->type == COMMAND_KV_PUT) ? "PUT" : "DELETE";
+				char	   *payload;
+				int			result;
 
-					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-					
+				elog(DEBUG1, "pgraft: processing KV %s for key=%s", opname, cmd->kv_key);
+
+				/*
+				 * The backend built the raft entry and left it in the store's
+				 * memory area.  Take it out even if it cannot be proposed, so
+				 * that it is freed.
+				 */
+				payload = pgraft_kv_take_payload(cmd->kv_payload, cmd->kv_payload_len);
+				cmd->kv_payload = InvalidDsaPointer;
+
+				if (payload == NULL)
+				{
+					/* Fail just this command; an ERROR would be no better. */
+					cmd->status = COMMAND_STATUS_FAILED;
+					snprintf(cmd->error_message, sizeof(cmd->error_message),
+							 "Could not read the raft entry for KV %s operation", opname);
+					elog(WARNING, "pgraft: %s", cmd->error_message);
+				}
+				else if (pgraft_go_is_loaded())
+				{
 					/* Replicate through Raft */
-					result = pgraft_go_append_log(json_data, strlen(json_data));
-					
-					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-					
+					result = pgraft_go_append_log(payload, (int) cmd->kv_payload_len);
+
 					if (result < 0)
 					{
 						cmd->status = COMMAND_STATUS_FAILED;
-						snprintf(cmd->error_message, sizeof(cmd->error_message), 
-								"Failed to replicate KV DELETE operation through Raft (result=%d)", result);
+						snprintf(cmd->error_message, sizeof(cmd->error_message),
+								 "Failed to replicate KV %s operation through Raft (result=%d)",
+								 opname, result);
 						elog(WARNING, "pgraft: %s", cmd->error_message);
 					}
 					else
 					{
 						cmd->status = COMMAND_STATUS_COMPLETED;
-						elog(LOG, "pgraft: KV DELETE operation successfully replicated");
+						elog(DEBUG1, "pgraft: KV %s operation successfully replicated", opname);
 					}
 				}
 				else
 				{
 					cmd->status = COMMAND_STATUS_FAILED;
-					snprintf(cmd->error_message, sizeof(cmd->error_message), 
-							"Go layer not loaded, cannot replicate KV operation");
+					snprintf(cmd->error_message, sizeof(cmd->error_message),
+							 "Go layer not loaded, cannot replicate KV operation");
 					elog(WARNING, "pgraft: %s", cmd->error_message);
 				}
+				if (payload != NULL)
+					pfree(payload);
 				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			}
 			break;
@@ -568,7 +521,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
  *
  * Now the entry being applied is held here until it is done with.  An entry
  * the apply code rejects (PGRAFT_APPLY_REJECTED: malformed, unknown operation,
- * a key/value limit) is refused identically on every node and counts as done.
+ * an invalid key) is refused identically on every node and counts as done.
  * Any other failure, including an ERROR, keeps the entry, and it is retried
  * after a delay that grows to PGRAFT_APPLY_RETRY_MAX_MS; nothing later is
  * applied meanwhile.  The worker keeps serving its latch in between, so a
@@ -601,11 +554,11 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 			 * is retried, with a WARNING each time, so the problem is visible.
 			 */
 			rc = pgraft_kv_restore_snapshot((int64_t) slot->raft_index,
-											slot->snapshot, slot->data_len);
+											slot->payload, slot->data_len);
 			if (rc != PGRAFT_KV_OK)
 				return PGRAFT_APPLY_RETRY;
-			free(slot->snapshot);
-			slot->snapshot = NULL;
+			free(slot->payload);
+			slot->payload = NULL;
 			pgraft_record_applied_index(slot->raft_index);
 			return PGRAFT_APPLY_OK;
 
@@ -637,11 +590,20 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 				elog(DEBUG1, "pgraft: skipping raft entry " UINT64_FORMAT
 					 ", already reflected in the key/value store",
 					 slot->raft_index);
-				return PGRAFT_APPLY_OK;
+				rc = PGRAFT_APPLY_OK;
 			}
-			return pgraft_apply_entry_to_postgres(slot->raft_index,
-												  slot->data,
-												  slot->data_len);
+			else
+				rc = pgraft_apply_entry_to_postgres(slot->raft_index,
+													slot->payload ? slot->payload : slot->data,
+													slot->data_len);
+
+			/* A large entry came by pointer; it is kept for a retry. */
+			if (rc != PGRAFT_APPLY_RETRY && slot->payload != NULL)
+			{
+				free(slot->payload);
+				slot->payload = NULL;
+			}
+			return rc;
 	}
 }
 
@@ -859,6 +821,27 @@ pgraft_warn_force_new_cluster(void)
 }
 
 /*
+ * Save the key/value store as the worker exits, so that a restart resumes
+ * from where it stopped instead of replaying the raft log from the last
+ * periodic save.
+ */
+static void
+pgraft_worker_save_kv(int code, Datum arg)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	(void) code;
+	(void) arg;
+
+	/* An ERROR that ends the worker can leave a lock held; do not wait on it. */
+	if (store == NULL || LWLockHeldByMe(store->lock) ||
+		LWLockHeldByMe(store->persist_lock))
+		return;
+
+	(void) pgraft_kv_checkpoint(true);
+}
+
+/*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
  */
@@ -897,6 +880,15 @@ pgraft_main(Datum main_arg)
 	/* Withdraw what this worker published if it exits for any reason. */
 	on_shmem_exit(pgraft_worker_on_exit, (Datum) 0);
 	pgraft_apply_queue_attach(state);
+
+	/*
+	 * Read the saved key/value store before raft starts: raft asks how far
+	 * the store has been applied from a thread that cannot read it.  On the
+	 * way out the store is saved once more, which must happen while dynamic
+	 * shared memory is still attached, so before the shmem-exit callbacks.
+	 */
+	pgraft_kv_startup();
+	before_shmem_exit(pgraft_worker_save_kv, (Datum) 0);
 
 	/* Say which settings are set but do nothing, before raft starts. */
 	pgraft_warn_unused_settings();
@@ -1075,6 +1067,13 @@ pgraft_main(Datum main_arg)
 		 * BackgroundWorkerInitializeConnection() and a transaction.
 		 */
 		pgraft_worker_apply_committed();
+
+		/*
+		 * Save the key/value store if it has changed and its last save is not
+		 * too recent.  Failure is not fatal: the raft log still holds what
+		 * the file lacks, and the save is tried again later.
+		 */
+		(void) pgraft_kv_checkpoint(false);
 
 		/*
 		 * Sleep on the latch rather than pg_usleep() so a shutdown request or

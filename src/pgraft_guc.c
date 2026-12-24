@@ -240,8 +240,9 @@ pgraft_register_guc_variables(void)
 							NULL);
 
 	DefineCustomIntVariable("pgraft.quota_backend_bytes",
-							"Raise alarm when backend size exceeds the given quota (same as etcd quota-backend-bytes)",
-							"Soft limit for backend storage in bytes",
+							"Maximum size of the key/value store in bytes (same as etcd quota-backend-bytes)",
+							"The leader refuses a pgraft.kv_put() that would grow the store beyond this. "
+							"The store is also kept below 2 GB, the largest snapshot a raft message can carry.",
 							&pgraft_guc_quota_backend_bytes,
 							2147483647, /* 2GB default (max int32) */
 							1048576,    /* 1MB minimum */
@@ -253,8 +254,9 @@ pgraft_register_guc_variables(void)
 							NULL);
 
 	DefineCustomIntVariable("pgraft.max_request_bytes",
-							"Maximum client request size in bytes (same as etcd max-request-bytes)",
-							"Maximum size of request that server will accept",
+							"Maximum size of one raft entry in bytes (same as etcd max-request-bytes)",
+							"Bounds the value pgraft.kv_put() accepts: the entry holds the key, the value "
+							"with JSON escaping, and about 100 bytes more.",
 							&pgraft_guc_max_request_bytes,
 							1572864, /* 1.5MB default */
 							1024,    /* 1KB minimum */
@@ -831,8 +833,6 @@ static const pgraft_unused_setting pgraft_unused_settings[] = {
 	{"pgraft.advertise_client_urls", "http://localhost:2379", false},
 	{"pgraft.listen_metrics_urls", "", false},
 	{"pgraft.metrics", "basic", false},
-	{"pgraft.quota_backend_bytes", "2147483647", false},
-	{"pgraft.max_request_bytes", "1572864", false},
 	{"pgraft.log_level", "info", false},
 	{"pgraft.log_outputs", "default", false},
 	{"pgraft.log_package_levels", "", false},

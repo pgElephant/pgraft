@@ -52,7 +52,7 @@ typedef struct PgRaftKVEntry
 /*
  * Results of applying one committed raft entry.  REJECTED means the entry can
  * never be applied and would be refused identically on every node (malformed
- * payload, unknown operation, a key/value limit); it is recorded as applied so
+ * payload, unknown operation, an invalid key); it is recorded as applied so
  * that every node moves past it.  RETRY means applying failed for a reason
  * local to this node, and the same entry must be tried again before anything
  * later is applied.
@@ -105,9 +105,12 @@ extern int pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, s
 extern PGDLLEXPORT int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
 
 /*
- * Callback from the Go layer asking for the largest payload the apply queue
- * accepts, so that larger proposals can be refused up front.
+ * Callbacks from the Go layer: queue a committed entry too large for a slot
+ * of the apply queue, ask how large an entry a slot carries itself, and ask
+ * for the largest entry that may be proposed (pgraft.max_request_bytes).
  */
+extern PGDLLEXPORT int pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
+extern PGDLLEXPORT unsigned long pgraft_apply_inline_payload_from_go(void);
 extern PGDLLEXPORT unsigned long pgraft_apply_max_payload_from_go(void);
 
 /*

@@ -1,0 +1,166 @@
+--
+-- The key/value store: values longer than a fixed slot, keys in byte order,
+-- and space given back when a key is deleted.
+--
+-- A write needs a leader; the node elects itself shortly after it starts.
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.is_leader();
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT pgraft.is_leader() THEN
+        RAISE EXCEPTION 'the node did not become leader';
+    END IF;
+END
+$$;
+SELECT attname, format_type(atttypid, atttypmod)
+  FROM pg_attribute
+ WHERE attrelid = 'pgraft.kv_store_status'::regclass AND attnum > 0
+ ORDER BY attnum;
+      attname       | format_type 
+--------------------+-------------
+ num_entries        | integer
+ active_entries     | integer
+ deleted_entries    | integer
+ total_operations   | bigint
+ puts               | bigint
+ gets               | bigint
+ deletes            | bigint
+ last_applied_index | bigint
+ total_bytes        | bigint
+ status             | text
+(10 rows)
+
+CREATE TEMP TABLE kv_before AS
+    SELECT num_entries, total_bytes FROM pgraft.kv_get_stats();
+-- A value of 120000 bytes, full of characters that JSON has to escape.
+SELECT pgraft.kv_put('regress_kv/big', repeat(E'x"\\\n\t/', 20000)) AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT length(pgraft.kv_get('regress_kv/big')) AS length,
+       pgraft.kv_get('regress_kv/big') = repeat(E'x"\\\n\t/', 20000) AS same;
+ length | same 
+--------+------
+ 120000 | t
+(1 row)
+
+-- Overwriting replaces the value.
+SELECT pgraft.kv_put('regress_kv/big', 'small') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/big') AS value;
+ value 
+-------
+ small
+(1 row)
+
+-- Keys are listed in byte order, whatever order they were written in.
+SELECT bool_and(pgraft.kv_put('regress_kv/' || k, repeat(k, 300))) AS put
+  FROM unnest(ARRAY['m', 'b', 'z', 'a', 'B', 'ab', 'a0']) AS k;
+ put 
+-----
+ t
+(1 row)
+
+SELECT k AS key
+  FROM json_array_elements_text(pgraft.kv_list_keys()::json)
+       WITH ORDINALITY AS t(k, n)
+ WHERE k LIKE 'regress\_kv/%'
+ ORDER BY n;
+      key       
+----------------
+ regress_kv/B
+ regress_kv/a
+ regress_kv/a0
+ regress_kv/ab
+ regress_kv/b
+ regress_kv/big
+ regress_kv/m
+ regress_kv/z
+(8 rows)
+
+SELECT pgraft.kv_get('regress_kv/ab') = repeat('ab', 300) AS same,
+       pgraft.kv_exists('regress_kv/a0') AS a0_exists,
+       pgraft.kv_exists('regress_kv/a1') AS a1_exists;
+ same | a0_exists | a1_exists 
+------+-----------+-----------
+ t    | t         | f
+(1 row)
+
+SELECT s.num_entries - b.num_entries AS entries,
+       s.total_bytes - b.total_bytes > 2700 AS bytes_counted
+  FROM pgraft.kv_get_stats() s, kv_before b;
+ entries | bytes_counted 
+---------+---------------
+       8 | t
+(1 row)
+
+-- The longest key is 255 bytes.
+SELECT pgraft.kv_put('regress_kv/' || repeat('k', 244), 'v') AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/' || repeat('k', 244)) AS value;
+ value 
+-------
+ v
+(1 row)
+
+SELECT pgraft.kv_put('regress_kv/' || repeat('k', 245), 'v') AS put;
+WARNING:  pgraft_kv: key too long (max 255 bytes, got 256)
+ put 
+-----
+ f
+(1 row)
+
+-- An entry larger than pgraft.max_request_bytes is refused, not truncated.
+DO $$
+BEGIN
+    PERFORM pgraft.kv_put('regress_kv/huge', repeat('x', 2000000));
+    RAISE EXCEPTION 'a value larger than pgraft.max_request_bytes was accepted';
+EXCEPTION
+    WHEN program_limit_exceeded THEN
+        RAISE NOTICE 'refused: larger than pgraft.max_request_bytes';
+END
+$$;
+NOTICE:  refused: larger than pgraft.max_request_bytes
+SELECT pgraft.kv_exists('regress_kv/huge') AS huge_exists;
+ huge_exists 
+-------------
+ f
+(1 row)
+
+-- Deleting a key gives its space back at once; there is nothing to compact.
+SELECT bool_and(pgraft.kv_delete(k)) AS deleted
+  FROM json_array_elements_text(pgraft.kv_list_keys()::json) AS k
+ WHERE k LIKE 'regress\_kv/%';
+ deleted 
+---------
+ t
+(1 row)
+
+SELECT s.num_entries - b.num_entries AS entries,
+       s.total_bytes - b.total_bytes AS bytes,
+       s.deleted_entries
+  FROM pgraft.kv_get_stats() s, kv_before b;
+ entries | bytes | deleted_entries 
+---------+-------+-----------------
+       0 |     0 |               0
+(1 row)
+
+SELECT pgraft.kv_compact() AS compact;
+ compact 
+---------
+ t
+(1 row)
+
+DROP TABLE kv_before;

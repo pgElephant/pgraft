@@ -27,8 +27,15 @@ package main
 // resolved from the globally-loaded pgraft extension at dlopen time.
 extern int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
 
-// Largest entry payload the C apply queue accepts; larger proposals are refused.
+// Largest entry that may be proposed (pgraft.max_request_bytes); larger
+// proposals are refused.
 extern unsigned long pgraft_apply_max_payload_from_go(void);
+
+// A slot of the C apply queue carries an entry of up to
+// pgraft_apply_inline_payload_from_go() bytes itself.  A larger one is handed
+// over as a malloc'd, NUL-terminated copy that the worker frees.
+extern unsigned long pgraft_apply_inline_payload_from_go(void);
+extern int pgraft_enqueue_large_for_apply_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
 
 // Read back the highest Raft index the C layer has already applied locally, so
 // raft can be configured with Applied and skip redelivering that history.
@@ -189,14 +196,11 @@ type StorageState struct {
 }
 
 // maxRaftMessageBytes caps the size of a single length-prefixed frame read
-// from a peer.  The length prefix is attacker-controlled - the listener has no
-// authentication, so anything that can reach the peer port can send one - and
-// an unbounded make([]byte, msgLen) on a uint32 lets a single frame request up
-// to 4 GiB.  This is comfortably above MaxSizePerMsg (1 MiB) plus protobuf
-// overhead, and above the largest MsgSnap: a snapshot carries the whole
-// key/value store, which is bounded at 1000 entries and serializes to about
-// 1.3 MiB.
-const maxRaftMessageBytes = 64 << 20 // 64 MiB
+// from a peer, which has authenticated itself by then.  It has to admit the
+// largest message raft sends: a MsgSnap, which carries the whole key/value
+// store.  The store is kept below 2 GiB (pgraft.quota_backend_bytes), which
+// is also as much as one protobuf message can hold.
+const maxRaftMessageBytes = math.MaxInt32
 
 // tickInterval is how often tickLoop calls Tick().  The election timeout and
 // heartbeat interval are converted to ticks with it.
@@ -3050,18 +3054,33 @@ const (
 // to a full apply queue again.
 const applyRetryDelay = 10 * time.Millisecond
 
-// maxProposalBytes returns the largest payload that can be proposed: anything
-// bigger could be committed but never handed to the apply queue.
+// maxProposalBytes returns the largest payload that can be proposed, which
+// is pgraft.max_request_bytes.
 func maxProposalBytes() int {
 	return int(C.pgraft_apply_max_payload_from_go())
 }
 
-// checkProposalSize refuses a payload that the apply queue could not carry.
+// checkProposalSize refuses a payload larger than pgraft.max_request_bytes.
+// The limit applies to what this node proposes.  An entry that is already
+// committed is applied whatever its size.
 func checkProposalSize(n int) error {
 	if limit := maxProposalBytes(); n > limit {
-		return fmt.Errorf("entry of %d bytes exceeds the %d byte limit", n, limit)
+		return fmt.Errorf("entry of %d bytes exceeds pgraft.max_request_bytes (%d)", n, limit)
 	}
 	return nil
+}
+
+// cEntryCopy returns a malloc'd copy of data followed by a NUL, which the C
+// side treats as a string.
+func cEntryCopy(data []byte) unsafe.Pointer {
+	p := C.malloc(C.size_t(len(data) + 1))
+	if p == nil {
+		return nil
+	}
+	buf := unsafe.Slice((*byte)(p), len(data)+1)
+	copy(buf, data)
+	buf[len(data)] = 0
+	return p
 }
 
 // stopping reports whether the node is being shut down.
@@ -3085,10 +3104,36 @@ func stopping() bool {
 // this node and was later compacted out of the log.  Waiting here holds back
 // the Ready loop, and so Advance(), until the worker catches up.
 func enqueueForApply(entry raftpb.Entry) bool {
+	// An entry that does not fit in a slot of the queue is handed over as a
+	// malloc'd copy, which the worker frees once it has applied the entry.
+	var large unsafe.Pointer
+	if len(entry.Data) > int(C.pgraft_apply_inline_payload_from_go()) {
+		for large == nil {
+			if large = cEntryCopy(entry.Data); large != nil {
+				break
+			}
+			logError("out of memory for committed entry %d (%d bytes), retrying",
+				entry.Index, len(entry.Data))
+			select {
+			case <-raftCtx.Done():
+				return false
+			case <-stopChan:
+				return false
+			case <-time.After(time.Second):
+			}
+		}
+	}
+
 	waited := false
 	for {
-		rc := C.pgraft_enqueue_for_apply_from_go(C.ulonglong(entry.Index),
-			(*C.char)(unsafe.Pointer(&entry.Data[0])), C.ulong(len(entry.Data)))
+		var rc C.int
+		if large != nil {
+			rc = C.pgraft_enqueue_large_for_apply_from_go(C.ulonglong(entry.Index),
+				(*C.char)(large), C.ulong(len(entry.Data)))
+		} else {
+			rc = C.pgraft_enqueue_for_apply_from_go(C.ulonglong(entry.Index),
+				(*C.char)(unsafe.Pointer(&entry.Data[0])), C.ulong(len(entry.Data)))
+		}
 
 		switch int(rc) {
 		case applyEnqueued:
@@ -3097,11 +3142,11 @@ func enqueueForApply(entry raftpb.Entry) bool {
 			}
 			return true
 		case applyTooLarge:
-			// Every node refuses the same entry, so skipping it keeps the
-			// nodes consistent with each other.  It can only have been
-			// proposed by a node that does not check the size.
-			logError("committed entry %d is %d bytes, more than the apply queue "+
-				"accepts (%d); skipping it", entry.Index, len(entry.Data), maxProposalBytes())
+			// Not reached: large entries go by pointer.  Kept so that a
+			// mismatch between the two sides skips the entry on every node
+			// alike instead of stalling.
+			logError("committed entry %d is %d bytes, more than a slot of the apply "+
+				"queue holds; skipping it", entry.Index, len(entry.Data))
 			return true
 		}
 
@@ -3111,8 +3156,14 @@ func enqueueForApply(entry raftpb.Entry) bool {
 		}
 		select {
 		case <-raftCtx.Done():
+			if large != nil {
+				C.free(large)
+			}
 			return false
 		case <-stopChan:
+			if large != nil {
+				C.free(large)
+			}
 			return false
 		case <-time.After(applyRetryDelay):
 		}

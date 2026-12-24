@@ -315,11 +315,22 @@ pgraft_parse_kv_json_entry(const char *data, size_t len)
 	return entry;
 }
 
+/* Compact, and without the optional escaping of "/", common in keys. */
+#ifdef JSON_C_TO_STRING_NOSLASHESCAPE
+#define PGRAFT_JSON_ENTRY_FLAGS (JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE)
+#else
+#define PGRAFT_JSON_ENTRY_FLAGS JSON_C_TO_STRING_PLAIN
+#endif
+
 /*
  * Create KV operation JSON using json-c library
+ *
+ * Returns a palloc'd string and its length in *json_len, or NULL on failure.
+ * There is no size limit here; the caller checks the result against
+ * pgraft.max_request_bytes.
  */
-int
-pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id, char *json_buffer, size_t buffer_size)
+char *
+pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value, const char *client_id, size_t *json_len)
 {
 	json_object *json_obj;
 	json_object *type_obj;
@@ -328,29 +339,25 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
 	json_object *timestamp_obj;
 	json_object *client_id_obj;
 	const char *json_string;
+	char	   *result;
 	int64_t timestamp;
-	size_t json_len;
+	size_t len;
 	
 	/*
-	 * Report failures via the return value only.
-	 *
-	 * The background worker calls this from its command loop and deliberately
-	 * handles a -1 return as "fail just this command"; raising ERROR here
-	 * instead unwinds out of that loop and restarts the whole worker, which is
-	 * exactly what the caller is trying to avoid.  Note also that every error
-	 * path must release json_obj first - elog(ERROR) used to jump out before
-	 * the json_object_put(), leaking a json-c object off the palloc heap.
+	 * Report failures via the return value only, releasing json_obj first:
+	 * an ERROR raised here would leak the json-c object, which is not
+	 * palloc'd.
 	 */
 	if (!key) {
 		elog(WARNING, "pgraft_json: KV operation requires a key");
-		return -1;
+		return NULL;
 	}
 
 	/* Create JSON object */
 	json_obj = json_object_new_object();
 	if (!json_obj) {
 		elog(WARNING, "pgraft_json: failed to create JSON object");
-		return -1;
+		return NULL;
 	}
 
 	/* Set operation type */
@@ -361,7 +368,7 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
 	} else {
 		json_object_put(json_obj);
 		elog(WARNING, "pgraft_json: unknown KV operation type: %d", op_type);
-		return -1;
+		return NULL;
 	}
 	json_object_object_add(json_obj, "type", type_obj);
 	
@@ -372,6 +379,11 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
 	/* Set value (only for PUT operations) */
 	if (op_type == PGRAFT_KV_PUT && value) {
 		value_obj = json_object_new_string(value);
+		if (!value_obj) {
+			json_object_put(json_obj);
+			elog(WARNING, "pgraft_json: out of memory for a value of %zu bytes", strlen(value));
+			return NULL;
+		}
 		json_object_object_add(json_obj, "value", value_obj);
 	}
 	
@@ -385,29 +397,27 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
 	json_object_object_add(json_obj, "client_id", client_id_obj);
 	
 	/* Convert to string */
-	json_string = json_object_to_json_string(json_obj);
+	json_string = json_object_to_json_string_ext(json_obj, PGRAFT_JSON_ENTRY_FLAGS);
 	
 	if (!json_string) {
 		json_object_put(json_obj);
 		elog(WARNING, "pgraft_json: failed to convert JSON to string");
-		return -1;
+		return NULL;
 	}
 	
-	/* Copy to buffer with bounds checking */
-	json_len = strlen(json_string);
-	if (json_len >= buffer_size) {
-		json_object_put(json_obj);
-		elog(WARNING, "pgraft_json: KV operation JSON string too long for buffer (len=%zu, max=%zu)",
-			 json_len, buffer_size - 1);
-		return -1;
-	}
-	strncpy(json_buffer, json_string, buffer_size - 1);
-	json_buffer[buffer_size - 1] = '\0'; /* Ensure null termination */
+	len = strlen(json_string);
+	result = palloc_extended(len + 1, MCXT_ALLOC_NO_OOM | MCXT_ALLOC_HUGE);
+	if (result != NULL)
+		memcpy(result, json_string, len + 1);
+	else
+		elog(WARNING, "pgraft_json: out of memory for a KV operation of %zu bytes", len);
 	
 	/* Clean up */
 	json_object_put(json_obj);
 	
-	return 0;
+	if (result != NULL && json_len)
+		*json_len = len;
+	return result;
 }
 
 /*
@@ -560,6 +570,9 @@ pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size
 	gets_obj = json_object_new_int64(stats->gets);
 	json_object_object_add(json_obj, "gets", gets_obj);
 	
+	json_object_object_add(json_obj, "total_bytes",
+						   json_object_new_int64(stats->total_bytes));
+	
 	/* Convert to string */
 	json_string = json_object_to_json_string(json_obj);
 	if (!json_string) {
@@ -587,14 +600,14 @@ pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size
  *
  * Returns a palloc'd string, or NULL on failure.  There is no size limit:
  * the old fixed 8192-byte buffer made the function return an empty array
- * once the keys no longer fitted.  The caller must hold the store's lock.
+ * once the keys no longer fitted.
  */
 char *
-pgraft_json_create_key_list(pgraft_kv_store_t *store)
+pgraft_json_create_key_list(const pgraft_kv_item_t *items, int64_t nitems)
 {
 	json_object *json_array;
 	json_object *key_obj;
-	int i;
+	int64_t i;
 	const char *json_string;
 	char	   *result;
 	
@@ -605,12 +618,9 @@ pgraft_json_create_key_list(pgraft_kv_store_t *store)
 		return NULL;
 	}
 	
-	/* Add all non-deleted keys to array */
-	for (i = 0; i < store->num_entries; i++) {
-		if (!store->entries[i].deleted) {
-			key_obj = json_object_new_string(store->entries[i].key);
-			json_object_array_add(json_array, key_obj);
-		}
+	for (i = 0; i < nitems; i++) {
+		key_obj = json_object_new_string(items[i].key);
+		json_object_array_add(json_array, key_obj);
 	}
 	
 	/* Convert to string */

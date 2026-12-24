@@ -54,7 +54,10 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 	snprintf(client_id, sizeof(client_id), "pg_%d_" UINT64_FORMAT,
 			 MyProcPid, ++call_counter);
 
-	/* Raises ERROR if this node is not the leader or the queue is full. */
+	/*
+	 * Raises ERROR if this node is not the leader, the entry is larger than
+	 * pgraft.max_request_bytes, the store is full or the queue is.
+	 */
 	if (pgraft_kv_queue_operation(op_type, key, value, client_id) != 0)
 		return KV_OUTCOME_FAILED;
 
@@ -120,13 +123,8 @@ pgraft_kv_put_sql(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(false);
 	}
 	
-	if (strlen(key) >= 256) {
-		elog(WARNING, "pgraft_kv: key too long (max 255 characters, got %zu)", strlen(key));
-		PG_RETURN_BOOL(false);
-	}
-	
-	if (strlen(value) >= 1024) {
-		elog(WARNING, "pgraft_kv: value too long (max 1023 characters, got %zu)", strlen(value));
+	if (strlen(key) > PGRAFT_KV_MAX_KEY_LEN) {
+		elog(WARNING, "pgraft_kv: key too long (max %d bytes, got %zu)", PGRAFT_KV_MAX_KEY_LEN, strlen(key));
 		PG_RETURN_BOOL(false);
 	}
 	
@@ -157,9 +155,8 @@ pgraft_kv_get_sql(PG_FUNCTION_ARGS)
 {
 	text *key_text;
 	char *key;
-	char value[1024];
+	char *value;
 	int64_t version;
-	int result;
 	
 	/* Handle NULL values properly - check before getting arguments */
 	if (PG_ARGISNULL(0)) {
@@ -180,11 +177,11 @@ pgraft_kv_get_sql(PG_FUNCTION_ARGS)
 	}
 	
 	/* Get the value */
-	result = pgraft_kv_get(key, value, sizeof(value), &version);
+	value = pgraft_kv_get(key, &version);
 	
 	pfree(key);
 	
-	if (result == 0) {
+	if (value != NULL) {
 		PG_RETURN_TEXT_P(cstring_to_text(value));
 	} else {
 		PG_RETURN_NULL();
@@ -220,8 +217,8 @@ pgraft_kv_delete_sql(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(false);
 	}
 	
-	if (strlen(key) >= 256) {
-		elog(WARNING, "pgraft_kv: key too long (max 255 characters, got %zu)", strlen(key));
+	if (strlen(key) > PGRAFT_KV_MAX_KEY_LEN) {
+		elog(WARNING, "pgraft_kv: key too long (max %d bytes, got %zu)", PGRAFT_KV_MAX_KEY_LEN, strlen(key));
 		PG_RETURN_BOOL(false);
 	}
 	
@@ -329,8 +326,8 @@ pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
 {
 	pgraft_kv_counters_t stats;
 	TupleDesc tupdesc;
-	Datum values[8];
-	bool nulls[8] = {false};
+	Datum values[9];
+	bool nulls[9] = {false};
 	HeapTuple tuple;
 
 	/* A consistent snapshot of the counters, taken under the store lock. */
@@ -352,6 +349,7 @@ pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
 	values[5] = Int64GetDatum(stats.gets);
 	values[6] = Int32GetDatum(stats.active_entries);
 	values[7] = Int32GetDatum(stats.deleted_entries);
+	values[8] = Int64GetDatum(stats.total_bytes);
 
 	/* Build and return tuple */
 	tuple = heap_form_tuple(tupdesc, values, nulls);
@@ -359,17 +357,15 @@ pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
 }
 
 /*
- * COMPACT operation - remove deleted entries and optimize storage
+ * COMPACT operation - kept for compatibility
  * Usage: SELECT pgraft.kv_compact();
+ *
+ * A deleted key's memory is freed when it is deleted, so there is nothing to
+ * compact.
  */
 Datum
 pgraft_kv_compact_sql(PG_FUNCTION_ARGS)
 {
-	elog(DEBUG1, "pgraft_kv: COMPACT operation");
-	
-	/* Perform compaction */
-	pgraft_kv_compact();
-
 	PG_RETURN_BOOL(true);
 }
 

@@ -5,6 +5,7 @@
 #include "port/atomics.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
+#include "utils/dsa.h"
 
 /* Worker status enum */
 typedef enum
@@ -61,7 +62,14 @@ typedef struct
 	int			log_index;			/* For log operations */
 	/* KV operation fields */
 	char		kv_key[256];		/* For KV operations */
-	char		kv_value[1024];		/* For KV operations */
+
+	/*
+	 * The raft entry of a KV operation, in the key/value store's dynamic
+	 * shared memory area, so that its size is not fixed here.  The worker
+	 * frees it when it takes the command.
+	 */
+	dsa_pointer kv_payload;
+	size_t		kv_payload_len;
 	char		kv_client_id[64];	/* For KV operations */
 	/* Status tracking */
 	COMMAND_STATUS status;
@@ -76,15 +84,20 @@ typedef struct
 /*
  * What an apply ring slot asks the worker to do.
  *
- * ENTRY applies a committed raft entry carried in data[].
+ * ENTRY applies a committed raft entry.  One of up to
+ * PGRAFT_APPLY_INLINE_PAYLOAD bytes is carried in data[].  A larger one is
+ * carried as a pointer to a malloc'd, NUL-terminated copy (payload, data_len
+ * bytes), so the size of an entry is not limited by the size of a slot.
  *
  * SNAPSHOT_RESTORE replaces the key/value store with a raft snapshot taken at
- * raft_index.  The snapshot is too large for a slot, so the slot carries a
- * pointer to a malloc'd copy (snapshot, data_len bytes) instead.  The pointer
- * is only meaningful inside the background worker process, which is both the
- * only producer (its Go threads) and the only consumer of the ring; the ring
- * is emptied whenever a worker starts, so a pointer can never outlive the
- * process that allocated it.  The consumer frees it once the restore is done.
+ * raft_index.  The slot carries a pointer to a malloc'd copy of the snapshot
+ * (payload, data_len bytes).
+ *
+ * A payload pointer is only meaningful inside the background worker process,
+ * which is both the only producer (its Go threads) and the only consumer of
+ * the ring; the ring is emptied whenever a worker starts, so a pointer can
+ * never outlive the process that allocated it.  The consumer frees it once
+ * the slot is done with.
  *
  * SNAPSHOT_TAKE asks the worker to serialize the store as it stands once
  * every entry up to and including raft_index has been applied, which is
@@ -101,7 +114,7 @@ typedef struct
 {
 	uint64		raft_index;			/* Raft log index */
 	int			kind;				/* PGRAFT_APPLY_KIND_* */
-	char	   *snapshot;			/* SNAPSHOT_RESTORE: malloc'd image */
+	char	   *payload;			/* malloc'd data too large for data[] */
 	char		data[4096];			/* Entry data */
 	size_t		data_len;			/* Data length */
 	bool		applied;			/* Whether applied to PostgreSQL */
@@ -253,7 +266,7 @@ pgraft_worker_state_t *pgraft_worker_get_state(void);
 bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port,
 								 const char *cluster_id, const char *client_id);
 bool		pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int log_index);
-bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, const char *value, const char *client_id);
+bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload, size_t payload_len, const char *client_id);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
 bool		pgraft_queue_is_empty(void);
 
@@ -293,10 +306,11 @@ pgraft_wait_result pgraft_wait_for_command(const char *client_id,
 										   pgraft_command_t *cmd);
 
 /*
- * Largest payload the apply ring can carry: the slot's data buffer less room
- * for the NUL terminator.  The Go layer refuses to propose anything larger.
+ * Largest payload a slot of the apply ring carries itself: its data buffer
+ * less room for the NUL terminator.  The Go layer hands over anything larger
+ * with pgraft_enqueue_large_apply_entry().
  */
-#define PGRAFT_APPLY_MAX_PAYLOAD (sizeof(((pgraft_apply_entry_t *) 0)->data) - 1)
+#define PGRAFT_APPLY_INLINE_PAYLOAD (sizeof(((pgraft_apply_entry_t *) 0)->data) - 1)
 
 /* Results of pgraft_enqueue_apply_entry() */
 #define PGRAFT_ENQUEUE_OK		0	/* entry is in the ring */
@@ -305,6 +319,7 @@ pgraft_wait_result pgraft_wait_for_command(const char *client_id,
 
 /* Apply queue functions (for Raft log replication) */
 int			pgraft_enqueue_apply_entry(uint64 raft_index, const char *data, size_t data_len);
+int			pgraft_enqueue_large_apply_entry(uint64 raft_index, char *payload, size_t len);
 int			pgraft_enqueue_snapshot_restore(uint64 raft_index, char *snapshot, size_t len);
 int			pgraft_enqueue_snapshot_take(uint64 raft_index);
 bool		pgraft_dequeue_apply_entry(pgraft_apply_entry_t *entry);
