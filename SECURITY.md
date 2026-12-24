@@ -52,9 +52,13 @@ When using pgraft in production:
 - Peers authenticate each other with an HMAC handshake keyed by
   `pgraft.initial_cluster_token`; use a long, random token, identical on
   every node, and keep it out of world-readable files
-- Raft traffic is not encrypted; allow the peer port only from the
-  cluster's nodes, and use network isolation (VPN, private networks) or
-  network-level encryption where traffic crosses untrusted networks
+- Raft traffic is encrypted only when TLS is configured: set
+  `pgraft.cert_file`, `pgraft.key_file` and `pgraft.trusted_ca_file` on
+  every node, and `pgraft.client_cert_auth` so that peers must present a
+  certificate from the cluster's certificate authority
+- Without TLS, allow the peer port only from the cluster's nodes, and
+  use network isolation (VPN, private networks) or network-level
+  encryption where traffic crosses untrusted networks
 
 ### Database Access Control
 - Use PostgreSQL's role-based access control (RBAC)
@@ -72,10 +76,11 @@ When using pgraft in production:
 ## Known Security Limitations
 
 Currently, pgraft:
-- Does not implement TLS encryption for inter-node communication (use
-  network-level encryption); the `pgraft.*` TLS settings are accepted but
-  ignored
-- Authenticates peers only with the shared cluster token
+- Does not encrypt inter-node communication unless TLS is configured,
+  and reads certificates only at startup
+- Does not check certificate revocation lists or restrict peer
+  certificates by common name
+- Without TLS, authenticates peers only with the shared cluster token
 - Relies on PostgreSQL's authentication and authorization for SQL access
 
 ## Additional Resources

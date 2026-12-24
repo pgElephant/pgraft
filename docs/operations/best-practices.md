@@ -249,11 +249,26 @@ added back as a new member with `pgraft.initial_cluster_state =
 
 ### Network Security
 
-Raft traffic between nodes is not encrypted: TLS is not implemented,
-and the `pgraft.*` TLS settings are accepted but ignored. Peers
-authenticate each other with an HMAC handshake keyed by
-`pgraft.initial_cluster_token`, so use a long, random token and keep it
-the same on every node.
+Raft traffic between nodes is not encrypted unless TLS is configured.
+Give every node a certificate and turn on client certificate
+authentication, so that peers are encrypted and authenticated in both
+directions:
+
+```ini
+pgraft.cert_file = '/etc/pgraft/tls/node1.crt'
+pgraft.key_file = '/etc/pgraft/tls/node1.key'
+pgraft.trusted_ca_file = '/etc/pgraft/tls/ca.crt'
+pgraft.client_cert_auth = on
+```
+
+Use a certificate authority that signs only this cluster's nodes, keep
+each key readable only by the operating system user that runs
+PostgreSQL, and see
+[TLS for the Peer Transport](../user-guide/configuration.md#tls-for-the-peer-transport)
+for what the certificates must contain. Peers also authenticate each
+other with an HMAC handshake keyed by `pgraft.initial_cluster_token`,
+with or without TLS, so use a long, random token and keep it the same
+on every node.
 
 **Firewall rules:** accept the raft peer port only from the other
 members.

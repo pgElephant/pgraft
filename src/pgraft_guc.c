@@ -371,8 +371,8 @@ pgraft_register_guc_variables(void)
 
 	/* Security settings - exact etcd names */
 	DefineCustomBoolVariable("pgraft.client_cert_auth",
-							"Enable client cert authentication (same as etcd client-cert-auth)",
-							"Require authentication for cluster communication",
+							"Require peers to present a certificate signed by pgraft.trusted_ca_file",
+							"Applies to connections from other members; needs pgraft.cert_file and pgraft.key_file",
 							&pgraft_guc_client_cert_auth,
 							false,
 							PGC_POSTMASTER,
@@ -382,8 +382,8 @@ pgraft_register_guc_variables(void)
 							NULL);
 
 	DefineCustomStringVariable("pgraft.trusted_ca_file",
-							   "Path to the client server TLS CA file (same as etcd trusted-ca-file)",
-							   "Path to the client server TLS CA file",
+							   "Path to the CA file that peer certificates are checked against",
+							   "PEM file; empty means the system's certificate authorities for outgoing connections",
 							   &pgraft_guc_trusted_ca_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -393,8 +393,8 @@ pgraft_register_guc_variables(void)
                            NULL);
 
 	DefineCustomStringVariable("pgraft.cert_file",
-							   "Path to the client server TLS cert file (same as etcd cert-file)",
-							   "Path to the client server TLS cert file",
+							   "Path to the certificate of the peer listener; enables TLS with pgraft.key_file",
+							   "PEM file; also presented on outgoing peer connections unless pgraft.client_cert_file is set",
 							   &pgraft_guc_cert_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -404,8 +404,8 @@ pgraft_register_guc_variables(void)
                               NULL);
 
 	DefineCustomStringVariable("pgraft.key_file",
-							   "Path to the client server TLS key file (same as etcd key-file)",
-							   "Path to the client server TLS key file",
+							   "Path to the private key for pgraft.cert_file",
+							   "PEM file, not encrypted",
 							   &pgraft_guc_key_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -415,8 +415,8 @@ pgraft_register_guc_variables(void)
                            NULL);
 
 	DefineCustomStringVariable("pgraft.client_cert_file",
-							   "Path to the client server TLS cert file (same as etcd client-cert-file)",
-							   "Path to the client server TLS cert file",
+							   "Path to the certificate presented on outgoing peer connections",
+							   "PEM file; empty means pgraft.cert_file",
 							   &pgraft_guc_client_cert_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -426,8 +426,8 @@ pgraft_register_guc_variables(void)
                               NULL);
 
 	DefineCustomStringVariable("pgraft.client_key_file",
-							   "Path to the client server TLS key file (same as etcd client-key-file)",
-							   "Path to the client server TLS key file",
+							   "Path to the private key for pgraft.client_cert_file",
+							   "PEM file, not encrypted",
 							   &pgraft_guc_client_key_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -437,8 +437,8 @@ pgraft_register_guc_variables(void)
                             NULL);
 
 	DefineCustomStringVariable("pgraft.peer_trusted_ca_file",
-							   "Path to the peer server TLS CA file (same as etcd peer-trusted-ca-file)",
-							   "Path to the peer server TLS CA file",
+							   "Same as pgraft.trusted_ca_file, and takes precedence over it (etcd peer-trusted-ca-file)",
+							   "Path to the CA file that peer certificates are checked against",
 							   &pgraft_guc_peer_trusted_ca_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -448,8 +448,8 @@ pgraft_register_guc_variables(void)
                               NULL);
 
 	DefineCustomStringVariable("pgraft.peer_cert_file",
-							   "Path to the peer server TLS cert file (same as etcd peer-cert-file)",
-							   "Path to the peer server TLS cert file",
+							   "Same as pgraft.cert_file, and takes precedence over it (etcd peer-cert-file)",
+							   "Path to the certificate of the peer listener",
 							   &pgraft_guc_peer_cert_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -459,8 +459,8 @@ pgraft_register_guc_variables(void)
 							   NULL);
 
 	DefineCustomStringVariable("pgraft.peer_key_file",
-							   "Path to the peer server TLS key file (same as etcd peer-key-file)",
-							   "Path to the peer server TLS key file",
+							   "Same as pgraft.key_file, and takes precedence over it (etcd peer-key-file)",
+							   "Path to the private key of the peer listener",
 							   &pgraft_guc_peer_key_file,
 							   "",
 							   PGC_POSTMASTER,
@@ -470,7 +470,7 @@ pgraft_register_guc_variables(void)
 							   NULL);
 
 	DefineCustomBoolVariable("pgraft.peer_client_cert_auth",
-							"Enable peer client cert authentication (same as etcd peer-client-cert-auth)",
+							"Same as pgraft.client_cert_auth; either one turns it on (etcd peer-client-cert-auth)",
 							"Require authentication for peer communication",
 							&pgraft_guc_peer_client_cert_auth,
 							false,
@@ -640,6 +640,20 @@ pgraft_register_guc_variables(void)
 }
 
 /*
+ * Whether a certificate and key are set for the peer transport, under either
+ * of their names.  The Go layer reports a certificate without a key, or the
+ * other way round, when it loads them.
+ */
+static bool
+pgraft_peer_tls_configured(void)
+{
+	return (pgraft_guc_cert_file && pgraft_guc_cert_file[0] != '\0') ||
+		(pgraft_guc_key_file && pgraft_guc_key_file[0] != '\0') ||
+		(pgraft_guc_peer_cert_file && pgraft_guc_peer_cert_file[0] != '\0') ||
+		(pgraft_guc_peer_key_file && pgraft_guc_peer_key_file[0] != '\0');
+}
+
+/*
  * Validate configuration
  * Similar to etcd configuration validation
  */
@@ -729,6 +743,18 @@ pgraft_validate_configuration(void)
 		elog(DEBUG1, "pgraft: validated %d cluster members in initial_cluster", member_count);
 	}
 	
+	/*
+	 * TLS is turned on by the certificate settings, not by the scheme of a
+	 * URL.  A node whose own URL says https:// with no certificate would run
+	 * in plain text while its configuration reads as if it were protected.
+	 */
+	if (strncmp(pgraft_guc_listen_peer_urls, "https://", 8) == 0 &&
+		!pgraft_peer_tls_configured())
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: listen_peer_urls is an https:// URL, but TLS is not configured"),
+				 errhint("Set pgraft.cert_file and pgraft.key_file, or use an http:// URL.")));
+
 	/* Validate cluster state */
 	if (pgraft_guc_initial_cluster_state && strlen(pgraft_guc_initial_cluster_state) > 0)
 	{
@@ -787,14 +813,16 @@ pgraft_validate_configuration(void)
 
 /*
  * Settings that pgraft defines, mostly for etcd compatibility, but does not
- * act on, with the value each one has when it is not set.  TLS is listed
- * apart because believing it is in effect is the more serious mistake.
+ * act on, with the value each one has when it is not set.  The security
+ * settings are listed apart because believing that one is in effect is the
+ * more serious mistake.  The settings that configure TLS for the peer
+ * transport are in use and so are not here.
  */
 typedef struct pgraft_unused_setting
 {
 	const char *name;
 	const char *default_value;
-	bool		tls;
+	bool		security;
 } pgraft_unused_setting;
 
 static const pgraft_unused_setting pgraft_unused_settings[] = {
@@ -816,16 +844,6 @@ static const pgraft_unused_setting pgraft_unused_settings[] = {
 	{"pgraft.max_log_entries", "10000", false},
 	{"pgraft.batch_size", "100", false},
 	{"pgraft.max_batch_delay", "10", false},
-	{"pgraft.client_cert_auth", "off", true},
-	{"pgraft.trusted_ca_file", "", true},
-	{"pgraft.cert_file", "", true},
-	{"pgraft.key_file", "", true},
-	{"pgraft.client_cert_file", "", true},
-	{"pgraft.client_key_file", "", true},
-	{"pgraft.peer_trusted_ca_file", "", true},
-	{"pgraft.peer_cert_file", "", true},
-	{"pgraft.peer_key_file", "", true},
-	{"pgraft.peer_client_cert_auth", "off", true},
 	{"pgraft.peer_cert_allowed_cn", "", true},
 	{"pgraft.peer_cert_allowed_hostname", "off", true},
 	{"pgraft.cipher_suites", "", true},
@@ -852,10 +870,10 @@ pgraft_warn_unused_settings(void)
 		if (value == NULL || strcmp(value, setting->default_value) == 0)
 			continue;
 
-		if (setting->tls)
+		if (setting->security)
 			ereport(WARNING,
 					(errmsg("pgraft: \"%s\" is set but has no effect", setting->name),
-					 errdetail("TLS is not implemented: peer traffic is authenticated with pgraft.initial_cluster_token but not encrypted.")));
+					 errdetail("TLS for the peer transport is configured with pgraft.cert_file, pgraft.key_file, pgraft.trusted_ca_file and pgraft.client_cert_auth only.")));
 		else
 			ereport(WARNING,
 					(errmsg("pgraft: \"%s\" is set but has no effect", setting->name),

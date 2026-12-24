@@ -116,6 +116,8 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1491,8 +1493,30 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	peerAuthKey = derivePeerAuthKey(clusterID)
 	peerListenHost = listenHost
 
-	// The C layer warns about the TLS settings, which are accepted but
-	// not implemented.
+	// The peer_* settings are the etcd names for the same thing and take
+	// precedence, so a configuration written for etcd's peer transport
+	// works as it stands.
+	tlsConfig, err := loadPeerTLS(peerTLSSettings{
+		certFile:       firstSet(C.GoString(config.peer_cert_file), C.GoString(config.cert_file)),
+		keyFile:        firstSet(C.GoString(config.peer_key_file), C.GoString(config.key_file)),
+		clientCertFile: C.GoString(config.client_cert_file),
+		clientKeyFile:  C.GoString(config.client_key_file),
+		caFile:         firstSet(C.GoString(config.peer_trusted_ca_file), C.GoString(config.trusted_ca_file)),
+		clientCertAuth: config.peer_client_cert_auth != 0 || config.client_cert_auth != 0,
+	})
+	if err != nil {
+		logError("cannot set up TLS for the peer transport: %v", err)
+		return -1
+	}
+	peerTLSConfig = tlsConfig
+	switch {
+	case tlsConfig == nil:
+		logInfo("peer transport does not use TLS: raft traffic is not encrypted")
+	case tlsConfig.server.ClientAuth == tls.RequireAndVerifyClientCert:
+		logInfo("peer transport uses TLS with client certificate authentication")
+	default:
+		logInfo("peer transport uses TLS")
+	}
 
 	logInfo("==== LOADED %d cluster members from parsed configuration ====", len(clusterMembers))
 
@@ -3714,7 +3738,11 @@ func handleIncomingConnection(conn net.Conn) {
 	remoteAddr := conn.RemoteAddr().String()
 
 	conn.SetDeadline(time.Now().Add(peerFrameTimeout))
-	id, err := acceptHandshake(conn)
+	conn, err := securePeerAccept(peerTLSConfig, conn)
+	var id uint64
+	if err == nil {
+		id, err = acceptHandshake(conn)
+	}
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		logWarning("rejecting peer connection from %s: %v", remoteAddr, err)
@@ -3728,6 +3756,191 @@ func handleIncomingConnection(conn net.Conn) {
 	// hold for it is stale: replace it.
 	registerConn(id, conn)
 	handleConnectionMessages(id, conn)
+}
+
+// Peer TLS.
+//
+// With a certificate and key configured, every peer connection this node
+// dials or accepts is TLS, and the token handshake below runs inside it.
+// TLS is all or nothing for a node: there is no fallback to plain text, so a
+// cluster in which only some nodes have it does not connect.  Each side says
+// so in its log instead of reporting a garbled handshake:
+//
+//   - A TLS acceptor that is sent a plain-text hello answers with
+//     peerTLSRequired in place of the handshake reply.
+//   - A plain-text acceptor that is sent a TLS ClientHello answers with
+//     peerNoTLS, which the dialer's TLS layer reports as not being TLS.
+const (
+	peerTLSRequired = "PGRF-TLS-REQUIRED"
+	peerNoTLS       = "PGRF: this node does not use TLS\n"
+)
+
+// peerTLSSettings are the TLS settings after the peer_* aliases are resolved.
+type peerTLSSettings struct {
+	certFile       string
+	keyFile        string
+	clientCertFile string
+	clientKeyFile  string
+	caFile         string
+	clientCertAuth bool
+}
+
+// peerTLS holds the configuration for accepted and for dialed connections.
+type peerTLS struct {
+	server *tls.Config
+	client *tls.Config
+}
+
+// peerTLSConfig is nil when the peer transport is plain text.
+var peerTLSConfig *peerTLS
+
+func firstSet(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// loadPeerTLS builds the TLS configuration, or returns nil if none is asked
+// for.  A setting that cannot take effect is an error rather than ignored:
+// the operator who set it believes the traffic is protected.
+func loadPeerTLS(s peerTLSSettings) (*peerTLS, error) {
+	if s.certFile == "" && s.keyFile == "" {
+		switch {
+		case s.clientCertAuth:
+			return nil, errors.New("pgraft.client_cert_auth is on, but pgraft.cert_file and pgraft.key_file are not set")
+		case s.caFile != "":
+			return nil, errors.New("pgraft.trusted_ca_file is set, but pgraft.cert_file and pgraft.key_file are not")
+		case s.clientCertFile != "" || s.clientKeyFile != "":
+			return nil, errors.New("pgraft.client_cert_file or pgraft.client_key_file is set, but pgraft.cert_file and pgraft.key_file are not")
+		}
+		return nil, nil
+	}
+	if s.certFile == "" || s.keyFile == "" {
+		return nil, errors.New("pgraft.cert_file and pgraft.key_file must be set together")
+	}
+	if (s.clientCertFile == "") != (s.clientKeyFile == "") {
+		return nil, errors.New("pgraft.client_cert_file and pgraft.client_key_file must be set together")
+	}
+	if s.clientCertAuth && s.caFile == "" {
+		return nil, errors.New("pgraft.client_cert_auth is on, but pgraft.trusted_ca_file is not set")
+	}
+
+	cert, err := tls.LoadX509KeyPair(s.certFile, s.keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("cannot load the certificate %s and key %s: %v", s.certFile, s.keyFile, err)
+	}
+
+	// Outgoing connections present the listener's certificate unless a
+	// separate one is given.
+	clientCert := cert
+	if s.clientCertFile != "" {
+		clientCert, err = tls.LoadX509KeyPair(s.clientCertFile, s.clientKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("cannot load the client certificate %s and key %s: %v",
+				s.clientCertFile, s.clientKeyFile, err)
+		}
+	}
+
+	// With no CA file the dialer checks the peer's certificate against the
+	// system's certificate authorities.
+	var pool *x509.CertPool
+	if s.caFile != "" {
+		pem, err := os.ReadFile(s.caFile)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read the CA file: %v", err)
+		}
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("no certificate found in the CA file %s", s.caFile)
+		}
+	}
+
+	// Every peer runs this code, so there is no older client to allow for.
+	server := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+	}
+	if s.clientCertAuth {
+		server.ClientAuth = tls.RequireAndVerifyClientCert
+		server.ClientCAs = pool
+	}
+	client := &tls.Config{
+		Certificates: []tls.Certificate{clientCert},
+		RootCAs:      pool,
+		MinVersion:   tls.VersionTLS13,
+	}
+	return &peerTLS{server: server, client: client}, nil
+}
+
+// securePeerDial runs the client side of TLS on a connection dialed to
+// peerAddr, checking the peer's certificate against the host in the address.
+// Without TLS it returns conn as it is.
+func securePeerDial(t *peerTLS, conn net.Conn, peerAddr string) (net.Conn, error) {
+	if t == nil {
+		return conn, nil
+	}
+	host, _, err := net.SplitHostPort(peerAddr)
+	if err != nil {
+		return nil, err
+	}
+	cfg := t.client.Clone()
+	cfg.ServerName = host
+
+	secured := tls.Client(conn, cfg)
+	if err := secured.Handshake(); err != nil {
+		var notTLS tls.RecordHeaderError
+		if errors.As(err, &notTLS) {
+			return nil, errors.New("the peer does not use TLS, but this node does " +
+				"(pgraft.cert_file and pgraft.key_file are set here but not there)")
+		}
+		return nil, fmt.Errorf("TLS handshake failed: %w", err)
+	}
+	return secured, nil
+}
+
+// securePeerAccept runs the server side of TLS on an accepted connection.
+// Without TLS it returns conn as it is.
+func securePeerAccept(t *peerTLS, conn net.Conn) (net.Conn, error) {
+	if t == nil {
+		return conn, nil
+	}
+	secured := tls.Server(conn, t.server)
+	if err := secured.Handshake(); err != nil {
+		var notTLS tls.RecordHeaderError
+		if errors.As(err, &notTLS) && string(notTLS.RecordHeader[:len(peerMagic)]) == peerMagic {
+			reply := make([]byte, peerNonceSize+sha256.Size)
+			copy(reply, peerTLSRequired)
+			refusePeer(conn, reply)
+			return conn, errors.New("the peer connected without TLS, which this node requires " +
+				"(pgraft.cert_file and pgraft.key_file are set here but not there)")
+		}
+		return conn, fmt.Errorf("TLS handshake failed: %w", err)
+	}
+	return secured, nil
+}
+
+// looksLikeTLS says whether the first bytes a peer sent are the start of a
+// TLS handshake record.
+func looksLikeTLS(b []byte) bool {
+	return len(b) >= 2 && b[0] == 0x16 && b[1] == 0x03
+}
+
+// refusePeer tells a peer why it is being turned away.  Closing a socket
+// with unread input resets the connection, which can discard the notice
+// before the peer reads it, so the rest of what the peer sent is read off
+// first; the caller closes the connection.
+func refusePeer(conn net.Conn, notice []byte) {
+	conn.SetDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write(notice); err != nil {
+		return
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.CloseWrite()
+	}
+	io.Copy(io.Discard, io.LimitReader(conn, 1<<16))
 }
 
 // Peer authentication.
@@ -3800,6 +4013,10 @@ func dialHandshake(conn net.Conn, peer uint64) error {
 	if _, err := io.ReadFull(conn, reply); err != nil {
 		return err
 	}
+	if string(reply[:len(peerTLSRequired)]) == peerTLSRequired {
+		return fmt.Errorf("node %d requires TLS, but this node does not use it "+
+			"(pgraft.cert_file and pgraft.key_file are not set here)", peer)
+	}
 	theirNonce, theirMAC := reply[:peerNonceSize], reply[peerNonceSize:]
 	if !hmac.Equal(theirMAC, peerMAC("accept", self, peer, nonce, theirNonce)) {
 		return fmt.Errorf("node %d failed authentication (wrong node, or a different pgraft.initial_cluster_token)", peer)
@@ -3817,6 +4034,11 @@ func acceptHandshake(conn net.Conn) (uint64, error) {
 	hello := make([]byte, len(peerMagic)+1+8+peerNonceSize)
 	if _, err := io.ReadFull(conn, hello); err != nil {
 		return 0, err
+	}
+	if _, secured := conn.(*tls.Conn); !secured && looksLikeTLS(hello) {
+		refusePeer(conn, []byte(peerNoTLS))
+		return 0, errors.New("the peer started a TLS handshake, but this node does not use TLS " +
+			"(pgraft.cert_file and pgraft.key_file are not set here)")
 	}
 	if string(hello[:len(peerMagic)]) != peerMagic || hello[len(peerMagic)] != peerProtoVer {
 		return 0, errors.New("not a pgraft peer, or an incompatible version")
@@ -3936,7 +4158,11 @@ func connectToPeer(nodeID uint64, peerAddr string) error {
 	}
 
 	conn.SetDeadline(time.Now().Add(peerFrameTimeout))
-	err = dialHandshake(conn, nodeID)
+	secured, err := securePeerDial(peerTLSConfig, conn, peerAddr)
+	if err == nil {
+		conn = secured
+		err = dialHandshake(conn, nodeID)
+	}
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()

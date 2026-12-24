@@ -360,11 +360,13 @@ See the [best-practices guide](https://pgelephant.github.io/pgraft/operations/be
 
 ## Security and limitations
 
-- **Peer port.** Raft traffic between nodes is not encrypted. Peers prove
-  membership with a handshake keyed by `pgraft.initial_cluster_token`, so set a
-  long, secret token and keep it identical on every node. The TLS settings are
-  accepted but not yet used: keep the peer port on a trusted network and
-  firewall it from everything else.
+- **Peer port.** Peers prove membership with a handshake keyed by
+  `pgraft.initial_cluster_token`, so set a long, secret token and keep it
+  identical on every node. Raft traffic between nodes is not encrypted unless
+  TLS is configured with `pgraft.cert_file` and `pgraft.key_file`;
+  `pgraft.client_cert_auth` adds mutual certificate authentication. Without
+  TLS, keep the peer port on a trusted network and firewall it from everything
+  else.
 - **Key/value writes.** `pgraft.kv_put` and `pgraft.kv_delete` return
   `true` after the write is committed and applied on the leader. A
   `NULL` result means the operation was not confirmed within

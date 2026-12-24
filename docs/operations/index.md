@@ -203,8 +203,9 @@ pgraft.snapshot_count = 5000
 
 - Use private networks or VPN for inter-node communication
 - Configure firewalls to allow only necessary ports
-- pgraft does not implement TLS; raft traffic is unencrypted, and the
-  `pgraft.*` TLS settings are accepted but ignored
+- Raft traffic is unencrypted unless TLS is configured with
+  `pgraft.cert_file` and `pgraft.key_file`; add
+  `pgraft.client_cert_auth` for mutual certificate authentication
 
 ### Access Control
 

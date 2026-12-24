@@ -52,6 +52,8 @@ These parameters are used by pgraft and, except for
     `node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001`.
     Each URL must start with `http://` or `https://` and include a port;
     the URL gives the host and port of that member's raft peer listener.
+    The scheme does not turn TLS on or off: see
+    [TLS for the Peer Transport](#tls-for-the-peer-transport).
     The list must be identical, in the same order, on every node: each
     member's raft ID is its position in the list (the first member is
     ID 1). At most 10 members are supported.
@@ -68,12 +70,14 @@ These parameters are used by pgraft and, except for
     same on every node. Peers authenticate each other with an HMAC
     handshake keyed by this token, so a node configured with a different
     token cannot exchange raft messages with the cluster. The token does
-    not encrypt traffic.
+    not encrypt traffic; for that, see
+    [TLS for the Peer Transport](#tls-for-the-peer-transport).
 
 `pgraft.listen_peer_urls`
 :   The URL whose host and port the raft peer listener binds to, for
     example `http://10.0.0.1:7001`. Required. Use a single URL. The port
-    carries raft traffic only and is not the PostgreSQL port.
+    carries raft traffic only and is not the PostgreSQL port. An
+    `https://` URL is accepted only when TLS is configured.
 
 `pgraft.data_dir`
 :   Directory for this node's raft state (the raft log and snapshots) and
@@ -178,28 +182,108 @@ pgraft writes its messages to the PostgreSQL server log. Use the
 server's own logging settings (`log_min_messages` and so on) to control
 them; `pgraft.log_level` has no effect.
 
-## TLS and HTTP Security Settings (Not Implemented)
+## TLS for the Peer Transport
 
-These parameters are defined for etcd compatibility, but **TLS is not
-implemented**. Setting them does not enable encryption or certificate
-authentication; raft traffic between nodes is always unencrypted.
-Restrict the peer port to the cluster's nodes with a firewall, and
-rely on `pgraft.initial_cluster_token` for peer authentication. The
-background worker logs a warning at startup for each of these that is
-set.
+Raft traffic between nodes is unencrypted unless TLS is configured.
+Setting `pgraft.cert_file` and `pgraft.key_file` turns TLS on for the
+node: the peer listener accepts only TLS connections, and the node's
+outgoing peer connections use TLS. The handshake keyed by
+`pgraft.initial_cluster_token` still runs, inside the TLS connection,
+so the token is needed as well. TLS 1.3 is used.
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
-| `pgraft.client_cert_auth` | boolean | `off` | postmaster |
-| `pgraft.trusted_ca_file` | string | empty | postmaster |
 | `pgraft.cert_file` | string | empty | postmaster |
 | `pgraft.key_file` | string | empty | postmaster |
+| `pgraft.trusted_ca_file` | string | empty | postmaster |
+| `pgraft.client_cert_auth` | boolean | `off` | postmaster |
 | `pgraft.client_cert_file` | string | empty | postmaster |
 | `pgraft.client_key_file` | string | empty | postmaster |
-| `pgraft.peer_client_cert_auth` | boolean | `off` | postmaster |
-| `pgraft.peer_trusted_ca_file` | string | empty | postmaster |
 | `pgraft.peer_cert_file` | string | empty | postmaster |
 | `pgraft.peer_key_file` | string | empty | postmaster |
+| `pgraft.peer_trusted_ca_file` | string | empty | postmaster |
+| `pgraft.peer_client_cert_auth` | boolean | `off` | postmaster |
+
+`pgraft.cert_file`, `pgraft.key_file`
+:   The certificate of the peer listener and its private key, as PEM
+    files that the operating system user running PostgreSQL can read.
+    The key must not be encrypted. Set both to turn TLS on. The
+    certificate file may hold a chain, with the node's own certificate
+    first. The same certificate is presented on outgoing connections
+    unless `pgraft.client_cert_file` is set.
+
+`pgraft.trusted_ca_file`
+:   PEM file with the certificate authorities that peer certificates
+    are checked against: the listener's certificate when this node
+    connects to a peer, and, with `pgraft.client_cert_auth`, the
+    certificate of a peer that connects to this node. When it is empty,
+    outgoing connections check the listener's certificate against the
+    operating system's certificate authorities.
+
+`pgraft.client_cert_auth`
+:   When `on`, a peer that connects to this node must present a
+    certificate signed by an authority in `pgraft.trusted_ca_file`, and
+    is refused otherwise. Requires `pgraft.trusted_ca_file`. Turn it on
+    on every node for mutual certificate authentication.
+
+`pgraft.client_cert_file`, `pgraft.client_key_file`
+:   A separate certificate and key to present on outgoing peer
+    connections. Leave them empty to present `pgraft.cert_file`.
+
+`pgraft.peer_cert_file`, `pgraft.peer_key_file`, `pgraft.peer_trusted_ca_file`, `pgraft.peer_client_cert_auth`
+:   The names etcd uses for its peer transport. Each means the same as
+    the setting without `peer_` and takes precedence over it when both
+    are set; client certificate authentication is on when either
+    setting is `on`.
+
+Certificate requirements:
+
+- A node connects to each peer at the host in `pgraft.initial_cluster`
+  (or the address given to `pgraft.add_node()`) and requires the peer's
+  certificate to be valid for that host. The certificate must list it
+  as a subject alternative name: a DNS name, or an IP address when
+  members are addressed by IP.
+- A certificate that restricts its use with an extended key usage must
+  allow server authentication to be used by the listener, and client
+  authentication to be presented on outgoing connections. A certificate
+  used for both needs both.
+
+TLS is all or nothing. A node with TLS and a node without it do not
+connect, in either direction, and there is no fallback to plain text.
+Both nodes log the reason, for example `node 2 requires TLS, but this
+node does not use it` on one and `the peer connected without TLS, which
+this node requires` on the other. Turning TLS on in a running cluster
+therefore needs every node restarted with the new settings: a node
+restarted alone with TLS stays cut off until the others follow, and the
+cluster needs a majority of nodes that can talk to each other.
+
+The scheme of the peer URLs does not select TLS. `http://` URLs keep
+working when TLS is configured; an `https://` URL in
+`pgraft.listen_peer_urls` is refused at startup unless TLS is
+configured.
+
+Certificates and keys are read when the worker starts. Restart the
+server to load a renewed certificate.
+
+Example, the same on every node except for the node's own files:
+
+```ini
+pgraft.cert_file = '/etc/pgraft/tls/node1.crt'
+pgraft.key_file = '/etc/pgraft/tls/node1.key'
+pgraft.trusted_ca_file = '/etc/pgraft/tls/ca.crt'
+pgraft.client_cert_auth = on
+```
+
+### Security Settings That Are Not Used
+
+These parameters are defined for etcd compatibility and have no effect.
+pgraft does not restrict peer certificates by common name or host name
+beyond the checks above, does not let the cipher suites be chosen, and
+has no HTTP listener. The background worker logs a warning at startup
+for each of these that is set.
+
+| Parameter | Type | Default | Context |
+|-----------|------|---------|---------|
 | `pgraft.peer_cert_allowed_cn` | string | empty | postmaster |
 | `pgraft.peer_cert_allowed_hostname` | boolean | `off` | postmaster |
 | `pgraft.cipher_suites` | string | empty | postmaster |
@@ -217,6 +301,14 @@ fails to start, with a message in the server log, if:
   has an empty name, or has a URL that does not start with `http://` or
   `https://`;
 - `pgraft.initial_cluster_state` is neither `new` nor `existing`;
+- `pgraft.listen_peer_urls` is an `https://` URL and TLS is not
+  configured;
+- the TLS settings cannot take effect: only one of `pgraft.cert_file`
+  and `pgraft.key_file` is set, `pgraft.trusted_ca_file`,
+  `pgraft.client_cert_auth` or a client certificate is set without
+  them, `pgraft.client_cert_auth` is on without
+  `pgraft.trusted_ca_file`, or a certificate, key or CA file cannot be
+  read;
 - `pgraft.force_new_cluster` is on and another member still answers at
   its peer address, or this node has no raft state to recover from.
 

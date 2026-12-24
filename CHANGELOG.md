@@ -36,6 +36,15 @@ maintained on the `V2_STABLE` branch.
   at its peer address, runs once however long the setting stays on, and
   is reported with warnings in the server log. Operations documents the
   procedure and its risks (#82).
+- TLS for the peer transport. With `pgraft.cert_file` and
+  `pgraft.key_file` set, the peer listener and outgoing peer connections
+  use TLS; with `pgraft.client_cert_auth`, a peer must present a
+  certificate signed by `pgraft.trusted_ca_file`. A node with TLS and a
+  node without it do not connect, and both log why. TLS settings that
+  cannot take effect, and an `https://` listen URL without TLS, stop the
+  worker at startup. The etcd `pgraft.peer_*` names for these settings
+  are honoured too, and none of them is reported as unused any more
+  (#76).
 
 ### Fixed
 

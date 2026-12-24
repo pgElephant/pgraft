@@ -27,9 +27,13 @@
 #                        recovers the cluster alone with
 #                        pgraft.force_new_cluster, and two fresh nodes are
 #                        added back
+#  11. TLS               a node with TLS and the nodes without it say why
+#                        they cannot connect; with TLS and client certificate
+#                        authentication on all three the cluster works, and a
+#                        peer whose certificate is from another CA is refused
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
-# PG_CONFIG names.
+# PG_CONFIG names.  The TLS step needs the openssl command.
 #
 #   PG_CONFIG   pg_config of that installation (default: from PATH)
 #   WORKDIR     where the servers live (default: a new temporary directory,
@@ -47,6 +51,7 @@ BASEPORT=${BASEPORT:-56400}
 keep_workdir=${WORKDIR:+1}
 WORKDIR=${WORKDIR:-$(mktemp -d)}
 TOKEN=pgraft-cluster-test
+CERTDIR=$WORKDIR/certs
 
 failures=0
 started=()
@@ -109,6 +114,75 @@ EOF
     if [ -n "${EXTRA_CONF:-}" ]; then
         cat "$EXTRA_CONF" >> "$(datadir "$n")/postgresql.conf"
     fi
+}
+
+# configure_tls NODE CERT: turn on TLS for the peer transport, with client
+# certificate authentication, using CERT.crt and CERT.key.  The settings go
+# after those configure wrote, and after EXTRA_CONF.
+configure_tls() {
+    cat >> "$(datadir "$1")/postgresql.conf" <<EOF
+pgraft.cert_file = '$CERTDIR/$2.crt'
+pgraft.key_file = '$CERTDIR/$2.key'
+pgraft.trusted_ca_file = '$CERTDIR/ca.crt'
+pgraft.client_cert_auth = on
+EOF
+}
+
+# make_ca NAME: a self-signed certificate authority, NAME.crt and NAME.key.
+make_ca() {
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+        -config "$CERTDIR/openssl.cnf" -extensions v3_ca \
+        -subj "/CN=pgraft test $1" \
+        -keyout "$CERTDIR/$1.key" -out "$CERTDIR/$1.crt" 2>/dev/null
+}
+
+# make_cert CA NAME: NAME.crt and NAME.key, signed by CA, for 127.0.0.1 and
+# usable by a listener and by a dialer.
+make_cert() {
+    openssl req -new -newkey rsa:2048 -nodes \
+        -config "$CERTDIR/openssl.cnf" -subj "/CN=$2" \
+        -keyout "$CERTDIR/$2.key" -out "$CERTDIR/$2.csr" 2>/dev/null &&
+    openssl x509 -req -days 2 -in "$CERTDIR/$2.csr" \
+        -CA "$CERTDIR/$1.crt" -CAkey "$CERTDIR/$1.key" -CAcreateserial \
+        -extfile "$CERTDIR/openssl.cnf" -extensions v3_peer \
+        -out "$CERTDIR/$2.crt" 2>/dev/null &&
+    chmod 600 "$CERTDIR/$2.key"
+}
+
+make_certs() {
+    local n
+    mkdir -p "$CERTDIR"
+    cat > "$CERTDIR/openssl.cnf" <<EOF
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = pgraft test
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+[v3_peer]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth,clientAuth
+subjectAltName = IP:127.0.0.1
+EOF
+    make_ca ca && make_ca otherca || return 1
+    for n in 1 2 3; do
+        make_cert ca "node$n" || return 1
+    done
+    make_cert otherca rogue
+}
+
+log_lines() { wc -l < "$WORKDIR/node$1.log" | tr -d ' '; }
+
+# logged_since NODE LINE PATTERN: whether the node's log has a line matching
+# the extended regular expression PATTERN after line LINE.
+# shellcheck disable=SC2329  # called through wait_for
+logged_since() {
+    awk -v start="$2" -v pattern="$3" \
+        'NR > start && $0 ~ pattern { found = 1 } END { exit !found }' \
+        "$WORKDIR/node$1.log"
 }
 
 create_node() {
@@ -663,6 +737,102 @@ wait_for 30 "the recovery record to go" test ! -e "$(datadir "$survivor")/pgraft
     || fail "the recovery record is still there with the setting off"
 leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader at the end" \
     || fail "nodes disagree on the leader at the end"
+
+# ---------------------------------------------------------------------------
+log "11. TLS"
+if ! command -v openssl >/dev/null 2>&1; then
+    fail "the openssl command is needed to make the test certificates"
+elif ! make_certs; then
+    fail "could not make the test certificates"
+else
+    # One node with TLS in a cluster without it.  Which side dials depends on
+    # the raft IDs, so each side has two ways to say what is wrong.
+    first=$(others "$leader" | awk '{print $1}')
+    rest=$(others "$first")
+    declare -a mark
+    for n in 1 2 3; do
+        mark[n]=$(log_lines "$n")
+    done
+    stop_node "$first"
+    configure_tls "$first" "node$first"
+    start_node "$first"
+    wait_for 30 "node$first to report peers without TLS" logged_since "$first" "${mark[first]}" \
+            "does not use TLS, but this node does|connected without TLS, which this node requires" \
+        && pass "node$first, with TLS, says its peers do not use it" \
+        || fail "node$first did not report that its peers do not use TLS"
+    mixed=0
+    for n in $rest; do
+        wait_for 30 "node$n to report a peer with TLS" logged_since "$n" "${mark[n]}" \
+                "requires TLS, but this node does not use it|started a TLS handshake, but this node does not use TLS" \
+            && mixed=$((mixed + 1))
+    done
+    [ "$mixed" = 2 ] && pass "the nodes without TLS say node$first uses it" \
+                     || fail "$mixed of 2 nodes without TLS reported that node$first uses it"
+    # shellcheck disable=SC2086
+    leader=$(wait_leader 30 $rest) && pass "node$leader leads the two nodes without TLS" \
+        || fail "no leader among nodes $rest"
+
+    # TLS with client certificate authentication on all three.
+    for n in $rest; do
+        stop_node "$n"
+        configure_tls "$n" "node$n"
+    done
+    for n in $rest; do
+        start_node "$n"
+    done
+    if leader=$(wait_leader 60 1 2 3); then
+        pass "node$leader elected with TLS on all three nodes"
+    else
+        fail "no leader agreed by all three nodes with TLS"
+        exit 1
+    fi
+    tls_nodes=0
+    for n in 1 2 3; do
+        grep -q "peer transport uses TLS with client certificate authentication" \
+            "$WORKDIR/node$n.log" && tls_nodes=$((tls_nodes + 1))
+    done
+    [ "$tls_nodes" = 3 ] && pass "all three nodes report TLS with client certificates" \
+                         || fail "$tls_nodes of 3 nodes report TLS with client certificates"
+    if grep -E -q '"pgraft\.(cert_file|key_file|trusted_ca_file|client_cert_auth)" is set but has no effect' \
+            "$WORKDIR"/node[123].log; then
+        fail "a TLS setting is reported as having no effect"
+    else
+        pass "no TLS setting is reported as having no effect"
+    fi
+    r=$(q "$leader" "SELECT pgraft.kv_put('over_tls', 'yes')")
+    [ "$r" = "t" ] && pass "kv_put on the leader returned true" \
+                   || fail "kv_put on the leader returned '$r'"
+    for n in 1 2 3; do
+        wait_for 15 "over_tls on node$n" kv_is "$n" over_tls yes \
+            && pass "node$n reads the value" || fail "node$n does not read the value"
+    done
+
+    # A peer with the right token whose certificate is signed by another CA.
+    # As in step 7 it lists itself first, so that it dials nodes 2 and 3; it
+    # trusts the cluster's CA, so it is the cluster that turns it away.
+    term_before=$(q "$leader" "SELECT pgraft.get_term()")
+    for n in 2 3; do
+        mark[n]=$(log_lines "$n")
+    done
+    create_node 4
+    configure 4 new "$TOKEN" 4 2 3
+    configure_tls 4 rogue
+    start_node 4
+    refused=0
+    for n in 2 3; do
+        wait_for 30 "node$n to refuse the certificate" logged_since "$n" "${mark[n]}" \
+                "rejecting peer connection from .*TLS handshake failed" \
+            && refused=$((refused + 1))
+    done
+    [ "$refused" = 2 ] && pass "nodes 2 and 3 refuse the peer with the untrusted certificate" \
+                       || fail "$refused of 2 nodes refused the peer with the untrusted certificate"
+    stop_node 4
+    members_are "$leader" 3 && pass "membership unchanged" || fail "membership changed"
+    l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
+        && pass "node$leader is still the leader" || fail "leadership changed to '$l'"
+    [ "$(q "$leader" "SELECT pgraft.get_term()")" = "$term_before" ] \
+        && pass "term unchanged" || fail "term changed"
+fi
 
 # ---------------------------------------------------------------------------
 log "shutting down"

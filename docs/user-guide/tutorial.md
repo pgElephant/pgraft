@@ -250,10 +250,13 @@ pgraft.election_timeout = 3000
 
 ### Security Configuration
 
-pgraft does not implement TLS: raft traffic between nodes is
-unencrypted, and the `pgraft.*` TLS settings are accepted but ignored.
-PostgreSQL's own `ssl` settings protect client connections only, not
-raft traffic. Peers authenticate each other with
+Raft traffic between nodes is unencrypted unless pgraft's own TLS is
+configured; PostgreSQL's `ssl` settings protect client connections
+only, not raft traffic. To encrypt it, set `pgraft.cert_file`,
+`pgraft.key_file`, `pgraft.trusted_ca_file` and
+`pgraft.client_cert_auth` on every node, as described in
+[TLS for the Peer Transport](configuration.md#tls-for-the-peer-transport).
+Peers also authenticate each other with
 `pgraft.initial_cluster_token`, so choose a token that is hard to guess
 and keep it the same on every node.
 

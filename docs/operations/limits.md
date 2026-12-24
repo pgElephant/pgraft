@@ -125,10 +125,25 @@ messages to find the cause.
   `pgraft.initial_cluster_token`; every node must use the same token.
   Choose a token that is hard to guess and keep it out of world-readable
   files.
-- Raft traffic is **not encrypted**. TLS is not implemented, and the
-  `pgraft.*` TLS settings are accepted but ignored. Allow the peer port
-  only from the cluster's own nodes with a firewall, or run the cluster
-  on a private network or VPN.
+- Raft traffic is **not encrypted** unless TLS is configured with
+  `pgraft.cert_file` and `pgraft.key_file`; `pgraft.client_cert_auth`
+  and `pgraft.trusted_ca_file` add mutual certificate authentication.
+  See [TLS for the Peer Transport](../user-guide/configuration.md#tls-for-the-peer-transport).
+  Without TLS, allow the peer port only from the cluster's own nodes
+  with a firewall, or run the cluster on a private network or VPN.
+- TLS is set per node and is all or nothing: a node with TLS and a node
+  without it do not connect, and each logs why. Turning TLS on or off
+  needs every node restarted with the new settings; it cannot be rolled
+  out one node at a time without the restarted nodes being cut off from
+  the others in the meantime.
+- Certificates and keys are read when the worker starts. A renewed
+  certificate is loaded only by restarting the server.
+- A peer's certificate must be valid for the host the peer is addressed
+  by. Peer certificates cannot be restricted further by common name,
+  certificates cannot be revoked with a revocation list, and the cipher
+  suites cannot be chosen: `pgraft.peer_cert_allowed_cn`,
+  `pgraft.peer_cert_allowed_hostname` and `pgraft.cipher_suites` are
+  accepted but ignored.
 
 ## Key/Value Store
 
