@@ -483,8 +483,9 @@ blocker="$(datadir "$leader")/pgraft/kv_store.dat.tmp"
 logged=$(wc -l < "$WORKDIR/node$leader.log")
 # shellcheck disable=SC2329  # called through wait_for
 save_failed() {
-    tail -n +$((logged + 1)) "$WORKDIR/node$leader.log" \
-        | grep -q "could not apply raft entry"
+    awk -v start="$logged" \
+        'NR > start && /could not apply raft entry/ { found = 1 } END { exit !found }' \
+        "$WORKDIR/node$leader.log"
 }
 wait_for 15 "the temporary store file to go" test ! -e "$blocker"
 if mkdir "$blocker"; then
