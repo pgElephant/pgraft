@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           %{sname}_%{pgmajorversion}
-Version:        2.0
+Version:        2.1
 Release:        1%{?dist}
 Summary:        Raft consensus for PostgreSQL %{pgmajorversion}
 License:        MIT
@@ -56,6 +56,11 @@ install -d -m 700 %{buildroot}%{_sharedstatedir}/%{sname}
 %dir %attr(700,postgres,postgres) %{_sharedstatedir}/%{sname}
 
 %changelog
+* Thu Dec 24 2026 pgElephant Team <team@pgelephant.org> - 2.1-1
+- pgraft 2.1: the cluster token is no longer shown to database users or
+  written to the server log, and many fixes to replication, membership and
+  recovery.  See CHANGELOG.md.
+
 * Fri Dec 18 2026 pgElephant Team <team@pgelephant.org> - 2.0-1
 - pgraft 2.0: every SQL object moves into the pgraft schema, raft state is
   persisted completely and safely, and the key/value store travels in raft

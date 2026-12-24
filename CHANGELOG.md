@@ -8,6 +8,31 @@ version.
 
 ## [Unreleased]
 
+## [2.1] - 2026-12-24
+
+Security and correctness release. The SQL objects are the same as in 2.0.
+Install the new files, restart each server, and run
+`ALTER EXTENSION pgraft UPDATE` in each database.
+
+### Security
+
+- `pgraft.initial_cluster_token` is no longer shown. It is what the
+  members authenticate each other with, and any role could read it with
+  `SHOW`, in `pg_settings` and as `"clusterID"` in `pgraft.cluster_info`;
+  all three now say `(hidden)`, and the token is no longer written to the
+  server log. This takes effect with the new library and a restart of
+  the server. **Set a new token** with the same restart or afterwards,
+  because the old one may be known; the operations guide describes how.
+- A node whose `pgraft.initial_cluster_token` is the default,
+  `etcd-cluster`, logs a warning at every start. The notes on 2.0 below
+  say that the token is required, but only an empty one is refused, and
+  a cluster that does not set it runs with the default. Everyone knows
+  it, so such a cluster is open to anyone who can reach a peer port.
+  Change it as the operations guide describes; 3.0 does not start raft
+  with it.
+- `scripts/pgraft_cluster.py` gives each cluster it creates a random
+  token, and writes the files that hold it readable by their owner only.
+
 ### Fixed
 
 - A new member catches up when the leader's last snapshot is older than the
@@ -67,23 +92,6 @@ version.
   known. A leader that is cut off also stops reporting itself as leader
   within about one election timeout while a write waits; it used to do so
   only after the wait (#102).
-- `pgraft.initial_cluster_token` is no longer shown. It is what the
-  members authenticate each other with, and any role could read it with
-  `SHOW`, in `pg_settings` and as `"clusterID"` in `pgraft.cluster_info`;
-  all three now say `(hidden)`, and the token is no longer written to the
-  server log. Installing the new library and restarting the server is
-  enough, and `ALTER EXTENSION` is not needed. Set a new token
-  afterwards or with the same restart; the operations guide describes
-  how.
-- A node whose `pgraft.initial_cluster_token` is the default,
-  `etcd-cluster`, logs a warning at every start. The notes on 2.0 below
-  say that the token is required, but only an empty one is refused, and
-  a cluster that does not set it runs with the default. Everyone knows
-  it, so such a cluster is open to anyone who can reach a peer port.
-  Change it as the operations guide describes; 3.0 does not start raft
-  with it.
-- `scripts/pgraft_cluster.py` gives each cluster it creates a random
-  token, and writes the files that hold it readable by their owner only.
 - A node that has stopped being the leader no longer passes on writes it
   still receives from other members. The new leader refused them and
   closed the connection between the two nodes (#99).
@@ -408,6 +416,7 @@ libraries must be reloaded together), but callers have to be updated too.
 - Comprehensive error handling and logging
 - Production-ready quality and testing
 
-[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.0...HEAD
+[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.1...HEAD
+[2.1]: https://github.com/pgElephant/pgraft/compare/v2.0...v2.1
 [2.0]: https://github.com/pgElephant/pgraft/compare/v1.0...v2.0
 [1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0

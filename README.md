@@ -83,10 +83,10 @@ and 24.04, RPMs for Enterprise Linux 8 and 9, on amd64 and arm64.
 
 ```bash
 # Enterprise Linux (RHEL, Rocky, AlmaLinux)
-sudo dnf install ./pgraft_18-2.0-1.el9.x86_64.rpm
+sudo dnf install ./pgraft_18-2.1-1.el9.x86_64.rpm
 
 # Ubuntu
-sudo apt install ./postgresql-18-pgraft_2.0-1~noble_amd64.deb
+sudo apt install ./postgresql-18-pgraft_2.1-1~noble_amd64.deb
 ```
 
 See [packaging/README.md](packaging/README.md) for how they are built.
@@ -193,7 +193,7 @@ Install the new files, then update the extension in each database and restart
 the server so the C and Go libraries are reloaded together:
 
 ```sql
-ALTER EXTENSION pgraft UPDATE TO '2.0';
+ALTER EXTENSION pgraft UPDATE;
 ```
 
 Two things change, and both need attention before you upgrade.
@@ -212,7 +212,20 @@ edit a caller needs.
 are no longer executable by `PUBLIC`. Grant them explicitly to the roles that
 need them.
 
-The [changelog](CHANGELOG.md) lists every change in 2.0.
+The [changelog](CHANGELOG.md) lists every change.
+
+### Upgrading from 2.0
+
+Install the new files, restart each server so the C and Go libraries are
+reloaded together, and run `ALTER EXTENSION pgraft UPDATE` in each database.
+The SQL objects are the same in 2.0 and 2.1.
+
+In 2.0 any database user could read `pgraft.initial_cluster_token`, the
+secret with which the members authenticate each other, and a cluster that did
+not set it ran with a well-known default. **Set a new random token when you
+upgrade**, as the
+[operations guide](https://pgelephant.github.io/pgraft/user-guide/cluster-operations/)
+describes.
 
 ---
 

@@ -1,5 +1,5 @@
 /*
- * pgraft--2.0.sql
+ * pgraft--2.1.sql
  * PostgreSQL extension for distributed consensus
  *
  * This file contains the SQL definitions for the pgraft extension.

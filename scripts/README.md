@@ -401,4 +401,4 @@ For issues or questions:
 ---
 
 **Last Updated**: October 2025
-**Version**: 2.0 (Docker-based)
+**Version**: 2.1 (Docker-based)

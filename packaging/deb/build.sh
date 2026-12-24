@@ -21,7 +21,7 @@ mkdir -p "$3"
 outdir=$(realpath "$3")
 here=$(cd "$(dirname "$0")" && pwd)
 
-name=$(basename "$tarball" .tar.gz)            # pgraft-2.0
+name=$(basename "$tarball" .tar.gz)            # pgraft-2.1
 version=${name#pgraft-}
 codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
 debversion="$version-1~$codename"
