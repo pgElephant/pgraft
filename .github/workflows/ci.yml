@@ -122,24 +122,28 @@ jobs:
         id: install
         run: sudo make install PG_CONFIG="$PG_CONFIG"
 
+      # Each of the test steps below runs after a failure of another one as
+      # well, so that one failure does not hide the next.
+
       # Objects, privileges, NULL arguments and every view.
       - name: Regression tests
         run: test/single-node.sh
 
       # Install 1.0, upgrade it, and compare with a fresh install.
       - name: Upgrade test
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: SUDO=sudo test/single-node.sh test/upgrade/run.sh
 
       # Three nodes: election, replication, failover, snapshot catch-up,
       # membership changes and peer authentication.
       - name: Cluster test
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         env:
           WORKDIR: ${{ runner.temp }}/cluster
         run: test/cluster/run.sh
 
       # Network partitions, crashes under load, loss of the majority, and
-      # settings that raft must refuse.  They run after a failure of the tests
-      # above as well, so that one failure does not hide another.
+      # settings that raft must refuse.
       - name: TAP tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: make tapcheck PROVE_FLAGS="--timer -j 2"
