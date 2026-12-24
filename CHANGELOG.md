@@ -19,6 +19,13 @@ version.
   change made while an earlier one is still waiting to be committed now
   fails at once and says so, where it used to wait until its timeout
   (#100).
+- A write returns `false` only if it cannot take effect any more. When the
+  leader lost the majority while a write waited, `pgraft.kv_put()` and
+  `pgraft.kv_delete()` could return `false` although the write could still
+  be committed; they now return `NULL`, as for any outcome that is not
+  known. A leader that is cut off also stops reporting itself as leader
+  within about one election timeout while a write waits; it used to do so
+  only after the wait (#102).
 - A node that has stopped being the leader no longer passes on writes it
   still receives from other members. The new leader refused them and
   closed the connection between the two nodes (#99).

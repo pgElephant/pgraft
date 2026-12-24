@@ -85,6 +85,14 @@ typedef struct pgraft_go_config {
 #define PGRAFT_GO_CHANGE_PENDING	(-9)	/* an earlier change is not finished */
 #define PGRAFT_GO_TIMED_OUT		(-4)	/* proposed, but not applied in time */
 
+/*
+ * Results of pgraft_go_append_start and pgraft_go_append_poll that need
+ * special treatment.  After the last two the entry may still be committed.
+ */
+#define PGRAFT_GO_APPEND_PENDING	1		/* no outcome yet, poll again */
+#define PGRAFT_GO_APPEND_TIMED_OUT	(-4)
+#define PGRAFT_GO_APPEND_STOPPED	(-5)
+
 /* Function pointers for Go functions */
 /* Legacy init; the Go library no longer exports it (see pgraft_go_get_init_func) */
 typedef int (*pgraft_go_init_func) (int nodeID, char *address, int port);
@@ -98,7 +106,8 @@ typedef int64_t (*pgraft_go_get_leader_func) (void);
 typedef int64_t (*pgraft_go_get_term_func) (void);
 typedef int (*pgraft_go_is_initialized_func) (void);
 typedef int (*pgraft_go_is_leader_func) (void);
-typedef int (*pgraft_go_append_log_func) (char *data, int length);
+typedef int (*pgraft_go_append_start_func) (char *data, int length);
+typedef int (*pgraft_go_append_poll_func) (int wait_ms);
 typedef char *(*pgraft_go_get_network_status_func) (void);
 typedef void (*pgraft_go_free_string_func) (char *str);
 typedef int (*pgraft_go_set_debug_func) (int enabled);
@@ -127,7 +136,8 @@ extern int64_t pgraft_go_get_leader(void);
 extern int64_t pgraft_go_get_term(void);
 extern int pgraft_go_is_initialized(void);
 extern int pgraft_go_is_leader(void);
-extern int pgraft_go_append_log(char *data, int length);
+extern int pgraft_go_append_start(char *data, int length);
+extern int pgraft_go_append_poll(int wait_ms);
 extern char *pgraft_go_get_network_status(void);
 extern void pgraft_go_free_string(char *str);
 extern int pgraft_go_set_debug(int enabled);

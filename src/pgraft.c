@@ -270,6 +270,57 @@ pgraft_worker_on_exit(int code, Datum arg)
 	}
 }
 
+/* How often the worker publishes this node's state while a write waits. */
+#define PGRAFT_APPEND_POLL_MS	200
+
+/*
+ * Propose a key/value entry to raft, wait until it has been committed or raft
+ * gives up on it, and set the command's status.
+ *
+ * The wait can take many seconds when the other members are out of reach.
+ * Sessions must learn in the meantime that this node has lost the leadership,
+ * so the state they read is refreshed all along.  Later commands wait, which
+ * keeps the writes in order.
+ *
+ * COMPLETED means that raft has been handed the entry.  The status stays that
+ * way if the outcome is not known: the entry may be committed yet, and is then
+ * marked applied, so the session goes on waiting for as long as it is
+ * prepared to.  Only an entry that cannot be committed any more is FAILED.
+ */
+static void
+pgraft_worker_append(pgraft_command_t *cmd, const char *opname,
+					 char *data, int length)
+{
+	int			result;
+
+	result = pgraft_go_append_start(data, length);
+	if (result == 0)
+	{
+		cmd->status = COMMAND_STATUS_COMPLETED;
+		pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+
+		while ((result = pgraft_go_append_poll(PGRAFT_APPEND_POLL_MS)) == PGRAFT_GO_APPEND_PENDING)
+		{
+			CHECK_FOR_INTERRUPTS();
+			pgraft_update_shared_memory_from_go();
+		}
+	}
+
+	if (result == PGRAFT_GO_APPEND_TIMED_OUT || result == PGRAFT_GO_APPEND_STOPPED)
+		elog(WARNING, "pgraft: KV %s operation was not confirmed by raft (result=%d); it may still be committed",
+			 opname, result);
+	else if (result < 0)
+	{
+		cmd->status = COMMAND_STATUS_FAILED;
+		snprintf(cmd->error_message, sizeof(cmd->error_message),
+				 "Failed to replicate KV %s operation through Raft (result=%d)",
+				 opname, result);
+		elog(WARNING, "pgraft: %s", cmd->error_message);
+	}
+	else
+		elog(LOG, "pgraft: KV %s operation successfully replicated", opname);
+}
+
 /*
  * Record that a membership change failed with the given result of the Go
  * layer.  "what" describes the change, as in "remove node 3".
@@ -384,7 +435,6 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 		case COMMAND_KV_PUT:
 			{
 				char json_data[2048];
-				int result;
 				
 				elog(LOG, "pgraft: processing COMMAND_KV_PUT for key=%s", cmd->kv_key);
 				
@@ -402,25 +452,8 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 						break;
 					}
 
-					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-					
 					/* Replicate through Raft */
-					result = pgraft_go_append_log(json_data, strlen(json_data));
-					
-					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-					
-					if (result < 0)
-					{
-						cmd->status = COMMAND_STATUS_FAILED;
-						snprintf(cmd->error_message, sizeof(cmd->error_message), 
-								"Failed to replicate KV PUT operation through Raft (result=%d)", result);
-						elog(WARNING, "pgraft: %s", cmd->error_message);
-					}
-					else
-					{
-						cmd->status = COMMAND_STATUS_COMPLETED;
-						elog(LOG, "pgraft: KV PUT operation successfully replicated");
-					}
+					pgraft_worker_append(cmd, "PUT", json_data, (int) strlen(json_data));
 				}
 				else
 				{
@@ -436,7 +469,6 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 		case COMMAND_KV_DELETE:
 			{
 				char json_data[2048];
-				int result;
 				
 				elog(LOG, "pgraft: processing COMMAND_KV_DELETE for key=%s", cmd->kv_key);
 				
@@ -454,25 +486,8 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 						break;
 					}
 
-					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-					
 					/* Replicate through Raft */
-					result = pgraft_go_append_log(json_data, strlen(json_data));
-					
-					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-					
-					if (result < 0)
-					{
-						cmd->status = COMMAND_STATUS_FAILED;
-						snprintf(cmd->error_message, sizeof(cmd->error_message), 
-								"Failed to replicate KV DELETE operation through Raft (result=%d)", result);
-						elog(WARNING, "pgraft: %s", cmd->error_message);
-					}
-					else
-					{
-						cmd->status = COMMAND_STATUS_COMPLETED;
-						elog(LOG, "pgraft: KV DELETE operation successfully replicated");
-					}
+					pgraft_worker_append(cmd, "DELETE", json_data, (int) strlen(json_data));
 				}
 				else
 				{
@@ -974,9 +989,13 @@ pgraft_main(Datum main_arg)
 				ereport(WARNING,
 						(errmsg("pgraft: command %d failed: %s", cmd.type, edata->message)));
 
-				cmd.status = COMMAND_STATUS_FAILED;
-				strlcpy(cmd.error_message, edata->message, sizeof(cmd.error_message));
-				pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
+				/* An entry that raft has been handed may still be committed. */
+				if (cmd.status != COMMAND_STATUS_COMPLETED)
+				{
+					cmd.status = COMMAND_STATUS_FAILED;
+					strlcpy(cmd.error_message, edata->message, sizeof(cmd.error_message));
+					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
+				}
 				FreeErrorData(edata);
 			}
 			PG_END_TRY();

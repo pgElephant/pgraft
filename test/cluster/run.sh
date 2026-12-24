@@ -22,6 +22,9 @@
 #   9. failed save       a kv_put whose store file cannot be written is
 #                        saved and confirmed once it can be
 #  10. peer auth         a node with the wrong cluster token is rejected
+#  11. lost majority     a leader whose followers hang while a write waits
+#                        stops saying that it leads, and the write is
+#                        reported as unknown, not as failed
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -169,6 +172,14 @@ kv_count() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_lis
 # shellcheck disable=SC2329  # called through wait_for
 kv_count_is() { [ "$(kv_count "$1" "$2")" = "$3" ]; }
 members_are() { [ "$(q "$1" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)")" = "$2" ]; }
+
+# The background worker has no database connection, so look for the process.
+worker_pid() {
+    local postmaster
+    postmaster=$(head -n 1 "$(datadir "$1")/postmaster.pid") || return 1
+    ps -A -o pid= -o ppid= -o args= |
+        awk -v p="$postmaster" '$2 == p && /pgraft worker/ { print $1; exit }'
+}
 
 others() {
     local n
@@ -492,6 +503,38 @@ l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
     && pass "node$leader is still the leader" || fail "leadership changed to '$l'"
 [ "$(q "$leader" "SELECT pgraft.get_term()")" = "$term_before" ] \
     && pass "term unchanged" || fail "term changed"
+
+# ---------------------------------------------------------------------------
+log "11. write without a majority"
+# shellcheck disable=SC2329  # called through wait_for
+not_leader() { [ "$(q "$1" "SELECT pgraft.is_leader()")" = "f" ]; }
+workers=""
+for n in $(others "$leader"); do
+    workers="$workers $(worker_pid "$n")"
+done
+if [ "$(wc -w <<<"$workers")" -eq 2 ]; then
+    # Suspended, they keep their connections but answer nothing.
+    # shellcheck disable=SC2086
+    kill -STOP $workers
+    q "$leader" "SELECT coalesce(pgraft.kv_put('no_majority', 'x')::text, 'null')" \
+        >"$WORKDIR/no_majority" &
+    writer=$!
+    wait_for 6 "node$leader to step down" not_leader "$leader" \
+        && pass "node$leader stopped leading while the write waited" \
+        || fail "node$leader still says that it leads"
+    wait "$writer"
+    r=$(cat "$WORKDIR/no_majority")
+    [ "$r" = "null" ] && pass "the write is reported as unknown" \
+                      || fail "the write without a majority returned '$r'"
+    # shellcheck disable=SC2086
+    kill -CONT $workers
+    leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader again" \
+        || fail "no leader after the followers resumed"
+    r=$(q "$leader" "SELECT pgraft.kv_put('majority', 'x')")
+    [ "$r" = "t" ] && pass "kv_put returned true again" || fail "kv_put returned '$r'"
+else
+    fail "could not find the background workers of the followers"
+fi
 
 # ---------------------------------------------------------------------------
 log "shutting down"

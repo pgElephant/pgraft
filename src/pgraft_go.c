@@ -48,7 +48,8 @@ static pgraft_go_get_term_func pgraft_go_get_term_ptr = NULL;
 static pgraft_go_get_node_id_func pgraft_go_get_node_id_ptr = NULL;
 static pgraft_go_is_initialized_func pgraft_go_is_initialized_ptr = NULL;
 static pgraft_go_is_leader_func pgraft_go_is_leader_ptr = NULL;
-static pgraft_go_append_log_func pgraft_go_append_log_ptr = NULL;
+static pgraft_go_append_start_func pgraft_go_append_start_ptr = NULL;
+static pgraft_go_append_poll_func pgraft_go_append_poll_ptr = NULL;
 static pgraft_go_get_nodes_func pgraft_go_get_nodes_ptr = NULL;
 static pgraft_go_log_replicate_func pgraft_go_log_replicate_ptr = NULL;
 static pgraft_go_version_func pgraft_go_version_ptr = NULL;
@@ -85,7 +86,8 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_get_node_id_ptr = NULL;
 	pgraft_go_is_initialized_ptr = NULL;
 	pgraft_go_is_leader_ptr = NULL;
-	pgraft_go_append_log_ptr = NULL;
+	pgraft_go_append_start_ptr = NULL;
+	pgraft_go_append_poll_ptr = NULL;
 	pgraft_go_get_nodes_ptr = NULL;
 	pgraft_go_log_replicate_ptr = NULL;
 	pgraft_go_version_ptr = NULL;
@@ -666,9 +668,10 @@ pgraft_go_load_symbols(void)
 	}
 	
 	dlerror();
-	pgraft_go_append_log_ptr = (pgraft_go_append_log_func) dlsym(go_lib_handle, "pgraft_go_append_log");
-	if (pgraft_go_append_log_ptr == NULL) {
-		elog(DEBUG1, "pgraft: append_log function not found (optional)");
+	pgraft_go_append_start_ptr = (pgraft_go_append_start_func) dlsym(go_lib_handle, "pgraft_go_append_start");
+	pgraft_go_append_poll_ptr = (pgraft_go_append_poll_func) dlsym(go_lib_handle, "pgraft_go_append_poll");
+	if (pgraft_go_append_start_ptr == NULL || pgraft_go_append_poll_ptr == NULL) {
+		elog(DEBUG1, "pgraft: append functions not found (optional)");
 	}
 	
 	dlerror(); /* Clear error */
@@ -799,21 +802,21 @@ pgraft_go_tick(void)
 }
 
 int
-pgraft_go_append_log(char *data, int length)
+pgraft_go_append_start(char *data, int length)
 {
 	if (!pgraft_go_is_loaded())
-	{
 		elog(ERROR, "pgraft: go library not loaded");
-		return -1;
-	}
-	
-	if (pgraft_go_append_log_ptr == NULL)
-	{
-		elog(ERROR, "pgraft: append_log function not available");
-		return -1;
-	}
-	
-	return pgraft_go_append_log_ptr(data, length);
+	if (pgraft_go_append_start_ptr == NULL || pgraft_go_append_poll_ptr == NULL)
+		elog(ERROR, "pgraft: append functions not available");
+
+	return pgraft_go_append_start_ptr(data, length);
+}
+
+/* Only for use after pgraft_go_append_start() has returned 0. */
+int
+pgraft_go_append_poll(int wait_ms)
+{
+	return pgraft_go_append_poll_ptr(wait_ms);
 }
 
 void

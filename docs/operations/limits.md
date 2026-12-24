@@ -126,7 +126,8 @@ messages to find the cause.
 - `pgraft.kv_put()` and `pgraft.kv_delete()` run only on the leader.
   They return `true` after the operation is committed and applied there,
   `false` on a known rejection, or `NULL` if pgraft's ten-second wait
-  for confirmation expires. A timed-out write may still be applied. Look
+  for confirmation expires. A timed-out write may still be applied, for
+  example when the leader lost the majority while the write waited. Look
   up the client ID from the timeout warning in `pgraft.command_status`
   before deciding whether to retry.
 - Reads (`pgraft.kv_get()`, `pgraft.kv_exists()`,

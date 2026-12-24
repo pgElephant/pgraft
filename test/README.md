@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go last_voter_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go last_voter_test.go append_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -30,7 +30,8 @@ it, so the stand-alone test binary must link without them. The tests do
 not call them.
 
 These cover the raft log storage (restart, compaction, and recovery from a
-torn or corrupt record), the member list the Go layer reports, and
+torn or corrupt record), the member list the Go layer reports,
+which errors of a proposed write mean that it cannot be committed, and
 membership changes that would leave no voter (refused, and passed over
 when the log already holds one) or that arrive while one is pending.
 
@@ -79,6 +80,8 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - `remove_node` and `add_node` with a node rejoining as `existing`
 - rejection of a peer with the wrong `pgraft.initial_cluster_token`
 - a key/value write whose store file cannot be written at first
+- a write that waits when the leader loses its majority: the leader stops
+  reporting itself as leader, and the write is reported as unknown
 
 It needs no running server. The comment at the top of the script lists
 its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.
