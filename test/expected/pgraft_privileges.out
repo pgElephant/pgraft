@@ -2,14 +2,49 @@
 -- PUBLIC may read every view and call the read-only functions, and nothing
 -- that changes the cluster or the key/value store.
 --
-SELECT p.oid::regprocedure::text AS public_function
-  FROM pg_proc p
- WHERE p.pronamespace = 'pgraft'::regnamespace
-   AND has_function_privilege('public', p.oid, 'EXECUTE')
- ORDER BY 1 COLLATE "C";
-ERROR:  collations are not supported by type integer
-LINE 5:  ORDER BY 1 COLLATE "C";
-                    ^
+SELECT public_function
+  FROM (SELECT p.oid::regprocedure::text AS public_function
+          FROM pg_proc p
+         WHERE p.pronamespace = 'pgraft'::regnamespace
+           AND has_function_privilege('public', p.oid, 'EXECUTE')) AS functions
+ ORDER BY public_function COLLATE "C";
+                        public_function                        
+---------------------------------------------------------------
+ pgraft.get_applied_index()
+ pgraft.get_apply_queue_stats()
+ pgraft.get_cluster_status()
+ pgraft.get_command_status()
+ pgraft.get_leader()
+ pgraft.get_nodes()
+ pgraft.get_nodes_from_raft()
+ pgraft.get_peer_stats()
+ pgraft.get_queue_status()
+ pgraft.get_stats()
+ pgraft.get_term()
+ pgraft.get_version()
+ pgraft.get_worker_state()
+ pgraft.is_leader()
+ pgraft.kv_count_prefix(text,bigint,boolean)
+ pgraft.kv_count_range(text,text,bigint,boolean)
+ pgraft.kv_exists(text)
+ pgraft.kv_exists(text,boolean)
+ pgraft.kv_get(text)
+ pgraft.kv_get(text,boolean)
+ pgraft.kv_get_entry(text)
+ pgraft.kv_get_entry(text,boolean)
+ pgraft.kv_get_prefix(text,bigint,boolean,text,bigint,boolean)
+ pgraft.kv_get_stats()
+ pgraft.kv_list_keys()
+ pgraft.kv_list_keys(boolean)
+ pgraft.kv_range(text,text,bigint,boolean,text,bigint,boolean)
+ pgraft.kv_revision()
+ pgraft.kv_revision(boolean)
+ pgraft.log_get_entry(bigint)
+ pgraft.log_get_replication_status()
+ pgraft.log_get_stats()
+ pgraft.member_id(text)
+(33 rows)
+
 -- The consistent reads are as public as the plain ones.
 SELECT count(*) AS consistent_reads,
        bool_and(has_function_privilege('public', p.oid, 'EXECUTE')) AS public
@@ -18,7 +53,7 @@ SELECT count(*) AS consistent_reads,
    AND 'consistent' = ANY (p.proargnames);
  consistent_reads | public 
 ------------------+--------
-                5 | t
+                9 | t
 (1 row)
 
 SELECT c.relname AS not_public_view

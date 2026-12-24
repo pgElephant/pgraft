@@ -2,11 +2,12 @@
 -- PUBLIC may read every view and call the read-only functions, and nothing
 -- that changes the cluster or the key/value store.
 --
-SELECT p.oid::regprocedure::text AS public_function
-  FROM pg_proc p
- WHERE p.pronamespace = 'pgraft'::regnamespace
-   AND has_function_privilege('public', p.oid, 'EXECUTE')
- ORDER BY 1 COLLATE "C";
+SELECT public_function
+  FROM (SELECT p.oid::regprocedure::text AS public_function
+          FROM pg_proc p
+         WHERE p.pronamespace = 'pgraft'::regnamespace
+           AND has_function_privilege('public', p.oid, 'EXECUTE')) AS functions
+ ORDER BY public_function COLLATE "C";
 
 -- The consistent reads are as public as the plain ones.
 SELECT count(*) AS consistent_reads,

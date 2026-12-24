@@ -9,16 +9,95 @@ SELECT extversion, extnamespace::regnamespace AS schema, extrelocatable
  3.0        | pgraft | f
 (1 row)
 
--- Every member of the extension, with its kind.
-SELECT pg_describe_object(classid, objid, objsubid) AS object
-  FROM pg_depend
- WHERE refclassid = 'pg_extension'::regclass
-   AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgraft')
-   AND deptype = 'e'
- ORDER BY 1 COLLATE "C";
-ERROR:  collations are not supported by type integer
-LINE 6:  ORDER BY 1 COLLATE "C";
-                    ^
+-- Every member of the extension, with its kind.  From PostgreSQL 17 on the
+-- row types of the views are members of their own, so types are left out.
+SELECT object
+  FROM (SELECT pg_describe_object(classid, objid, objsubid) AS object
+          FROM pg_depend
+         WHERE refclassid = 'pg_extension'::regclass
+           AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgraft')
+           AND deptype = 'e'
+           AND classid <> 'pg_type'::regclass) AS members
+ ORDER BY object COLLATE "C";
+                                 object                                 
+------------------------------------------------------------------------
+ function pgraft.add_learner(integer,text,integer)
+ function pgraft.add_node(integer,text,integer)
+ function pgraft.get_applied_index()
+ function pgraft.get_apply_queue_stats()
+ function pgraft.get_cluster_status()
+ function pgraft.get_command_status()
+ function pgraft.get_leader()
+ function pgraft.get_nodes()
+ function pgraft.get_nodes_from_raft()
+ function pgraft.get_peer_stats()
+ function pgraft.get_queue_status()
+ function pgraft.get_stats()
+ function pgraft.get_term()
+ function pgraft.get_version()
+ function pgraft.get_worker_state()
+ function pgraft.init()
+ function pgraft.is_leader()
+ function pgraft.kv_compact()
+ function pgraft.kv_count_prefix(text,bigint,boolean)
+ function pgraft.kv_count_range(text,text,bigint,boolean)
+ function pgraft.kv_delete(text)
+ function pgraft.kv_delete_if(text,bigint)
+ function pgraft.kv_delete_local(text)
+ function pgraft.kv_delete_prefix(text)
+ function pgraft.kv_exists(text)
+ function pgraft.kv_exists(text,boolean)
+ function pgraft.kv_get(text)
+ function pgraft.kv_get(text,boolean)
+ function pgraft.kv_get_entry(text)
+ function pgraft.kv_get_entry(text,boolean)
+ function pgraft.kv_get_prefix(text,bigint,boolean,text,bigint,boolean)
+ function pgraft.kv_get_stats()
+ function pgraft.kv_list_keys()
+ function pgraft.kv_list_keys(boolean)
+ function pgraft.kv_put(text,text)
+ function pgraft.kv_put_if(text,text,bigint)
+ function pgraft.kv_put_local(text,text)
+ function pgraft.kv_range(text,text,bigint,boolean,text,bigint,boolean)
+ function pgraft.kv_reset()
+ function pgraft.kv_revision()
+ function pgraft.kv_revision(boolean)
+ function pgraft.kv_txn(jsonb)
+ function pgraft.log_append(bigint,text)
+ function pgraft.log_apply(bigint)
+ function pgraft.log_commit(bigint)
+ function pgraft.log_get_entry(bigint)
+ function pgraft.log_get_replication_status()
+ function pgraft.log_get_stats()
+ function pgraft.log_sync_with_leader()
+ function pgraft.member_id(text)
+ function pgraft.promote_learner(integer)
+ function pgraft.record_applied_index(bigint)
+ function pgraft.remove_node(integer)
+ function pgraft.replicate_entry(text)
+ function pgraft.set_debug(boolean)
+ function pgraft.stats_reset()
+ function pgraft.test()
+ function pgraft.transfer_leadership()
+ function pgraft.transfer_leadership(integer)
+ view pgraft.apply_queue_status
+ view pgraft.cluster_info
+ view pgraft.cluster_overview
+ view pgraft.cluster_state
+ view pgraft.command_status
+ view pgraft.endpoint_health
+ view pgraft.endpoint_status
+ view pgraft.kv_store_status
+ view pgraft.log_status
+ view pgraft.member_details
+ view pgraft.member_list
+ view pgraft.member_list_legacy
+ view pgraft.nodes
+ view pgraft.peer_stats
+ view pgraft.stats
+ view pgraft.worker_status
+(75 rows)
+
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside
   FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid

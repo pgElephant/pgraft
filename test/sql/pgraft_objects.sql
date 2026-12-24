@@ -6,13 +6,16 @@ CREATE EXTENSION pgraft;
 SELECT extversion, extnamespace::regnamespace AS schema, extrelocatable
   FROM pg_extension WHERE extname = 'pgraft';
 
--- Every member of the extension, with its kind.
-SELECT pg_describe_object(classid, objid, objsubid) AS object
-  FROM pg_depend
- WHERE refclassid = 'pg_extension'::regclass
-   AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgraft')
-   AND deptype = 'e'
- ORDER BY 1 COLLATE "C";
+-- Every member of the extension, with its kind.  From PostgreSQL 17 on the
+-- row types of the views are members of their own, so types are left out.
+SELECT object
+  FROM (SELECT pg_describe_object(classid, objid, objsubid) AS object
+          FROM pg_depend
+         WHERE refclassid = 'pg_extension'::regclass
+           AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgraft')
+           AND deptype = 'e'
+           AND classid <> 'pg_type'::regclass) AS members
+ ORDER BY object COLLATE "C";
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside
