@@ -125,12 +125,15 @@ SELECT pgraft.is_leader();
 -- 2. If not leader, find and connect to leader
 SELECT pgraft.get_leader();
 
--- 3. Add node 4, after starting it with
+-- 3. Add node 4 as a learner, after starting it with
 --    pgraft.initial_cluster_state = 'existing' (see Cluster Operations)
-SELECT pgraft.add_node(4, '192.168.1.14', 7001);
+SELECT pgraft.add_learner(4, '192.168.1.14', 7001);
+
+-- 4. Promote it once it has caught up; false means not yet
+SELECT pgraft.promote_learner(4);
 ```
 
-**Best practice:** Add one node at a time, wait for it to catch up before adding next.
+**Best practice:** Add one node at a time as a learner, and promote it before adding the next.
 See [Cluster Operations](../user-guide/cluster-operations.md#adding-a-node).
 
 ### Removing Nodes

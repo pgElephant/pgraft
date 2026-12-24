@@ -41,4 +41,14 @@ SELECT attname, format_type(atttypid, atttypmod)
  WHERE attrelid = 'pgraft.command_status'::regclass AND attnum > 0
  ORDER BY attnum;
 
+-- Each member is reported with its role and, on the leader, its progress.
+SELECT attname, format_type(atttypid, atttypmod)
+  FROM pg_attribute
+ WHERE attrelid = 'pgraft.nodes'::regclass AND attnum > 0
+ ORDER BY attnum;
+SELECT count(*) AS bad_roles FROM pgraft.get_nodes()
+ WHERE role NOT IN ('voter', 'learner');
+SELECT count(*) AS learners FROM pgraft.member_details WHERE "IsLearner" <> 'false';
+SELECT count(*) AS learners FROM pgraft.member_list_legacy WHERE "isLearner" <> 'false';
+
 DROP EXTENSION pgraft;

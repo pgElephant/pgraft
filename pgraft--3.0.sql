@@ -59,6 +59,21 @@ RETURNS integer
 LANGUAGE C
 AS 'pgraft', 'pgraft_transfer_leadership';
 
+-- Add a node that receives the log but does not vote.  It does not count
+-- towards the quorum, so it can catch up without holding up commits.
+CREATE OR REPLACE FUNCTION pgraft.add_learner(node_id integer, address text, port integer)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_add_learner';
+
+-- Turn a learner into a voter; refused until it has caught up.
+CREATE OR REPLACE FUNCTION pgraft.promote_learner(node_id integer)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_promote_learner';
+
 -- Get cluster status as table with individual columns
 CREATE OR REPLACE FUNCTION pgraft.get_cluster_status()
 RETURNS TABLE(
@@ -74,13 +89,16 @@ RETURNS TABLE(
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_cluster_status_table';
 
--- Get nodes information
+-- Get nodes information.  role is 'voter' or 'learner'; match_index is the
+-- last log index the member is known to hold, which only the leader tracks.
 CREATE OR REPLACE FUNCTION pgraft.get_nodes()
 RETURNS TABLE(
     node_id integer,
     address text,
     port integer,
-    is_leader boolean
+    is_leader boolean,
+    role text,
+    match_index bigint
 )
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_nodes_table';
@@ -441,7 +459,9 @@ SELECT
     n.port,
     n.is_leader,
     c.current_term,
-    c.state
+    c.state,
+    n.role,
+    n.match_index
 FROM pgraft.get_nodes() n
 CROSS JOIN pgraft.get_cluster_status() c;
 
@@ -489,7 +509,8 @@ SELECT
         WHEN (node->>'id')::int = pgraft.get_leader() THEN 'leader'
         WHEN node->>'active' IS NULL THEN 'unknown'
         ELSE 'follower'
-    END AS "status"
+    END AS "status",
+    CASE WHEN node->>'role' = 'learner' THEN 'true' ELSE 'false' END AS "isLearner"
 FROM json_array_elements(pgraft.get_nodes_from_raft()::json) AS node
 ORDER BY (node->>'id')::int;
 
@@ -503,7 +524,8 @@ SELECT
         WHEN n.node_id = c.node_id
         THEN current_setting('pgraft.advertise_client_urls', true)
     END AS "clientURLs",
-    CASE WHEN n.is_leader THEN 'leader' ELSE 'follower' END AS "status"
+    CASE WHEN n.is_leader THEN 'leader' ELSE 'follower' END AS "status",
+    CASE WHEN n.role = 'learner' THEN 'true' ELSE 'false' END AS "isLearner"
 FROM pgraft.get_nodes() n
 CROSS JOIN pgraft.get_cluster_status() c
 ORDER BY n.node_id;
@@ -554,7 +576,7 @@ SELECT
     m."peerURLs" AS "PeerURLs",
     m."clientURLs" AS "ClientURLs",
     CASE WHEN m.status = 'leader' THEN 'true' ELSE 'false' END AS "IsLeader",
-    'false'::text AS "IsLearner"
+    m."isLearner" AS "IsLearner"
 FROM pgraft.member_list m
 JOIN json_array_elements(pgraft.get_nodes_from_raft()::json) AS node
   ON (node->>'id')::text = m."memberID"
@@ -576,6 +598,8 @@ REVOKE ALL ON FUNCTION pgraft.add_node(integer, text, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.remove_node(integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.transfer_leadership(integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.transfer_leadership() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.add_learner(integer, text, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.promote_learner(integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.set_debug(boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.test() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.log_append(bigint, text) FROM PUBLIC;

@@ -60,8 +60,8 @@ func TestNodeListJSON(t *testing.T) {
 	check("[]")
 	initialClusterMembers = []clusterMember{{name: "one<&\n"}, {name: "two"}}
 	nodes = map[uint64]string{1: "one.example:2380", 2: "two.example:2380", 7: "seven.example:2380"}
-	check(`[{"active":null,"address":"one.example:2380","id":1,"name":"one\u003c\u0026\n"},` +
-		`{"active":null,"address":"two.example:2380","id":2,"name":"two"}]`)
+	check(`[{"active":null,"address":"one.example:2380","id":1,"match":null,"name":"one\u003c\u0026\n","role":"voter"},` +
+		`{"active":null,"address":"two.example:2380","id":2,"match":null,"name":"two","role":"voter"}]`)
 
 	// Configuration membership takes precedence over the startup list.
 	// New members have no name, and output stays sorted by ID.
@@ -71,20 +71,20 @@ func TestNodeListJSON(t *testing.T) {
 		BasicStatus: raft.BasicStatus{ID: 7, SoftState: raft.SoftState{Lead: 7, RaftState: raft.StateLeader}},
 		Progress:    map[uint64]tracker.Progress{2: {}, 7: {}},
 	}}
-	check(`[{"active":false,"address":"two.example:2380","id":2,"name":"two"},` +
-		`{"active":true,"address":"seven.example:2380","id":7,"name":""}]`)
+	check(`[{"active":false,"address":"two.example:2380","id":2,"match":0,"name":"two","role":"voter"},` +
+		`{"active":true,"address":"seven.example:2380","id":7,"match":0,"name":"","role":"voter"}]`)
 
 	raftNode = nodeListStatusStub{status: raft.Status{BasicStatus: raft.BasicStatus{
 		ID: 7, SoftState: raft.SoftState{Lead: 2, RaftState: raft.StateFollower},
 	}}}
-	check(`[{"active":false,"address":"two.example:2380","id":2,"name":"two"},` +
-		`{"active":true,"address":"seven.example:2380","id":7,"name":""}]`)
+	check(`[{"active":false,"address":"two.example:2380","id":2,"match":null,"name":"two","role":"voter"},` +
+		`{"active":true,"address":"seven.example:2380","id":7,"match":null,"name":"","role":"voter"}]`)
 
 	raftNode = nodeListStatusStub{status: raft.Status{BasicStatus: raft.BasicStatus{
 		ID: 7, SoftState: raft.SoftState{RaftState: raft.StateFollower},
 	}}}
-	check(`[{"active":null,"address":"two.example:2380","id":2,"name":"two"},` +
-		`{"active":true,"address":"seven.example:2380","id":7,"name":""}]`)
+	check(`[{"active":null,"address":"two.example:2380","id":2,"match":null,"name":"two","role":"voter"},` +
+		`{"active":true,"address":"seven.example:2380","id":7,"match":null,"name":"","role":"voter"}]`)
 }
 
 func BenchmarkNodeListPoll(b *testing.B) {

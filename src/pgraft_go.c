@@ -45,6 +45,8 @@ static pgraft_go_stop_func pgraft_go_stop_ptr = NULL;
 static pgraft_go_add_peer_func pgraft_go_add_peer_ptr = NULL;
 static pgraft_go_remove_peer_func pgraft_go_remove_peer_ptr = NULL;
 static pgraft_go_transfer_leadership_func pgraft_go_transfer_leadership_ptr = NULL;
+static pgraft_go_add_learner_func pgraft_go_add_learner_ptr = NULL;
+static pgraft_go_promote_learner_func pgraft_go_promote_learner_ptr = NULL;
 static pgraft_go_get_leader_func pgraft_go_get_leader_ptr = NULL;
 static pgraft_go_get_term_func pgraft_go_get_term_ptr = NULL;
 static pgraft_go_get_node_id_func pgraft_go_get_node_id_ptr = NULL;
@@ -85,6 +87,8 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_add_peer_ptr = NULL;
 	pgraft_go_remove_peer_ptr = NULL;
 	pgraft_go_transfer_leadership_ptr = NULL;
+	pgraft_go_add_learner_ptr = NULL;
+	pgraft_go_promote_learner_ptr = NULL;
 	pgraft_go_get_leader_ptr = NULL;
 	pgraft_go_get_term_ptr = NULL;
 	pgraft_go_get_node_id_ptr = NULL;
@@ -305,6 +309,18 @@ pgraft_go_transfer_leadership_func
 pgraft_go_get_transfer_leadership_func(void)
 {
 	return pgraft_go_transfer_leadership_ptr;
+}
+
+pgraft_go_add_learner_func
+pgraft_go_get_add_learner_func(void)
+{
+	return pgraft_go_add_learner_ptr;
+}
+
+pgraft_go_promote_learner_func
+pgraft_go_get_promote_learner_func(void)
+{
+	return pgraft_go_promote_learner_ptr;
 }
 
 pgraft_go_get_leader_func
@@ -663,6 +679,12 @@ pgraft_go_load_symbols(void)
 
 	dlerror();
 	pgraft_go_transfer_leadership_ptr = (pgraft_go_transfer_leadership_func) dlsym(go_lib_handle, "pgraft_go_transfer_leadership");
+
+	dlerror();
+	pgraft_go_add_learner_ptr = (pgraft_go_add_learner_func) dlsym(go_lib_handle, "pgraft_go_add_learner");
+
+	dlerror();
+	pgraft_go_promote_learner_ptr = (pgraft_go_promote_learner_func) dlsym(go_lib_handle, "pgraft_go_promote_learner");
 	
 	dlerror();
 	pgraft_go_is_initialized_ptr = (pgraft_go_is_initialized_func) dlsym(go_lib_handle, "pgraft_go_is_initialized");

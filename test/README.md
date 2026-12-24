@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -77,7 +77,8 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 
 ## Cluster test
 
-`test/cluster/run.sh` creates three servers on this host and checks:
+`test/cluster/run.sh` creates three servers on this host, and a fourth for
+the learner checks, and checks:
 
 - election, and replication of key/value writes
 - the counters in `pgraft.stats` across writes, a failover and a
@@ -86,6 +87,8 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - failover and catch-up after a restart
 - catch-up from a snapshot
 - `remove_node` and `add_node` with a node rejoining as `existing`
+- `add_learner` and `promote_learner`: a learner is not counted towards a
+  commit and is promoted only once it has caught up
 - rejection of a peer with the wrong `pgraft.initial_cluster_token`
 - `pgraft.write_timeout`, and a statement timeout and
   `pg_cancel_backend()` ending a wait for a commit

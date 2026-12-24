@@ -89,6 +89,9 @@ typedef struct pgraft_go_config {
 #define PGRAFT_GO_TRANSFER_UNREACHABLE	(-12)
 #define PGRAFT_GO_TRANSFER_NO_TARGET	(-13)
 #define PGRAFT_GO_TRANSFER_FAILED		(-14)
+/* Results of the Go membership functions that have their own message */
+#define PGRAFT_GO_NOT_CAUGHT_UP	(-6)	/* learner too far behind to promote */
+#define PGRAFT_GO_WRONG_ROLE	(-7)	/* member has the other role, or none */
 
 /* Function pointers for Go functions */
 /* Legacy init; the Go library no longer exports it (see pgraft_go_get_init_func) */
@@ -99,6 +102,8 @@ typedef int (*pgraft_go_stop_func) (void);
 typedef int (*pgraft_go_add_peer_func) (int nodeID, char *address, int port);
 typedef int (*pgraft_go_remove_peer_func) (int nodeID);
 typedef int (*pgraft_go_transfer_leadership_func) (int nodeID);
+typedef int (*pgraft_go_add_learner_func) (int nodeID, char *address, int port);
+typedef int (*pgraft_go_promote_learner_func) (int nodeID);
 typedef char *(*pgraft_go_get_state_func) (void);
 typedef int64_t (*pgraft_go_get_leader_func) (void);
 typedef int64_t (*pgraft_go_get_term_func) (void);
@@ -128,6 +133,8 @@ extern int pgraft_go_stop(void);
 extern int pgraft_go_connect_to_peers(void);
 extern int pgraft_go_add_peer(int nodeID, char *address, int port);
 extern int pgraft_go_remove_peer(int nodeID);
+extern int pgraft_go_add_learner(int nodeID, char *address, int port);
+extern int pgraft_go_promote_learner(int nodeID);
 extern char *pgraft_go_get_state(void);
 extern int64_t pgraft_go_get_leader(void);
 extern int64_t pgraft_go_get_term(void);
@@ -157,6 +164,8 @@ extern pgraft_go_stop_func pgraft_go_get_stop_func(void);
 extern pgraft_go_add_peer_func pgraft_go_get_add_peer_func(void);
 extern pgraft_go_remove_peer_func pgraft_go_get_remove_peer_func(void);
 extern pgraft_go_transfer_leadership_func pgraft_go_get_transfer_leadership_func(void);
+extern pgraft_go_add_learner_func pgraft_go_get_add_learner_func(void);
+extern pgraft_go_promote_learner_func pgraft_go_get_promote_learner_func(void);
 extern pgraft_go_get_leader_func pgraft_go_get_get_leader_func(void);
 extern pgraft_go_get_term_func pgraft_go_get_get_term_func(void);
 extern pgraft_go_is_leader_func pgraft_go_get_is_leader_func(void);

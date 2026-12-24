@@ -47,7 +47,7 @@ pgraft.data_dir = '/var/lib/pgraft'                   # Must be empty
 
 The new node's raft ID is its position in that list, 4 here.
 
-**2. Add the node on the leader:**
+**2. Add the node on the leader as a learner:**
 
 ```sql
 -- Confirm this node is the leader
@@ -56,15 +56,24 @@ SELECT pgraft.is_leader();
 
 -- Raft ID, host and raft peer port of the new node
 -- (the peer port, not the PostgreSQL port)
-SELECT pgraft.add_node(4, '192.168.1.14', 7001);
+SELECT pgraft.add_learner(4, '192.168.1.14', 7001);
 -- Should return: t
 ```
 
-`pgraft.add_node()` waits until the membership change has been
+A learner receives the raft log but does not vote and is not counted
+towards the quorum. Add new members this way, and promote them once they
+have caught up. A member added directly as a voter with
+`pgraft.add_node()` counts towards the quorum at once, before it holds
+any of the log: in a three-node cluster with one node down, adding a
+fourth voter raises the quorum to three while only two members can
+acknowledge anything, and the cluster stops committing until the new
+node has caught up.
+
+`pgraft.add_learner()` waits until the membership change has been
 applied before it returns. It returns `NULL` if that takes longer than
 `pgraft.write_timeout` (ten seconds by default); check
 `pgraft.command_status` and retry, which is safe because adding an
-existing member succeeds.
+existing learner succeeds.
 
 **3. Start PostgreSQL on the new node**, and create the extension there
 if its database does not have it yet:
@@ -74,10 +83,26 @@ pg_ctl start -D $PGDATA
 psql -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
 ```
 
-The new node joins as a follower and receives the raft log from the
-leader.
+The new node receives the raft log from the leader, or a snapshot
+followed by the log.
 
-**4. Verify on all nodes:**
+**4. Wait for the learner to catch up, then promote it.** On the leader,
+`match_index` is the last log entry each member is known to hold:
+
+```sql
+SELECT node_id, role, match_index FROM pgraft.get_nodes();
+
+SELECT pgraft.promote_learner(4);
+-- Should return: t
+```
+
+`pgraft.promote_learner()` returns `false`, with a warning, while the
+learner has not caught up: it has to be connected, receiving entries as
+they are written, and within a few entries of the end of the leader's
+log. Run it again a little later. A learner can stay a learner for as
+long as you like; it never votes and never becomes the leader.
+
+**5. Verify on all nodes:**
 
 ```bash
 for host in 192.168.1.11 192.168.1.12 192.168.1.13 192.168.1.14; do
@@ -86,7 +111,7 @@ for host in 192.168.1.11 192.168.1.12 192.168.1.13 192.168.1.14; do
 done
 ```
 
-**5. Keep the configuration consistent.** On the existing nodes, append
+**6. Keep the configuration consistent.** On the existing nodes, append
 the new member to the end of `pgraft.initial_cluster` so that the list
 is the same everywhere. Appending changes no existing member's ID. Never
 reorder the list or insert a member in the middle: that changes the IDs
@@ -95,7 +120,8 @@ of the members after it.
 ### Important Notes
 
 !!! warning "Leader only, one at a time"
-    Run `pgraft.add_node()` and `pgraft.remove_node()` on the leader only;
+    Run `pgraft.add_learner()`, `pgraft.promote_learner()`,
+    `pgraft.add_node()` and `pgraft.remove_node()` on the leader only;
     on a follower they fail. Make one membership change at a time, and
     wait for each to complete before starting the next.
 
@@ -336,14 +362,15 @@ pg_ctl start -D $PGDATA
 # 1. Configure nodes 4 and 5 with initial_cluster_state = 'existing'
 #    (see "Adding a Node" above)
 
-# 2. From the leader, add node 4, then start it
-psql -c "SELECT pgraft.add_node(4, '192.168.1.14', 7001);"
+# 2. From the leader, add node 4 as a learner, then start it
+psql -c "SELECT pgraft.add_learner(4, '192.168.1.14', 7001);"
 
-# 3. Wait for node 4 to catch up (compare log_get_stats() on the leader
-#    and on node 4)
+# 3. Promote node 4 once it has caught up; repeat while this returns f
+psql -c "SELECT pgraft.promote_learner(4);"
 
-# 4. Add node 5, then start it
-psql -c "SELECT pgraft.add_node(5, '192.168.1.15', 7001);"
+# 4. Add node 5 as a learner, start it, and promote it the same way
+psql -c "SELECT pgraft.add_learner(5, '192.168.1.15', 7001);"
+psql -c "SELECT pgraft.promote_learner(5);"
 
 # 5. Verify all 5 nodes
 psql -c "SELECT * FROM pgraft.get_nodes();"
@@ -505,7 +532,7 @@ SELECT pgraft.get_leader();
 Key operations:
 
 - **Form the cluster**: `pgraft.initial_cluster` in `postgresql.conf` on every node
-- **Add node to a running cluster**: `pgraft.add_node()` on leader
+- **Add node to a running cluster**: `pgraft.add_learner()` on leader, then `pgraft.promote_learner()` once it has caught up
 - **Remove node**: `pgraft.remove_node()` on leader
 - **Move leadership before maintenance**: `pgraft.transfer_leadership()` on leader
 - **Monitor**: `pgraft.get_cluster_status()`, `pgraft.get_nodes()`

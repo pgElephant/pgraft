@@ -50,7 +50,9 @@
 
 /* Function declarations */
 /* Forward declarations */
-static int pgraft_add_node_system(int node_id, const char *address, int port);
+static int pgraft_add_node_system(int node_id, const char *address, int port,
+								  bool learner);
+static int pgraft_promote_learner_system(int node_id);
 static int pgraft_remove_node_system(int node_id);
 static int pgraft_transfer_leadership_system(int node_id, char *reason, size_t reason_size);
 static int pgraft_log_append_system(const char *log_data, int log_index);
@@ -283,6 +285,8 @@ pgraft_worker_on_exit(int code, Datum arg)
 static void
 pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state)
 {
+	int			rc;
+
 	switch (cmd->type)
 	{
 		case COMMAND_ADD_NODE:
@@ -290,11 +294,64 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			 * pgraft_add_node_system returns once the configuration change has
 			 * been applied here, so success means the change is in effect.
 			 */
-			if (pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port) != 0)
+			rc = pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port, false);
+			if (rc == PGRAFT_GO_WRONG_ROLE)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "Node %d is a learner; promote it with pgraft.promote_learner()",
+						 cmd->node_id);
+			}
+			else if (rc != 0)
 			{
 				cmd->status = COMMAND_STATUS_FAILED;
 				snprintf(cmd->error_message, sizeof(cmd->error_message), 
 						"Failed to add node %d to pgraft system", cmd->node_id);
+			}
+			else
+				cmd->status = COMMAND_STATUS_APPLIED;
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+
+		case COMMAND_ADD_LEARNER:
+			rc = pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port, true);
+			if (rc == PGRAFT_GO_WRONG_ROLE)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "Node %d is already a voting member", cmd->node_id);
+			}
+			else if (rc != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "Failed to add node %d as a learner", cmd->node_id);
+			}
+			else
+				cmd->status = COMMAND_STATUS_APPLIED;
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+
+		case COMMAND_PROMOTE_LEARNER:
+			rc = pgraft_promote_learner_system(cmd->node_id);
+			if (rc == PGRAFT_GO_NOT_CAUGHT_UP)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "Node %d has not caught up with the leader and was not promoted",
+						 cmd->node_id);
+			}
+			else if (rc == PGRAFT_GO_WRONG_ROLE)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "Node %d is not a member of the cluster", cmd->node_id);
+			}
+			else if (rc != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "Failed to promote node %d", cmd->node_id);
 			}
 			else
 				cmd->status = COMMAND_STATUS_APPLIED;
@@ -1402,8 +1459,20 @@ pgraft_update_shared_memory_from_go(void)
 				
 				if (node_count > 0)
 				{
+					bool		learners[PGRAFT_MAX_NODES];
+					int64_t		matches[PGRAFT_MAX_NODES];
+					int			progress_count;
+
 					elog(DEBUG2, "pgraft: parsed %d nodes from Go layer", node_count);
 					pgraft_core_update_nodes(node_count, node_ids, addresses, node_ports);
+
+					/* The same list also carries each member's role. */
+					progress_count = pgraft_parse_nodes_progress_json(nodes_json, node_ids,
+																	  learners, matches,
+																	  PGRAFT_MAX_NODES);
+					if (progress_count > 0)
+						pgraft_core_update_node_progress(progress_count, node_ids,
+														 learners, matches);
 				}
 				else if (node_count == -1)
 				{
@@ -1471,33 +1540,69 @@ pgraft_update_shared_memory_from_go(void)
 }
 
 /*
- * Add a node to the cluster through a raft configuration change.  The Go
- * library proposes the change and waits until it has been applied, and adding
- * a node that is already a member succeeds, so a caller may simply retry.
- * The local membership table is updated only once the change is in effect.
+ * Add a node to the cluster through a raft configuration change, as a voter
+ * or as a learner.  The Go library proposes the change and waits until it
+ * has been applied, and adding a node that already is a member with that
+ * role succeeds, so a caller may simply retry.  The local membership table is
+ * updated only once the change is in effect.  Returns 0, or the Go library's
+ * negative result.
  */
 static int
-pgraft_add_node_system(int node_id, const char *address, int port)
+pgraft_add_node_system(int node_id, const char *address, int port, bool learner)
 {
-	pgraft_go_add_peer_func add_peer_func;
+	pgraft_go_add_peer_func add_peer_func = NULL;
+	int			rc;
 
-	if (!pgraft_go_is_loaded() ||
-		(add_peer_func = pgraft_go_get_add_peer_func()) == NULL)
+	if (pgraft_go_is_loaded())
+		add_peer_func = learner ? pgraft_go_get_add_learner_func() :
+			pgraft_go_get_add_peer_func();
+	if (add_peer_func == NULL)
 	{
 		elog(WARNING, "pgraft: cannot add node %d: raft is not running", node_id);
 		return -1;
 	}
 
-	if (add_peer_func(node_id, (char *) address, port) != 0)
+	rc = add_peer_func(node_id, (char *) address, port);
+	if (rc != 0)
 	{
 		elog(WARNING, "pgraft: failed to add node %d at %s:%d", node_id, address, port);
-		return -1;
+		return rc;
 	}
 
 	if (pgraft_core_add_node(node_id, (char *) address, port) != 0)
 		elog(WARNING, "pgraft: node %d was added but could not be recorded locally", node_id);
 
-	elog(LOG, "pgraft: node %d added to the cluster", node_id);
+	elog(LOG, "pgraft: node %d added to the cluster%s", node_id,
+		 learner ? " as a learner" : "");
+	return 0;
+}
+
+/*
+ * Turn a learner into a voter.  The Go library refuses while the learner
+ * has not caught up, and treats promoting a voter as success.  Returns 0, or
+ * the Go library's negative result.
+ */
+static int
+pgraft_promote_learner_system(int node_id)
+{
+	pgraft_go_promote_learner_func promote_func;
+	int			rc;
+
+	if (!pgraft_go_is_loaded() ||
+		(promote_func = pgraft_go_get_promote_learner_func()) == NULL)
+	{
+		elog(WARNING, "pgraft: cannot promote node %d: raft is not running", node_id);
+		return -1;
+	}
+
+	rc = promote_func(node_id);
+	if (rc != 0)
+	{
+		elog(WARNING, "pgraft: failed to promote node %d", node_id);
+		return rc;
+	}
+
+	elog(LOG, "pgraft: node %d promoted to a voter", node_id);
 	return 0;
 }
 

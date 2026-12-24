@@ -101,6 +101,69 @@ pgraft_parse_nodes_json(const char *nodes_json, int32_t *node_ids, char **addres
 }
 
 /*
+ * Parse each member's role and progress from the node list the Go layer
+ * reports.  A member without a "match" value, which only the leader knows,
+ * gets -1.  Returns the number of members parsed, -1 on error.
+ */
+int
+pgraft_parse_nodes_progress_json(const char *nodes_json, int32_t *node_ids,
+								 bool *is_learner, int64_t *match_index,
+								 int max_nodes)
+{
+	struct json_object *root;
+	int			node_count = 0;
+	int			array_len;
+	int			i;
+
+	if (!nodes_json || !node_ids || !is_learner || !match_index || max_nodes <= 0)
+		return -1;
+
+	root = json_tokener_parse(nodes_json);
+	if (!root || !json_object_is_type(root, json_type_array))
+	{
+		if (root)
+			json_object_put(root);
+		return -1;
+	}
+
+	array_len = json_object_array_length(root);
+	for (i = 0; i < array_len && node_count < max_nodes; i++)
+	{
+		struct json_object *node_obj;
+		struct json_object *field;
+		int64_t		node_id;
+
+		node_obj = json_object_array_get_idx(root, i);
+		if (!node_obj || !json_object_is_type(node_obj, json_type_object))
+			continue;
+		if (!json_object_object_get_ex(node_obj, "id", &field) ||
+			!json_object_is_type(field, json_type_int))
+			continue;
+		node_id = json_object_get_int64(field);
+		if (node_id <= 0)
+			continue;
+
+		node_ids[node_count] = (int32_t) node_id;
+
+		is_learner[node_count] = false;
+		if (json_object_object_get_ex(node_obj, "role", &field) &&
+			json_object_is_type(field, json_type_string))
+			is_learner[node_count] =
+				strcmp(json_object_get_string(field), "learner") == 0;
+
+		match_index[node_count] = -1;
+		if (json_object_object_get_ex(node_obj, "match", &field) &&
+			json_object_is_type(field, json_type_int))
+			match_index[node_count] = json_object_get_int64(field);
+
+		node_count++;
+	}
+
+	json_object_put(root);
+	return node_count;
+}
+
+/*
  * Parse KV JSON entry from Raft log
  * Returns parsed entry or NULL on error
  */

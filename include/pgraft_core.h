@@ -28,8 +28,15 @@ typedef enum
 	COMMAND_SHUTDOWN = 7,
 	COMMAND_KV_PUT = 8,
 	COMMAND_KV_DELETE = 9,
-	COMMAND_TRANSFER_LEADERSHIP = 10
+	COMMAND_TRANSFER_LEADERSHIP = 10,
+	COMMAND_ADD_LEARNER = 20,
+	COMMAND_PROMOTE_LEARNER = 21
 }			COMMAND_TYPE;
+
+/* Commands that change the membership and carry the member in node_id */
+#define PGRAFT_IS_MEMBERSHIP_COMMAND(type) \
+	((type) == COMMAND_ADD_NODE || (type) == COMMAND_REMOVE_NODE || \
+	 (type) == COMMAND_ADD_LEARNER || (type) == COMMAND_PROMOTE_LEARNER)
 
 /* Command status enum */
 typedef enum
@@ -190,6 +197,9 @@ typedef struct pgraft_node
 	char		address[256];
 	int32_t		port;
 	bool		is_leader;
+	bool		is_learner;		/* receives the log but does not vote */
+	int64_t		match_index;	/* log index held, as tracked by the leader;
+								 * -1 when this node is not the leader */
 }			pgraft_node_t;
 
 typedef struct pgraft_cluster
@@ -219,6 +229,9 @@ int			pgraft_core_get_cluster_state(pgraft_cluster_t *cluster);
 int			pgraft_core_update_cluster_state(int64_t leader_id, int64_t current_term, const char *state);
 int			pgraft_core_update_nodes(int32_t num_nodes, int32_t *node_ids, char **addresses,
 										 int32_t *ports);
+int			pgraft_core_update_node_progress(int32_t num_nodes, const int32_t *node_ids,
+											 const bool *is_learner,
+											 const int64_t *match_index);
 bool		pgraft_core_is_leader(void);
 int64_t		pgraft_core_get_leader_id(void);
 int64_t		pgraft_core_get_current_term(void);

@@ -14,6 +14,10 @@ SELECT pgraft.add_node(NULL, NULL, NULL) IS NULL AS add_node,
        pgraft.set_debug(NULL) IS NULL AS set_debug,
        pgraft.transfer_leadership(NULL) IS NULL AS transfer_leadership;
 
+SELECT pgraft.add_learner(NULL, NULL, NULL) IS NULL AS add_learner,
+       pgraft.add_learner(4, NULL, 7001) IS NULL AS add_learner_address,
+       pgraft.promote_learner(NULL) IS NULL AS promote_learner;
+
 SELECT pgraft.log_append(NULL, NULL) IS NULL AS log_append,
        pgraft.log_commit(NULL) IS NULL AS log_commit,
        pgraft.log_apply(NULL) IS NULL AS log_apply,

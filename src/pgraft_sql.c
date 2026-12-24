@@ -38,6 +38,8 @@ PG_FUNCTION_INFO_V1(pgraft_init_guc);
 PG_FUNCTION_INFO_V1(pgraft_add_node);
 PG_FUNCTION_INFO_V1(pgraft_remove_node);
 PG_FUNCTION_INFO_V1(pgraft_transfer_leadership);
+PG_FUNCTION_INFO_V1(pgraft_add_learner);
+PG_FUNCTION_INFO_V1(pgraft_promote_learner);
 PG_FUNCTION_INFO_V1(pgraft_get_cluster_status_table);
 PG_FUNCTION_INFO_V1(pgraft_get_nodes_table);
 PG_FUNCTION_INFO_V1(pgraft_get_leader);
@@ -406,13 +408,14 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 }
 
 /*
- * Add a node to the cluster.  Must be run on the leader; the change reaches
+ * Add a node to the cluster as a voter (COMMAND_ADD_NODE) or as a learner
+ * (COMMAND_ADD_LEARNER).  Must be run on the leader; the change reaches
  * every other node through the raft log.  Returns true once the change has
  * been applied, false if it failed, and NULL if no outcome was reported in
  * time.
  */
-Datum
-pgraft_add_node(PG_FUNCTION_ARGS)
+static Datum
+pgraft_add_member(FunctionCallInfo fcinfo, COMMAND_TYPE type)
 {
 	int32		node_id;
 	char	   *address;
@@ -444,8 +447,51 @@ pgraft_add_node(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("pgraft: invalid port %d, must be between 1024 and 65535", port)));
 
-	outcome = pgraft_run_membership_change(COMMAND_ADD_NODE, node_id, address, port);
+	outcome = pgraft_run_membership_change(type, node_id, address, port);
 	pfree(address);
+
+	if (outcome == MEMBERSHIP_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(outcome == MEMBERSHIP_APPLIED);
+}
+
+Datum
+pgraft_add_node(PG_FUNCTION_ARGS)
+{
+	return pgraft_add_member(fcinfo, COMMAND_ADD_NODE);
+}
+
+/*
+ * Add a node that receives the log but does not vote, so it does not count
+ * towards the quorum while it catches up.  Same rules and results as
+ * add_node().
+ */
+Datum
+pgraft_add_learner(PG_FUNCTION_ARGS)
+{
+	return pgraft_add_member(fcinfo, COMMAND_ADD_LEARNER);
+}
+
+/*
+ * Turn a learner into a voter.  Same rules and results as add_node(); false,
+ * with a warning, while the learner has not caught up with the leader.
+ */
+Datum
+pgraft_promote_learner(PG_FUNCTION_ARGS)
+{
+	int32		node_id;
+	membership_outcome outcome;
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
+	node_id = PG_GETARG_INT32(0);
+	if (node_id < 1 || node_id > 1000)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+
+	outcome = pgraft_run_membership_change(COMMAND_PROMOTE_LEARNER, node_id, NULL, 0);
 
 	if (outcome == MEMBERSHIP_UNKNOWN)
 		PG_RETURN_NULL();
@@ -658,8 +704,8 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 	for (int i = 0; i < cluster_state.num_nodes && i < 16; i++)
 	{
 		pgraft_node_t *node = &cluster_state.nodes[i];
-		Datum		values[4];
-		bool		nulls[4];
+		Datum		values[6];
+		bool		nulls[6];
 		HeapTuple	tuple;
 		
 		/*
@@ -671,8 +717,12 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 		values[1] = CStringGetTextDatum(node->address);
 		values[2] = Int32GetDatum(node->port);
 		values[3] = BoolGetDatum(cluster_state.leader_id == (int64_t)node->id);
-		
+		values[4] = CStringGetTextDatum(node->is_learner ? "learner" : "voter");
+		values[5] = Int64GetDatum(node->match_index);
+
 		memset(nulls, 0, sizeof(nulls));
+		/* Only the leader tracks how far each member has got. */
+		nulls[5] = (node->match_index < 0);
 		
 		tuple = heap_form_tuple(tupdesc, values, nulls);
 		tuplestore_puttuple(tupstore, tuple);
@@ -1225,6 +1275,10 @@ pgraft_command_type_name(COMMAND_TYPE type)
 			return "add_node";
 		case COMMAND_REMOVE_NODE:
 			return "remove_node";
+		case COMMAND_ADD_LEARNER:
+			return "add_learner";
+		case COMMAND_PROMOTE_LEARNER:
+			return "promote_learner";
 		case COMMAND_LOG_APPEND:
 			return "log_append";
 		case COMMAND_LOG_COMMIT:
@@ -1364,7 +1418,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 		values[2] = CStringGetTextDatum(pgraft_command_status_name(cmd->status));
 		values[3] = BoolGetDatum(cmd->queued);
 
-		if (cmd->type == COMMAND_ADD_NODE || cmd->type == COMMAND_REMOVE_NODE)
+		if (PGRAFT_IS_MEMBERSHIP_COMMAND(cmd->type))
 			values[4] = Int32GetDatum(cmd->node_id);
 		else
 			nulls[4] = true;
@@ -1375,8 +1429,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 			nulls[5] = true;
 
 		/* Membership changes carry one too; a caller looks them up by it. */
-		if ((is_kv || cmd->type == COMMAND_ADD_NODE ||
-			 cmd->type == COMMAND_REMOVE_NODE) &&
+		if ((is_kv || PGRAFT_IS_MEMBERSHIP_COMMAND(cmd->type)) &&
 			cmd->kv_client_id[0] != '\0')
 			values[6] = CStringGetTextDatum(cmd->kv_client_id);
 		else

@@ -49,6 +49,10 @@ SELECT pgraft.transfer_leadership(2);
 ERROR:  permission denied for function transfer_leadership
 SELECT pgraft.transfer_leadership();
 ERROR:  permission denied for function transfer_leadership
+SELECT pgraft.add_learner(4, '127.0.0.1', 7004);
+ERROR:  permission denied for function add_learner
+SELECT pgraft.promote_learner(4);
+ERROR:  permission denied for function promote_learner
 SELECT pgraft.log_append(1, 'x');
 ERROR:  permission denied for function log_append
 SELECT pgraft.stats_reset();

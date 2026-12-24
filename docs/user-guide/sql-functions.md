@@ -56,6 +56,8 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.remove_node(integer)` | superuser, or granted roles |
 | `pgraft.transfer_leadership(integer)` | superuser, or granted roles |
 | `pgraft.transfer_leadership()` | superuser, or granted roles |
+| `pgraft.add_learner(integer, text, integer)` | superuser, or granted roles |
+| `pgraft.promote_learner(integer)` | superuser, or granted roles |
 | `pgraft.set_debug(boolean)` | superuser, or granted roles |
 | `pgraft.test()` | superuser, or granted roles |
 | `pgraft.log_append(bigint, text)` | superuser, or granted roles |
@@ -151,20 +153,71 @@ SELECT pgraft.add_node(4, '192.168.1.104', 7001);
 if it failed (a warning gives the reason), or `NULL` if no outcome was
 reported within `pgraft.write_timeout`; the change may still take effect,
 and `pgraft.command_status` shows it. See
-[Waiting for a commit](#waiting-for-a-commit). Adding a node that is already a member
-returns `true`, so the call can be retried.
+[Waiting for a commit](#waiting-for-a-commit). Adding a node that is already a voter
+returns `true`, so the call can be retried. A node that is a learner is
+refused with `false`; promote it with `pgraft.promote_learner()`.
 
 The new member must be started with `pgraft.initial_cluster_state =
 'existing'`; see
 [Adding a Node](cluster-operations.md#adding-a-node).
+
+The member is a voter at once and counts towards the quorum before it
+holds any of the log. Prefer `pgraft.add_learner()` followed by
+`pgraft.promote_learner()`.
 
 !!! note "Leader Only"
     This function must be called on the leader node. The background worker proposes the change, which is replicated to all cluster members, and the function waits until it has been applied. On any other node it raises an error that names the current leader. Make one membership change at a time.
 
 ---
 
+### `pgraft.add_learner(node_id integer, address text, port integer)`
+Add a non-voting member to a cluster that is already running. A learner
+receives the raft log and applies it, but it does not vote, cannot become
+the leader, and is not counted towards the quorum for commits or
+elections, so it can catch up without affecting the cluster's
+availability.
+
+```sql
+-- Must be called on the leader
+SELECT pgraft.add_learner(4, '192.168.1.104', 7001);
+```
+
+**Parameters:** as for `add_node`.
+
+**Returns:** `boolean` - as for `add_node`. Adding a node that is already
+a learner returns `true`. A node that is already a voter is refused with
+`false`; a voter is not turned into a learner.
+
+The new member is configured and started exactly as for `add_node`.
+Leader only, like `add_node`.
+
+---
+
+### `pgraft.promote_learner(node_id integer)`
+Turn a learner into a voter.
+
+```sql
+-- Must be called on the leader
+SELECT pgraft.promote_learner(4);
+```
+
+**Returns:** `boolean` - `true` once the change has been applied; `false`,
+with a warning, if the learner has not caught up or the node is not a
+member; `NULL` if no outcome was reported within `pgraft.write_timeout`.
+Promoting a node that is already a voter returns `true`.
+
+A learner has caught up when the leader has heard from it within the
+last election timeout, is sending it entries as they are written rather
+than probing it or sending it a snapshot, and it is at most 16 entries
+behind the end of the leader's log. The `match_index` column of
+`pgraft.get_nodes()` on the leader shows how far each member has got.
+
+Leader only, like `add_node`.
+
+---
+
 ### `pgraft.remove_node(node_id integer)`
-Remove a node from the Raft cluster.
+Remove a node from the Raft cluster, voter or learner.
 
 ```sql
 SELECT pgraft.remove_node(3);
@@ -254,6 +307,8 @@ SELECT * FROM pgraft.get_nodes();
 | address    | text    | Node address             |
 | port       | integer | Raft communication port  |
 | is_leader  | boolean | Is this node the leader? |
+| role       | text    | `voter` or `learner`     |
+| match_index | bigint | Last log index the member is known to hold; reported by the leader only, `NULL` on other nodes |
 
 ---
 
@@ -272,6 +327,8 @@ SELECT pgraft.get_nodes_from_raft();
 | name    | string          | Member name from `pgraft.initial_cluster`        |
 | address | string          | Raft peer address                                |
 | active  | boolean or null | Whether the answering node considers it reachable |
+| role    | string          | `voter` or `learner`                             |
+| match   | integer or null | Last log index the member is known to hold; `null` unless the answering node is the leader |
 
 `active` describes what the node answering the query has itself observed, so
 its meaning depends on that node's role:
@@ -712,12 +769,12 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | Column        | Type    | Description |
 |---------------|---------|-------------|
 | command_id    | bigint  | Unique id of the command |
-| command_type  | text    | `add_node`, `remove_node`, `transfer_leadership`, `kv_put`, `kv_delete`, ... |
+| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, ... |
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
 | node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied) |
 | key           | text    | Key, for key/value commands |
-| client_id     | text    | Id named in the warning when `kv_put`, `kv_delete`, `add_node` or `remove_node` returns `NULL` |
+| client_id     | text    | Id named in the warning when `kv_put`, `kv_delete` or a membership function returns `NULL` |
 | error_message | text    | Why the command failed |
 
 ---
@@ -826,6 +883,10 @@ SELECT * FROM pgraft.member_list;
 the leader to see which members are really down; a follower can only tell you
 about itself and the leader.
 
+`pgraft.member_list` and `pgraft.member_list_legacy` have a last column,
+`"isLearner"`, that is `true` for a non-voting member, and
+`pgraft.member_details` reports the same as `"IsLearner"`.
+
 ### Cluster state
 
 Built directly on the status functions above, for monitoring queries that want
@@ -836,7 +897,7 @@ a single row rather than a function call.
 | `pgraft.cluster_state` | `pgraft.get_cluster_status()` joined with this node's address and worker state |
 | `pgraft.cluster_overview` | the same, trimmed to what a dashboard needs |
 | `pgraft.worker_status` | `worker_state`, `is_running` |
-| `pgraft.nodes` | `pgraft.get_nodes()` plus the current term and state |
+| `pgraft.nodes` | `pgraft.get_nodes()`, each member's role and progress included, plus the current term and state |
 | `pgraft.log_status` | log size and the commit/applied indexes |
 | `pgraft.kv_store_status` | key/value store health, derived from `pgraft.kv_get_stats()` |
 | `pgraft.command_status` | `pgraft.get_command_status()`: queued commands and the outcome of recent ones |
@@ -904,7 +965,7 @@ SELECT * FROM pgraft.log_get_stats();
 
 | Category             | Functions                                                              |
 |----------------------|------------------------------------------------------------------------|
-| Cluster Management   | `pgraft.add_node`, `pgraft.remove_node`, `pgraft.transfer_leadership` (`pgraft.init` is compatibility only) |
+| Cluster Management   | `pgraft.add_learner`, `pgraft.promote_learner`, `pgraft.add_node`, `pgraft.remove_node`, `pgraft.transfer_leadership` (`pgraft.init` is compatibility only) |
 | Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
 | Log Replication      | `pgraft.log_*` functions                                               |
 | Key-Value Store      | `pgraft.kv_*` functions                                                |

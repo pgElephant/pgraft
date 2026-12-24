@@ -16,6 +16,11 @@ typedef struct PgRaftLogEntry PgRaftLogEntry;
 int pgraft_parse_nodes_json(const char *nodes_json, int32_t *node_ids, char **addresses,
 							int32_t *ports, int max_nodes);
 
+/* Parse each member's role and progress from the same JSON */
+int pgraft_parse_nodes_progress_json(const char *nodes_json, int32_t *node_ids,
+									 bool *is_learner, int64_t *match_index,
+									 int max_nodes);
+
 /* Parse KV JSON entry from Raft log */
 PgRaftLogEntry *pgraft_parse_kv_json_entry(const char *data, size_t len);
 

@@ -1282,7 +1282,8 @@ func pgraft_go_get_nodes() *C.char {
 	initial := append([]clusterMember(nil), initialClusterMembers...)
 	initialClusterMutex.RUnlock()
 
-	ids := sortedMembers(getConfState())
+	conf := getConfState()
+	ids := sortedMembers(conf)
 	if len(ids) == 0 {
 		for i := range initial {
 			ids = append(ids, uint64(i+1))
@@ -1295,11 +1296,13 @@ func pgraft_go_get_nodes() *C.char {
 	// Work out which nodes are active.  A node missing from activeNodes is one
 	// this node has no way of observing, and is reported as unknown (null).
 	var activeNodes map[uint64]bool
+	var progress map[uint64]tracker.Progress
 	var isLeader bool
 	if node, ok := liveNode(); ok {
 		status := node.Status()
 		activeNodes = make(map[uint64]bool)
 		isLeader = (status.RaftState == raft.StateLeader)
+		progress = status.Progress
 
 		now := time.Now()
 		if isLeader {
@@ -1330,12 +1333,16 @@ func pgraft_go_get_nodes() *C.char {
 		}
 	}
 
-	// Keep the same field order as the previous JSON map encoding.
+	// Keep the same field order as the previous JSON map encoding.  Match is
+	// the highest log index the member is known to hold, which only the
+	// leader tracks; elsewhere it is null.
 	type memberJSON struct {
-		Active  *bool  `json:"active"`
-		Address string `json:"address"`
-		ID      uint64 `json:"id"`
-		Name    string `json:"name"`
+		Active  *bool   `json:"active"`
+		Address string  `json:"address"`
+		ID      uint64  `json:"id"`
+		Match   *uint64 `json:"match"`
+		Name    string  `json:"name"`
+		Role    string  `json:"role"`
 	}
 	nodesList := make([]memberJSON, len(ids))
 	nodesMutex.RLock()
@@ -1347,7 +1354,12 @@ func pgraft_go_get_nodes() *C.char {
 			name = initial[id-1].name
 		}
 
-		nodesList[i] = memberJSON{Address: nodes[id], ID: id, Name: name}
+		nodesList[i] = memberJSON{Address: nodes[id], ID: id, Name: name,
+			Role: confStateRole(conf, id)}
+		if pr, ok := progress[id]; ok && isLeader {
+			match := pr.Match
+			nodesList[i].Match = &match
+		}
 		// nil is marshalled as JSON null. A leader reports a member it
 		// cannot observe as inactive.
 		if active, known := activeNodes[id]; known || isLeader {
@@ -1916,8 +1928,32 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 		}
 	}()
 
-	id := uint64(nodeID)
-	nodeAddr := fmt.Sprintf("%s:%d", C.GoString(address), int(port))
+	return addMember(uint64(nodeID), C.GoString(address), int(port), false)
+}
+
+// pgraft_go_add_learner adds a member that receives the log but does not
+// vote and is not counted towards the quorum.
+//
+//export pgraft_go_add_learner
+func pgraft_go_add_learner(nodeID C.int, address *C.char, port C.int) (rc C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			logError("panic in pgraft_go_add_learner: %v", r)
+			rc = -1
+		}
+	}()
+
+	return addMember(uint64(nodeID), C.GoString(address), int(port), true)
+}
+
+// addMember proposes adding a member as a voter or as a learner and waits
+// until the change has been applied.
+func addMember(id uint64, host string, port int, learner bool) C.int {
+	nodeAddr := fmt.Sprintf("%s:%d", host, port)
+	want, changeType := roleVoter, raftpb.ConfChangeAddNode
+	if learner {
+		want, changeType = roleLearner, raftpb.ConfChangeAddLearnerNode
+	}
 
 	node, ok := liveNode()
 	if !ok {
@@ -1925,11 +1961,23 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 		return proposeNotRunning
 	}
 
-	// Adding a node that is already a member is not an error, so that a
-	// caller that retries after a timeout sees the change it asked for.
-	if isMember(node.Status().Config, id) {
-		logInfo("node %d is already a member", id)
+	// Adding a member that already has the role asked for is not an error,
+	// so that a caller that retries after a timeout sees the change it asked
+	// for.  A member with the other role is refused: raft would otherwise
+	// demote a voter, or promote a learner that may not have caught up.
+	switch memberRole(node.Status().Config, id) {
+	case want:
+		logInfo("node %d is already a %s", id, want)
 		return 0
+	case "":
+	default:
+		if learner {
+			logError("cannot add node %d as a learner: it is already a voter", id)
+		} else {
+			logError("cannot add node %d as a voter: it is a learner; "+
+				"promote it with pgraft.promote_learner(%d)", id, id)
+		}
+		return proposeWrongRole
 	}
 
 	// Remember the address now so that this node can reach the new member as
@@ -1939,7 +1987,7 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 	nodesMutex.Unlock()
 
 	cc := raftpb.ConfChange{
-		Type:    raftpb.ConfChangeAddNode,
+		Type:    changeType,
 		NodeID:  id,
 		Context: []byte(nodeAddr),
 	}
@@ -1956,7 +2004,87 @@ func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 		}()
 	}
 
-	logInfo("added node %d at %s", id, nodeAddr)
+	logInfo("added node %d at %s as a %s", id, nodeAddr, want)
+	return 0
+}
+
+// learnerPromoteMaxLag is how many entries a learner may be behind the
+// leader's log and still be promoted.  A learner that is replicating is
+// always a few entries behind while writes are in progress.
+const learnerPromoteMaxLag = 16
+
+// learnerCaughtUp says whether a learner with progress pr, as tracked by a
+// leader whose log ends at lastIndex, could acknowledge entries at once if
+// it were a voter: the leader has heard from it recently, it is being sent
+// entries as they arrive, and it holds nearly all of the log.
+func learnerCaughtUp(pr tracker.Progress, lastIndex uint64, heardRecently bool) bool {
+	if !heardRecently || pr.State != tracker.StateReplicate {
+		return false
+	}
+	return pr.Match+learnerPromoteMaxLag >= lastIndex
+}
+
+// pgraft_go_promote_learner turns a learner into a voter.  It refuses while
+// the learner has not caught up: a voter that cannot acknowledge anything
+// counts towards the quorum all the same.
+//
+//export pgraft_go_promote_learner
+func pgraft_go_promote_learner(nodeID C.int) (rc C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			logError("panic in pgraft_go_promote_learner: %v", r)
+			rc = -1
+		}
+	}()
+
+	id := uint64(nodeID)
+
+	node, ok := liveNode()
+	if !ok {
+		logError("cannot promote node %d: raft is not running", id)
+		return proposeNotRunning
+	}
+
+	status := node.Status()
+	switch memberRole(status.Config, id) {
+	case roleVoter:
+		// As with adding, so that a retry after a timeout succeeds.
+		logInfo("node %d is already a voter", id)
+		return 0
+	case "":
+		logError("cannot promote node %d: it is not a member", id)
+		return proposeWrongRole
+	}
+
+	// Only the leader tracks how far each member has got.
+	if status.RaftState != raft.StateLeader {
+		logError("cannot promote node %d: this node is not the leader", id)
+		return proposeFailed
+	}
+	lastIndex := status.Progress[status.ID].Match
+	pr, tracked := status.Progress[id]
+	if !tracked || !learnerCaughtUp(pr, lastIndex, peerHeardRecently(id, time.Now())) {
+		logError("cannot promote node %d: it has not caught up "+
+			"(holds the log up to index %d of %d, replication state %s)",
+			id, pr.Match, lastIndex, pr.State)
+		return proposeNotCaughtUp
+	}
+
+	nodesMutex.RLock()
+	nodeAddr := nodes[id]
+	nodesMutex.RUnlock()
+
+	cc := raftpb.ConfChange{
+		Type:    raftpb.ConfChangeAddNode,
+		NodeID:  id,
+		Context: []byte(nodeAddr),
+	}
+	if err := proposeConfChangeAndWait(node, cc); err != nil {
+		logError("cannot promote node %d: %v", id, err)
+		return proposeErrorCode(err)
+	}
+
+	logInfo("promoted node %d to a voter", id)
 	return 0
 }
 
@@ -2565,6 +2693,11 @@ func processReady(rd raft.Ready) {
 			return
 		}
 		atomic.StoreUint64(&appliedIndex, rd.Snapshot.Metadata.Index)
+		// The snapshot stands in for the configuration changes it covers,
+		// so the membership and each member's role come from it.  Without
+		// this a node that joined from a snapshot would not know that it
+		// or another member is a learner until the next change.
+		setConfState(rd.Snapshot.Metadata.ConfState)
 		if rd.Snapshot.Metadata.Index > snapshotLastIndex {
 			snapshotLastIndex = rd.Snapshot.Metadata.Index
 		}
@@ -2671,6 +2804,10 @@ const (
 	proposeFailed     = -3 // raft did not accept the proposal in time
 	proposeTimedOut   = -4 // accepted, but not applied in time
 	proposeStopped    = -5 // shut down while waiting
+
+	// Membership changes only; pgraft.c gives each its own message.
+	proposeNotCaughtUp = -6 // the learner is too far behind to be promoted
+	proposeWrongRole   = -7 // the member does not have the role required
 )
 
 // How long a proposal may wait for raft to accept it (raft blocks proposals
@@ -2724,6 +2861,47 @@ func isMember(cfg tracker.Config, id uint64) bool {
 	}
 	_, ok := cfg.LearnersNext[id]
 	return ok
+}
+
+// Member roles, as reported in the node list.
+const (
+	roleVoter   = "voter"
+	roleLearner = "learner"
+)
+
+// memberRole returns the role id has in the configuration, or "" if it is
+// not a member.  A member on either side of a joint configuration's voters
+// still votes.
+func memberRole(cfg tracker.Config, id uint64) string {
+	if _, ok := cfg.Voters[0][id]; ok {
+		return roleVoter
+	}
+	if _, ok := cfg.Voters[1][id]; ok {
+		return roleVoter
+	}
+	if isMember(cfg, id) {
+		return roleLearner
+	}
+	return ""
+}
+
+// confStateRole is memberRole for a member of a saved configuration.
+func confStateRole(cs raftpb.ConfState, id uint64) string {
+	for _, list := range [][]uint64{cs.Learners, cs.LearnersNext} {
+		for _, learner := range list {
+			if learner == id {
+				// A member being demoted keeps its vote until the joint
+				// configuration is left.
+				for _, voter := range cs.VotersOutgoing {
+					if voter == id {
+						return roleVoter
+					}
+				}
+				return roleLearner
+			}
+		}
+	}
+	return roleVoter
 }
 
 // Waiters for proposals to be applied.  A data proposal is matched by its

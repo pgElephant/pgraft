@@ -67,6 +67,7 @@ pgraft_core_init(int32_t node_id, const char *address, int32_t port)
 	cluster->nodes[0].address[sizeof(cluster->nodes[0].address) - 1] = '\0';
 	cluster->nodes[0].port = port;
 	cluster->nodes[0].is_leader = false;
+	cluster->nodes[0].match_index = -1;
 	
 	cluster->initialized = true;
 	SpinLockRelease(&cluster->mutex);
@@ -116,6 +117,8 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	node->address[sizeof(node->address) - 1] = '\0';
 	node->port = port;
 	node->is_leader = false;
+	node->is_learner = false;
+	node->match_index = -1;
 	
 	total_nodes = ++cluster->num_nodes;
 
@@ -324,12 +327,16 @@ pgraft_core_update_nodes(int32_t num_nodes, int32_t *node_ids, char **addresses,
 		node->address[sizeof(node->address) - 1] = '\0';
 		node->port = ports ? ports[i] : 0;
 		node->is_leader = (cluster->leader_id == (int64_t) node_ids[i]);
+		node->match_index = -1;
 
 		/* Recover anything the caller could not tell us. */
 		for (j = 0; j < previous_count; j++)
 		{
 			if (previous[j].id != node_ids[i])
 				continue;
+			/* Kept until pgraft_core_update_node_progress() replaces them. */
+			node->is_learner = previous[j].is_learner;
+			node->match_index = previous[j].match_index;
 			if (node->port == 0)
 				node->port = previous[j].port;
 			if (node->address[0] == '\0')
@@ -343,6 +350,40 @@ pgraft_core_update_nodes(int32_t num_nodes, int32_t *node_ids, char **addresses,
 		cluster->num_nodes++;
 	}
 
+	SpinLockRelease(&cluster->mutex);
+
+	return 0;
+}
+
+/*
+ * Record each listed member's role and progress in shared memory.  Members
+ * that are not in the node array are ignored.
+ */
+int
+pgraft_core_update_node_progress(int32_t num_nodes, const int32_t *node_ids,
+								 const bool *is_learner,
+								 const int64_t *match_index)
+{
+	pgraft_cluster_t *cluster;
+	int			i;
+	int			j;
+
+	cluster = pgraft_core_get_shared_memory();
+	if (!cluster)
+		return -1;
+
+	SpinLockAcquire(&cluster->mutex);
+	for (i = 0; i < num_nodes; i++)
+	{
+		for (j = 0; j < cluster->num_nodes && j < PGRAFT_MAX_NODES; j++)
+		{
+			if (cluster->nodes[j].id != node_ids[i])
+				continue;
+			cluster->nodes[j].is_learner = is_learner[i];
+			cluster->nodes[j].match_index = match_index[i];
+			break;
+		}
+	}
 	SpinLockRelease(&cluster->mutex);
 
 	return 0;
@@ -500,8 +541,7 @@ pgraft_core_get_shared_memory(void)
 
 /* Commands whose kv_client_id is set by the caller and may be looked up */
 #define PGRAFT_HAS_CLIENT_ID(c) \
-	(PGRAFT_IS_KV_COMMAND(c) || \
-	 (c)->type == COMMAND_ADD_NODE || (c)->type == COMMAND_REMOVE_NODE || \
+	(PGRAFT_IS_KV_COMMAND(c) || PGRAFT_IS_MEMBERSHIP_COMMAND((c)->type) || \
 	 (c)->type == COMMAND_TRANSFER_LEADERSHIP)
 
 /*

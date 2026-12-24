@@ -21,6 +21,14 @@ SELECT pgraft.add_node(NULL, NULL, NULL) IS NULL AS add_node,
  t        | t                | t           | t         | t
 (1 row)
 
+SELECT pgraft.add_learner(NULL, NULL, NULL) IS NULL AS add_learner,
+       pgraft.add_learner(4, NULL, 7001) IS NULL AS add_learner_address,
+       pgraft.promote_learner(NULL) IS NULL AS promote_learner;
+ add_learner | add_learner_address | promote_learner 
+-------------+---------------------+-----------------
+ t           | t                   | t
+(1 row)
+
 SELECT pgraft.log_append(NULL, NULL) IS NULL AS log_append,
        pgraft.log_commit(NULL) IS NULL AS log_commit,
        pgraft.log_apply(NULL) IS NULL AS log_apply,

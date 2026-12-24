@@ -88,4 +88,40 @@ SELECT attname, format_type(atttypid, atttypmod)
  error_message | text
 (8 rows)
 
+-- Each member is reported with its role and, on the leader, its progress.
+SELECT attname, format_type(atttypid, atttypmod)
+  FROM pg_attribute
+ WHERE attrelid = 'pgraft.nodes'::regclass AND attnum > 0
+ ORDER BY attnum;
+   attname    | format_type 
+--------------+-------------
+ node_id      | integer
+ address      | text
+ port         | integer
+ is_leader    | boolean
+ current_term | bigint
+ state        | text
+ role         | text
+ match_index  | bigint
+(8 rows)
+
+SELECT count(*) AS bad_roles FROM pgraft.get_nodes()
+ WHERE role NOT IN ('voter', 'learner');
+ bad_roles 
+-----------
+         0
+(1 row)
+
+SELECT count(*) AS learners FROM pgraft.member_details WHERE "IsLearner" <> 'false';
+ learners 
+----------
+        0
+(1 row)
+
+SELECT count(*) AS learners FROM pgraft.member_list_legacy WHERE "isLearner" <> 'false';
+ learners 
+----------
+        0
+(1 row)
+
 DROP EXTENSION pgraft;

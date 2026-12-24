@@ -52,6 +52,19 @@ maintained on the `V2_STABLE` branch.
   lag and time since last contact of every other member.
   `pgraft.stats_reset()` sets the counters to zero. The counters survive
   a restart of the background worker (#85).
+- Non-voting members. `pgraft.add_learner()` adds a member that receives
+  the log but does not vote and is not counted towards the quorum, and
+  `pgraft.promote_learner()` makes it a voter, refusing until it has
+  caught up with the leader. `pgraft.add_node()` refuses a node that is
+  a learner. `pgraft.get_nodes()` and
+  `pgraft.nodes` gain the columns `role` and `match_index`, the node list
+  from `pgraft.get_nodes_from_raft()` gains `role` and `match`, and
+  `pgraft.member_list`, `pgraft.member_list_legacy` and
+  `pgraft.member_details` report learners. The upgrade drops and
+  recreates `pgraft.get_nodes()` and the views `pgraft.cluster_state`,
+  `pgraft.cluster_overview`, `pgraft.nodes` and
+  `pgraft.member_list_legacy`, so views of your own that depend on them
+  have to be dropped first (#81).
 
 ### Fixed
 

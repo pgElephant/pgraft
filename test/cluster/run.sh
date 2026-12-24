@@ -18,19 +18,23 @@
 #                        from a snapshot
 #   6. membership        remove_node and add_node, with the node rejoining
 #                        with pgraft.initial_cluster_state = 'existing'
-#   7. peer auth         a node with the wrong cluster token is rejected
-#   8. commit waits      pgraft.write_timeout bounds the wait of kv_put and
+#   7. learners          add_learner and promote_learner: a learner
+#                        receives the log, is not counted towards a commit
+#                        or the leader's quorum, is promoted only once it
+#                        has caught up, and counts as a voter afterwards
+#   8. peer auth         a node with the wrong cluster token is rejected
+#   9. commit waits      pgraft.write_timeout bounds the wait of kv_put and
 #                        add_node, and a statement timeout or
 #                        pg_cancel_backend() ends it with an error
-#   9. transfer          transfer_leadership moves the leader to a named
+#  10. transfer          transfer_leadership moves the leader to a named
 #                        node or to the most up to date follower, loses no
 #                        acknowledged write, and refuses a target that is
 #                        not a voting member or not reachable
-#  10. disaster recovery two of the three nodes are lost for good, the third
+#  11. disaster recovery two of the three nodes are lost for good, the third
 #                        recovers the cluster alone with
 #                        pgraft.force_new_cluster, and two fresh nodes are
 #                        added back
-#  11. TLS               a node with TLS and the nodes without it say why
+#  12. TLS               a node with TLS and the nodes without it say why
 #                        they cannot connect; with TLS and client certificate
 #                        authentication on all three the cluster works, and a
 #                        peer whose certificate is from another CA is refused
@@ -256,6 +260,12 @@ stat() { q "$1" "SELECT $2 FROM pgraft.stats"; }
 stat_is_true() { [ "$(stat "$1" "$2")" = "t" ]; }
 # shellcheck disable=SC2329  # called through wait_for
 peers_are() { [ "$(q "$1" "SELECT count(*) FROM pgraft.peer_stats WHERE $3")" = "$2" ]; }
+# shellcheck disable=SC2329  # called through wait_for
+role_is()  { [ "$(q "$1" "SELECT role FROM pgraft.get_nodes() WHERE node_id = $2")" = "$3" ]; }
+# shellcheck disable=SC2329  # called through wait_for
+not_leader() { ! is_leader "$1"; }
+# shellcheck disable=SC2329  # called through wait_for
+promoted() { [ "$(q "$1" "SELECT pgraft.promote_learner($2)" 2>/dev/null)" = "t" ]; }
 members_are() { [ "$(q "$1" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)")" = "$2" ]; }
 
 others() {
@@ -485,7 +495,107 @@ wait_for 30 "three members" members_are "$leader" 3 \
     && pass "leader lists three members" || fail "leader does not list three members"
 
 # ---------------------------------------------------------------------------
-log "7. peer authentication"
+log "7. learners"
+create_node 4
+configure 4 existing "$TOKEN" 1 2 3 4
+r=$(q "$leader" "SELECT pgraft.add_learner(4, '127.0.0.1', $(peerport 4))")
+[ "$r" = "t" ] && pass "add_learner(4) returned true" \
+               || fail "add_learner(4) returned '$r'"
+wait_for 15 "node4 listed as a learner" role_is "$leader" 4 learner \
+    && pass "leader lists node4 as a learner" || fail "leader does not list node4 as a learner"
+r=$(q "$leader" "SELECT \"IsLearner\" FROM pgraft.member_details WHERE \"ID\" = '4'")
+[ "$r" = "true" ] && pass "member_details marks node4 as a learner" \
+                  || fail "member_details reports IsLearner '$r' for node4"
+members_are "$leader" 4 && pass "leader lists four members" \
+                        || fail "leader does not list four members"
+
+# The learner has not started yet, so it holds nothing.
+r=$(q "$leader" "SELECT pgraft.promote_learner(4)" 2>&1)
+if grep -q "has not caught up" <<< "$r" && grep -qx "f" <<< "$r"; then
+    pass "promote_learner refuses a learner that has not caught up"
+else
+    fail "promote_learner before catch-up: $r"
+fi
+r=$(q "$leader" "SELECT pgraft.add_node(4, '127.0.0.1', $(peerport 4))" 2>&1)
+if grep -q "is a learner" <<< "$r" && grep -qx "f" <<< "$r"; then
+    pass "add_node does not promote a learner"
+else
+    fail "add_node on a learner: $r"
+fi
+role_is "$leader" 4 learner && pass "node4 is still a learner" \
+                            || fail "node4 is no longer a learner"
+
+start_node 4
+q 4 "CREATE EXTENSION pgraft" >/dev/null
+wait_for 120 "node4 to catch up" kv_is 4 snap_9_20 r8 \
+    && pass "the learner received the log" || fail "the learner did not catch up"
+wait_for 15 "node4 to know its role" role_is 4 4 learner \
+    && pass "node4 reports itself as a learner" || fail "node4 does not report itself as a learner"
+r=$(q "$leader" "SELECT match_index > 0 FROM pgraft.get_nodes() WHERE node_id = 4")
+[ "$r" = "t" ] && pass "leader reports the learner's progress" \
+               || fail "leader reports match_index > 0 as '$r' for node4"
+
+# With both other voters down, the leader and the learner are two of four
+# members but one of three voters: nothing may commit, and the leader may
+# not stay in office on the learner's word.
+lv1=$(others "$leader" | awk '{print $1}')
+lv2=$(others "$leader" | awk '{print $2}')
+stop_node "$lv1"
+stop_node "$lv2"
+r=$(q "$leader" "SELECT pgraft.kv_put('learner_only', 'x')" 2>&1)
+grep -qx "t" <<< "$r" && fail "a write committed with only the leader and a learner" \
+                      || pass "a write with only the leader and a learner did not commit"
+kv_is "$leader" learner_only "" && kv_is 4 learner_only "" \
+    && pass "the write is visible on neither node" || fail "the write was applied"
+wait_for 60 "node$leader to step down" not_leader "$leader" \
+    && pass "the leader stepped down without a quorum of voters" \
+    || fail "the leader stayed in office with only a learner"
+is_leader 4 && fail "the learner became the leader" || pass "the learner did not become the leader"
+start_node "$lv1"
+start_node "$lv2"
+if leader=$(wait_leader 60 1 2 3); then
+    pass "node$leader leads again with the voters back"
+else
+    fail "no leader after the voters returned"
+    exit 1
+fi
+
+r=$(q "$leader" "SELECT pgraft.kv_put('before_promote', 'yes')")
+[ "$r" = "t" ] && pass "kv_put with the voters back returned true" \
+               || fail "kv_put with the voters back returned '$r'"
+wait_for 60 "before_promote on node4" kv_is 4 before_promote yes \
+    && pass "the learner is up to date" || fail "the learner is not up to date"
+wait_for 60 "node4 to be promoted" promoted "$leader" 4 \
+    && pass "promote_learner(4) returned true" || fail "promote_learner(4) did not succeed"
+wait_for 15 "node4 listed as a voter" role_is "$leader" 4 voter \
+    && pass "leader lists node4 as a voter" || fail "leader does not list node4 as a voter"
+wait_for 15 "node4 to know its role" role_is 4 4 voter \
+    && pass "node4 reports itself as a voter" || fail "node4 does not report itself as a voter"
+
+# Four voters need three to commit: with one of the old voters down, a
+# write commits only if the promoted node is counted.
+lv1=$(others "$leader" | awk '{print $1}')
+stop_node "$lv1"
+r=$(q "$leader" "SELECT pgraft.kv_put('after_promote', 'yes')")
+[ "$r" = "t" ] && pass "a write commits with the promoted node in the quorum" \
+               || fail "kv_put after the promotion returned '$r'"
+start_node "$lv1"
+wait_for 60 "node$lv1 to catch up" kv_is "$lv1" after_promote yes \
+    && pass "node$lv1 caught up" || fail "node$lv1 did not catch up"
+
+# Back to three members for the rest of the test.
+leader=$(wait_leader 30 1 2 3) || fail "no leader agreed by nodes 1 2 3"
+r=$(q "$leader" "SELECT pgraft.remove_node(4)")
+[ "$r" = "t" ] && pass "remove_node(4) returned true" \
+               || fail "remove_node(4) returned '$r'"
+wait_for 15 "three members" members_are "$leader" 3 \
+    && pass "leader lists three members" || fail "leader does not list three members"
+stop_node 4
+# The next step reads node 4's log from the start.
+mv "$WORKDIR/node4.log" "$WORKDIR/node4-learner.log"
+
+# ---------------------------------------------------------------------------
+log "8. peer authentication"
 # Peers with the lower raft ID dial the higher ones, so the impostor lists
 # itself first: as ID 1 it dials nodes 2 and 3 claiming to be node 1, with
 # the wrong token.
@@ -514,7 +624,7 @@ l=$(wait_leader 30 1 2 3) && [ "$l" = "$leader" ] \
     && pass "term unchanged" || fail "term changed"
 
 # ---------------------------------------------------------------------------
-log "8. commit waits"
+log "9. commit waits"
 # With the leader's worker stopped, commands are queued but never proposed,
 # so every wait below can only end through the timeout or a cancel.  The
 # other nodes may elect a new leader meanwhile; that is settled at the end.
@@ -619,7 +729,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "9. leadership transfer"
+log "10. leadership transfer"
 old=$leader
 target=$(others "$old" | awk '{print $1}')
 
@@ -703,7 +813,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-log "10. disaster recovery"
+log "11. disaster recovery"
 # The survivor is a follower, so the leader is among the nodes that are lost.
 survivor=$(others "$leader" | awk '{print $1}')
 lost1=$(others "$survivor" | awk '{print $1}')
@@ -797,7 +907,7 @@ leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader at the en
     || fail "nodes disagree on the leader at the end"
 
 # ---------------------------------------------------------------------------
-log "11. TLS"
+log "12. TLS"
 if ! command -v openssl >/dev/null 2>&1; then
     fail "the openssl command is needed to make the test certificates"
 elif ! make_certs; then
@@ -866,7 +976,7 @@ else
     done
 
     # A peer with the right token whose certificate is signed by another CA.
-    # As in step 7 it lists itself first, so that it dials nodes 2 and 3; it
+    # As in step 8 it lists itself first, so that it dials nodes 2 and 3; it
     # trusts the cluster's CA, so it is the cluster that turns it away.
     term_before=$(q "$leader" "SELECT pgraft.get_term()")
     for n in 2 3; do

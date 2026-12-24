@@ -31,12 +31,23 @@ compatibility and only reports whether the worker has initialized raft.
   them.
 - A cluster has at most **10** members.
 - To add a member to a running cluster, start it with
-  `pgraft.initial_cluster_state = 'existing'` and run
-  `pgraft.add_node()` on the leader; see
+  `pgraft.initial_cluster_state = 'existing'`, run
+  `pgraft.add_learner()` on the leader, and run
+  `pgraft.promote_learner()` once it has caught up; see
   [Adding a Node](../user-guide/cluster-operations.md#adding-a-node).
-  `pgraft.add_node()` and `pgraft.remove_node()` run only on the leader
-  and wait until the membership change has been committed. Make one
-  membership change at a time.
+  The membership functions run only on the leader and wait until the
+  membership change has been committed. Make one membership change at a
+  time.
+- A learner counts as a member but not towards the quorum. It does not
+  vote and cannot become the leader, so it adds no fault tolerance until
+  it is promoted.
+- `pgraft.promote_learner()` refuses a learner that is more than 16
+  entries behind the leader's log, is being probed or sent a snapshot, or
+  has not been heard from within the election timeout. The allowance is
+  fixed.
+- A voter cannot be turned back into a learner; remove it and add it
+  again as a learner.
+- Each member's `match_index` is known only on the leader.
 
 ## Raft State and `pgraft.data_dir`
 
