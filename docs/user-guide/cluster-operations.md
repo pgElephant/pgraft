@@ -255,12 +255,22 @@ only after a restart:
 pg_ctl restart -D $PGDATA
 ```
 
-`pgraft.election_timeout`, `pgraft.heartbeat_interval` and
-`pgraft.snapshot_count` can be changed with a reload without error, but
-pgraft reads them only when the background worker starts, so they too
-take effect only after a restart. Change raft timing on every node, one
-node at a time. See the [Configuration](configuration.md) reference for
-the context of each parameter.
+`pgraft.election_timeout`, `pgraft.heartbeat_interval`,
+`pgraft.tick_interval` and `pgraft.snapshot_count` take effect on a
+reload:
+
+```bash
+# Edit postgresql.conf, then
+pg_ctl reload -D $PGDATA
+```
+
+The server log shows each value that changed, or a warning if the new
+timing settings do not go together, in which case the old ones stay in
+force. Change raft timing on every node, one node at a time; a reload
+on the leader moves leadership to a follower. See
+[Changing the Timing with a Reload](configuration.md#changing-the-timing-with-a-reload)
+for the order to follow, and the [Configuration](configuration.md)
+reference for the context of each parameter.
 
 ## Cluster Maintenance
 

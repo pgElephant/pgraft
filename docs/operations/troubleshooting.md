@@ -26,7 +26,8 @@ reports whether the worker has initialized it.
 
 If pgraft is preloaded, look in the server log for `pgraft:` messages
 from the worker. When the worker fails, PostgreSQL restarts it after
-about 60 seconds, plus the worker's own startup delay of a few seconds.
+`pgraft.worker_restart_delay` (default 5 seconds), plus the worker's
+own startup delay of a few seconds.
 
 ### Solution
 

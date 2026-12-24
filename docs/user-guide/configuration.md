@@ -120,8 +120,10 @@ These parameters are used by pgraft and, except for
 |-----------|------|---------|-------|---------|
 | `pgraft.election_timeout` | integer (ms) | `1000` | 100 to 30000 | sighup |
 | `pgraft.heartbeat_interval` | integer (ms) | `100` | 10 to 10000 | sighup |
+| `pgraft.tick_interval` | integer (ms) | `100` | 10 to 1000 | sighup |
 | `pgraft.snapshot_count` | integer | `10000` | 100 to 1000000 | sighup |
 | `pgraft.max_log_entries` | integer | `1000` | 0 to 1000000 | sighup |
+| `pgraft.worker_restart_delay` | integer (s) | `5` | 1 to 3600 | postmaster |
 
 `pgraft.election_timeout`
 :   How long a follower waits without hearing from a leader before it
@@ -129,6 +131,11 @@ These parameters are used by pgraft and, except for
 
 `pgraft.heartbeat_interval`
 :   How often the leader sends heartbeats, in milliseconds.
+
+`pgraft.tick_interval`
+:   Length of a raft tick, in milliseconds. Raft counts time in ticks,
+    so this is the finest step in which the two settings above can be
+    given.
 
 `pgraft.snapshot_count`
 :   Number of applied raft entries after which pgraft takes a snapshot
@@ -145,15 +152,51 @@ These parameters are used by pgraft and, except for
     behind the snapshot. A change takes effect with a reload, at the
     next snapshot.
 
-Raft advances in ticks of 100 ms. `election_timeout` and
-`heartbeat_interval` are divided by 100 and rounded down to whole ticks,
-so values below 100 ms, or that are not multiples of 100, do not mean
-what they say: a `heartbeat_interval` below 100 is treated as one tick.
-Keep `election_timeout` about ten times `heartbeat_interval`; pgraft
-warns when it is less than five times. Although `election_timeout`,
-`heartbeat_interval` and `snapshot_count` can be changed with a reload,
-they are read only when the background worker starts, so a change takes
-effect only after a restart.
+`pgraft.worker_restart_delay`
+:   How long PostgreSQL waits before it starts the pgraft background
+    worker again after the worker has exited with an error, in seconds.
+    The node is out of the cluster until then.
+
+The three timing settings must go together:
+
+- `election_timeout` and `heartbeat_interval` are each a multiple of
+  `tick_interval`.
+- `election_timeout` is at least ten times `heartbeat_interval`.
+
+A server whose settings break either rule does not start raft, and the
+server log says which rule is broken.
+
+### Changing the Timing with a Reload
+
+`election_timeout`, `heartbeat_interval`, `tick_interval` and
+`snapshot_count` take effect on a reload (`pg_ctl reload` or
+`SELECT pg_reload_conf()`), without a restart. The background worker
+logs each value it changed, and the old one.
+
+The timing settings are checked together, as at startup. If the new
+values break a rule, none of them is applied: the worker logs a warning
+that names the rule and the values that remain in force, and raft
+carries on with those until a reload brings settings that go together.
+`SHOW` reports the values in `postgresql.conf`, which in that case are
+not the ones in use.
+
+To change the election timeout or the heartbeat interval, pgraft
+replaces the raft node inside the worker with one that has the new
+timing and the same term, vote, log and membership. Nothing that was
+committed is lost, and the node does not vote before the election
+timeout it was running with has passed. A leader first hands leadership
+to the most up to date follower it can reach, as
+`pgraft.transfer_leadership()` does, so a reload on the leader moves
+the leader. If no follower can take over, the leader is replaced
+anyway, and the cluster has no leader until the others elect one, after
+an election timeout. A write waiting on a node at that moment may fail
+with a timeout and can be repeated.
+
+Give every node the same timing, and reload one node at a time. When
+raising the values, reload the followers first and the leader last;
+when lowering them, reload the leader first. Otherwise a follower with
+a short election timeout may wait on a leader whose heartbeats are
+further apart than that, and start elections.
 
 ## Key/Value Store
 
@@ -408,6 +451,9 @@ fails to start, with a message in the server log, if:
 - `pgraft.initial_cluster` gives this node another member ID than the
   raft state in `pgraft.data_dir` belongs to;
 - `pgraft.initial_cluster_state` is neither `new` nor `existing`;
+- `pgraft.election_timeout` or `pgraft.heartbeat_interval` is not a
+  multiple of `pgraft.tick_interval`, or the election timeout is less
+  than ten times the heartbeat interval;
 - `pgraft.listen_peer_urls` is an `https://` URL and TLS is not
   configured;
 - the TLS settings cannot take effect: only one of `pgraft.cert_file`

@@ -69,6 +69,9 @@ typedef int (*pgraft_go_tick_func) (void);
 static pgraft_go_tick_func pgraft_go_tick_ptr = NULL;
 typedef int (*pgraft_go_get_stats_func) (pgraft_go_stats *stats);
 static pgraft_go_get_stats_func pgraft_go_get_stats_ptr = NULL;
+typedef int (*pgraft_go_apply_settings_func) (int tick_interval, int election_timeout,
+											  int heartbeat_interval, int snapshot_count);
+static pgraft_go_apply_settings_func pgraft_go_apply_settings_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -107,6 +110,7 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_replicate_log_entry_ptr = NULL;
 	pgraft_go_tick_ptr = NULL;
 	pgraft_go_get_stats_ptr = NULL;
+	pgraft_go_apply_settings_ptr = NULL;
 }
 
 /*
@@ -854,6 +858,31 @@ pgraft_go_get_stats(pgraft_go_stats *stats)
 	}
 
 	return pgraft_go_get_stats_ptr(stats);
+}
+
+/*
+ * Put the settings that a reload may change into effect in the running raft
+ * node.  Returns 0 on success, -1 if raft is not running or the library has
+ * no such function, and -2 if the timing settings do not go together.
+ * Resolved on first use, like pgraft_go_tick().
+ */
+int
+pgraft_go_apply_settings(int tick_interval, int election_timeout,
+						 int heartbeat_interval, int snapshot_count)
+{
+	if (!pgraft_go_is_loaded())
+		return -1;
+
+	if (pgraft_go_apply_settings_ptr == NULL)
+	{
+		pgraft_go_apply_settings_ptr = (pgraft_go_apply_settings_func)
+			dlsym(go_lib_handle, "pgraft_go_apply_settings");
+		if (pgraft_go_apply_settings_ptr == NULL)
+			return -1;
+	}
+
+	return pgraft_go_apply_settings_ptr(tick_interval, election_timeout,
+										heartbeat_interval, snapshot_count);
 }
 
 int

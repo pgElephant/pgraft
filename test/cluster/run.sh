@@ -65,6 +65,13 @@
 #                        another ID than its raft state refuses to start;
 #                        and a new cluster whose lists differ only in order
 #                        forms one cluster, with IDs taken from the names
+#  18. timing           a reload changes the election timeout and heartbeat
+#                        interval of the running nodes, the leader handing
+#                        over first; a combination that breaks the ten-times
+#                        rule is refused and changes nothing; the next
+#                        failover takes as long as the new election timeout
+#                        says; and a background worker that fails is
+#                        restarted after pgraft.worker_restart_delay
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.  The TLS step needs the openssl command.
@@ -1743,6 +1750,194 @@ r=$(q "$leader" "SELECT pgraft.remove_node($id4)")
 [ "$r" = "t" ] && pass "remove_node with the ID of node4 returned true" \
                || fail "remove_node($id4) returned '$r'"
 stop_node 4
+
+# ---------------------------------------------------------------------------
+log "18. timing settings on a reload"
+
+# set_timing NODE ELECTION HEARTBEAT: change the node's timing settings and
+# reload.  The last setting of a name in postgresql.conf is the one used.
+set_timing() {
+    cat >> "$(datadir "$1")/postgresql.conf" <<EOF
+pgraft.election_timeout = $2
+pgraft.heartbeat_interval = $3
+EOF
+    "$bindir/pg_ctl" -D "$(datadir "$1")" reload >/dev/null
+}
+
+# worker_pid NODE: the process ID of the node's pgraft background worker.
+worker_pid() {
+    pgrep -P "$(head -n 1 "$(datadir "$1")/postmaster.pid")" -f "pgraft worker" | head -n 1
+}
+
+# shellcheck disable=SC2329  # called through wait_for
+worker_replaced() {
+    local pid
+    pid=$(worker_pid "$1")
+    [ -n "$pid" ] && [ "$pid" != "$2" ]
+}
+
+# shellcheck disable=SC2329  # called through wait_for
+some_leader() {
+    local n
+    for n in "$@"; do
+        is_leader "$n" && return 0
+    done
+    return 1
+}
+
+# agreed_node NODES...: print the node that says it is the leader, if every
+# node names the same leader.  Unlike agreed_leader it does not assume that
+# a node's member ID is its number.
+# shellcheck disable=SC2329  # called through wait_for
+agreed_node() {
+    local n l first="" who=""
+    for n in "$@"; do
+        l=$(leader_of "$n") || return 1
+        [ -n "$l" ] && [ "$l" -gt 0 ] || return 1
+        if [ -z "$first" ]; then first=$l; elif [ "$l" != "$first" ]; then return 1; fi
+        is_leader "$n" && who=$n
+    done
+    [ -n "$who" ] && echo "$who"
+}
+
+wait_node_leader() {
+    wait_for "$1" "a leader agreed by nodes ${*:2}" agreed_node "${@:2}" || return 1
+    agreed_node "${@:2}"
+}
+
+if leader=$(wait_node_leader 60 1 2 3); then
+    pass "node$leader leads before the timing is changed"
+else
+    fail "no leader agreed by all three nodes before the timing is changed"
+    exit 1
+fi
+declare -a tmark
+
+# An election timeout of five heartbeat intervals is refused, and the node
+# carries on with the timing it has.
+first=$(others "$leader" | awk '{print $1}')
+term_before=$(q "$leader" "SELECT pgraft.get_term()")
+tmark[first]=$(log_lines "$first")
+set_timing "$first" 1000 200
+wait_for 15 "node$first to refuse the timing settings" logged_since "$first" "${tmark[first]}" \
+        "the new timing settings were not applied" \
+    && pass "node$first refuses an election timeout of five heartbeat intervals" \
+    || fail "node$first did not refuse an election timeout of five heartbeat intervals"
+logged_since "$first" "${tmark[first]}" "must be at least ten times" \
+    && pass "node$first names the rule that was broken" \
+    || fail "node$first does not name the rule that was broken"
+logged_since "$first" "${tmark[first]}" "\"pgraft.election_timeout\" = 1000, \"pgraft.heartbeat_interval\" = 100 .* remain in force" \
+    && pass "node$first says which values remain in force" \
+    || fail "node$first does not say which values remain in force"
+if logged_since "$first" "${tmark[first]}" "raft timing changed"; then
+    fail "node$first changed its timing all the same"
+else
+    pass "node$first left its timing as it was"
+fi
+sleep 3
+l=$(wait_node_leader 30 1 2 3) && [ "$l" = "$leader" ] \
+    && [ "$(q "$leader" "SELECT pgraft.get_term()")" = "$term_before" ] \
+    && pass "node$leader is still the leader, in the same term" \
+    || fail "the refused settings disturbed the cluster (leader '$l')"
+
+# An election timeout of 8 s and a heartbeat interval of 800 ms on all three,
+# the followers first.  The leader hands leadership over before it changes.
+for n in 1 2 3; do
+    tmark[n]=$(log_lines "$n")
+done
+old=$leader
+retimed=0
+for n in $(others "$old") $old; do
+    set_timing "$n" 8000 800
+    wait_for 60 "node$n to change its timing" logged_since "$n" "${tmark[n]}" \
+            "raft timing changed: election timeout 8s .was 1s., heartbeat interval 800ms .was 100ms." \
+        && retimed=$((retimed + 1))
+done
+[ "$retimed" = 3 ] && pass "all three nodes changed their timing without a restart" \
+                   || fail "$retimed of 3 nodes changed their timing"
+applied=0
+for n in 1 2 3; do
+    logged_since "$n" "${tmark[n]}" "\"pgraft.election_timeout\" changed from 1000 to 8000" \
+        && logged_since "$n" "${tmark[n]}" "\"pgraft.heartbeat_interval\" changed from 100 to 800" \
+        && applied=$((applied + 1))
+done
+[ "$applied" = 3 ] && pass "all three nodes log the old and new values" \
+                   || fail "$applied of 3 nodes log the old and new values"
+logged_since "$old" "${tmark[old]}" "handing leadership to node [0-9]+ before changing the raft timing" \
+    && pass "node$old handed leadership over before changing its timing" \
+    || fail "node$old did not hand leadership over before changing its timing"
+if grep -q "takes effect only after a restart" "$WORKDIR"/node[123].log; then
+    fail "a node says that a timing setting needs a restart"
+else
+    pass "no node says that a timing setting needs a restart"
+fi
+if leader=$(wait_node_leader 90 1 2 3); then
+    pass "node$leader leads with the new timing"
+else
+    fail "no leader agreed by all three nodes with the new timing"
+    exit 1
+fi
+r=$(q "$leader" "SELECT pgraft.kv_put('after_retiming', 'yes')")
+[ "$r" = "t" ] && pass "kv_put on the leader returned true" \
+               || fail "kv_put on the leader returned '$r'"
+for n in 1 2 3; do
+    wait_for 30 "after_retiming on node$n" kv_is "$n" after_retiming yes \
+        && pass "node$n reads the value" || fail "node$n does not read the value"
+done
+
+# The new election timing, observed.  The leader is cut off at once, so its
+# last heartbeat is at most 800 ms old.  A follower starts an election only
+# after 8 s without one, so no leader can appear for 7 s; with the timing
+# the nodes were started with one appeared within 2 s.
+sleep 5
+old=$leader
+rest=$(others "$old")
+t0=$(date +%s)
+"$bindir/pg_ctl" -D "$(datadir "$old")" -m immediate stop >/dev/null 2>&1
+# shellcheck disable=SC2086
+if wait_for 90 "a new leader among nodes $rest" some_leader $rest; then
+    took=$(( $(date +%s) - t0 ))
+    [ "$took" -ge 6 ] \
+        && pass "the failover took ${took}s, as an election timeout of 8 s requires" \
+        || fail "the failover took only ${took}s with an election timeout of 8 s"
+else
+    fail "no new leader among nodes $rest"
+    exit 1
+fi
+start_node "$old"
+if leader=$(wait_node_leader 90 1 2 3); then
+    pass "all three agree on node$leader after the failover"
+else
+    fail "nodes disagree on the leader after the failover"
+    exit 1
+fi
+
+# A background worker that fails is restarted after
+# pgraft.worker_restart_delay, 5 s by default, instead of after a minute.
+first=$(others "$leader" | awk '{print $1}')
+pid=$(worker_pid "$first")
+if [ -z "$pid" ]; then
+    fail "cannot find the background worker of node$first"
+else
+    t0=$(date +%s)
+    kill -TERM "$pid"
+    if wait_for 40 "node$first to restart its background worker" worker_replaced "$first" "$pid"; then
+        took=$(( $(date +%s) - t0 ))
+        [ "$took" -ge 4 ] && [ "$took" -le 30 ] \
+            && pass "node$first restarted its background worker after ${took}s" \
+            || fail "node$first restarted its background worker after ${took}s, want about 5s"
+    else
+        fail "node$first did not restart its background worker within 40s"
+    fi
+    r=$(q "$leader" "SELECT pgraft.kv_put('after_worker_restart', 'yes')")
+    [ "$r" = "t" ] && pass "kv_put on the leader returned true" \
+                   || fail "kv_put on the leader returned '$r'"
+    wait_for 90 "node$first to catch up" kv_is "$first" after_worker_restart yes \
+        && pass "node$first caught up after its worker restarted" \
+        || fail "node$first did not catch up after its worker restarted"
+fi
+leader=$(wait_node_leader 90 1 2 3) && pass "all three agree on node$leader at the end" \
+    || fail "nodes disagree on the leader at the end"
 
 # ---------------------------------------------------------------------------
 log "shutting down"

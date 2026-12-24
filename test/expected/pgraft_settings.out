@@ -141,3 +141,17 @@ SHOW pgraft.max_log_entries;
  1000
 (1 row)
 
+--
+-- The length of a raft tick can be changed with a reload; the delay before
+-- a failed background worker is restarted is fixed when the server starts.
+--
+SELECT name, context, unit, min_val, max_val, boot_val
+  FROM pg_settings
+ WHERE name IN ('pgraft.tick_interval', 'pgraft.worker_restart_delay')
+ ORDER BY name;
+            name             |  context   | unit | min_val | max_val | boot_val 
+-----------------------------+------------+------+---------+---------+----------
+ pgraft.tick_interval        | sighup     | ms   | 10      | 1000    | 100
+ pgraft.worker_restart_delay | postmaster | s    | 1       | 3600    | 5
+(2 rows)
+

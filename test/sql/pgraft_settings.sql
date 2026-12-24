@@ -83,3 +83,12 @@ SELECT min_val, max_val FROM pg_settings WHERE name = 'pgraft.max_log_entries';
 
 SHOW pgraft.log_level;
 SHOW pgraft.max_log_entries;
+
+--
+-- The length of a raft tick can be changed with a reload; the delay before
+-- a failed background worker is restarted is fixed when the server starts.
+--
+SELECT name, context, unit, min_val, max_val, boot_val
+  FROM pg_settings
+ WHERE name IN ('pgraft.tick_interval', 'pgraft.worker_restart_delay')
+ ORDER BY name;

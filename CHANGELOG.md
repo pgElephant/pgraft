@@ -193,9 +193,25 @@ maintained on the `V2_STABLE` branch.
   stamped (#88, #78).
 - A member that `pgraft.initial_cluster` places under a different ID than
   the stored membership is reported with a warning (#78).
-- The worker warns when a reload changes `pgraft.election_timeout`,
-  `pgraft.heartbeat_interval` or `pgraft.snapshot_count`, which take
-  effect only after a restart (#83).
+- `pgraft.election_timeout`, `pgraft.heartbeat_interval` and
+  `pgraft.snapshot_count` take effect on a reload. They could be changed
+  with a reload before, but were read only when the worker started. The
+  worker gives the running raft node the new values and logs each
+  change. For a new election timeout or heartbeat interval the raft node
+  is replaced inside the worker by one with the same term, vote, log and
+  membership; a leader hands leadership to a follower first, and the new
+  node grants no vote before the old election timeout has passed (#83).
+- `pgraft.tick_interval` sets the length of a raft tick, which was fixed
+  at 100 ms. It can be changed with a reload. The election timeout and
+  the heartbeat interval must be multiples of it, and the election
+  timeout at least ten times the heartbeat interval. Raft does not start
+  with settings that break either rule, and a reload that brings such
+  settings is refused with a warning and leaves the values in force
+  unchanged. The values used to be rounded down to whole ticks, with a
+  warning below five times (#83).
+- `pgraft.worker_restart_delay` sets how long PostgreSQL waits before it
+  restarts the background worker after a failure. The default is 5
+  seconds; it was fixed at 60 (#83).
 
 ## [2.0] - 2026-12-18
 

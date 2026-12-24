@@ -143,18 +143,21 @@ full snapshot.
 
 ## Timing
 
-- Raft ticks every **100 ms**, in its own goroutine inside the server
-  process.
-- `pgraft.election_timeout` and `pgraft.heartbeat_interval` are given in
-  milliseconds but used in whole ticks: each is divided by 100 and
-  rounded down. A heartbeat interval below 100 ms becomes one tick.
-- Keep the election timeout about **ten times** the heartbeat interval
-  (the defaults are 1000 ms and 100 ms). pgraft warns at startup if it is
-  less than five times.
-- Both settings, and `pgraft.snapshot_count`, can be changed with a
-  reload without error, but they are **read only when the worker
-  starts**. A change takes effect after a restart; the worker logs a
-  warning when a reload changes one of them.
+- Raft ticks every `pgraft.tick_interval` (default **100 ms**), in its
+  own goroutine inside the server process.
+- `pgraft.election_timeout` and `pgraft.heartbeat_interval` must each be
+  a **multiple of the tick interval**, and the election timeout must be
+  at least **ten times** the heartbeat interval (the defaults are
+  1000 ms and 100 ms). Raft does not start with settings that break
+  either rule.
+- The three timing settings and `pgraft.snapshot_count` **take effect on
+  a reload**. A combination that breaks a rule is refused with a
+  warning, and the values in force stay as they were.
+- A reload that changes the election timeout or the heartbeat interval
+  on the leader moves leadership to a follower first. If no follower can
+  take over, the cluster is without a leader for about one election
+  timeout. See
+  [Changing the Timing with a Reload](../user-guide/configuration.md#changing-the-timing-with-a-reload).
 - `pgraft.is_leader()` returns false on every node until a leader has
   been elected.
 - `pgraft.transfer_leadership()` runs only on the leader and moves
@@ -169,10 +172,13 @@ full snapshot.
 
 The background worker starts about 3 seconds after the server (about 8
 seconds on a standby, which first waits for hot standby to settle). If
-the worker exits with an error, PostgreSQL restarts it after 60 seconds,
-so a failed worker leaves the node out of the cluster for at least a
-minute plus that startup delay. Check the server log for `pgraft:`
-messages to find the cause.
+the worker exits with an error, PostgreSQL restarts it after
+`pgraft.worker_restart_delay` (default 5 seconds), so a failed worker
+leaves the node out of the cluster for that long plus the startup
+delay. A worker that fails every time, because of a setting that is
+wrong for example, is restarted and logs its error at that interval
+until the cause is removed. Check the server log for `pgraft:` messages
+to find the cause.
 
 ## Network and Security
 

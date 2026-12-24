@@ -36,6 +36,7 @@ typedef struct pgraft_go_config {
 	int		advertise_client_port;
 	int		election_timeout;
 	int		heartbeat_interval;
+	int		tick_interval;
 	int		snapshot_interval;
 	int		quota_backend_bytes;
 	int		max_request_bytes;
@@ -122,6 +123,8 @@ extern int pgraft_go_start_network_server(int port);
 extern int pgraft_go_trigger_heartbeat(void);
 extern int64_t pgraft_go_get_node_id(void);
 extern int pgraft_go_tick(void);  /* Worker-driven tick function */
+extern int pgraft_go_apply_settings(int tick_interval, int election_timeout,
+									int heartbeat_interval, int snapshot_count);
 extern void cleanup_pgraft(void);
 
 /* C-side Go library management functions */

@@ -68,7 +68,10 @@ void _PG_fini(void);
 
 PG_MODULE_MAGIC;
 
-/* Worker loop cadence: one Raft tick every 100ms (matches the Go tick math). */
+/*
+ * Worker loop cadence.  Raft's clock does not depend on it: ticks come from
+ * a goroutine of their own, every pgraft.tick_interval.
+ */
 #define PGRAFT_WORKER_NAP_MS 100
 
 /* Emit periodic worker diagnostics roughly once a minute. */
@@ -238,7 +241,8 @@ pgraft_register_worker(void)
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
 	/* Use ConsistentState instead of RecoveryFinished so worker starts on standbys too */
 	worker.bgw_start_time = BgWorkerStart_ConsistentState;
-	worker.bgw_restart_time = BGW_DEFAULT_RESTART_INTERVAL;
+	/* After a failure the node is out of the cluster until this has passed. */
+	worker.bgw_restart_time = pgraft_guc_worker_restart_delay;
 
 	/* Entry via library + symbol */
 	snprintf(worker.bgw_library_name, BGW_MAXLEN, "pgraft");          /* .so name */
@@ -804,18 +808,104 @@ pgraft_wait_event_leadership_transfer(void)
 }
 
 /*
- * Warn that a reload changed a setting that is read only when raft starts.
+ * The settings the running raft node was last given.  They can be changed
+ * with a reload, and differ from the GUC variables while a reload has asked
+ * for timing settings that do not go together.
+ */
+static int	raft_tick_interval;
+static int	raft_election_timeout;
+static int	raft_heartbeat_interval;
+static int	raft_snapshot_count;
+
+/*
+ * Remember the settings raft was started with.
  */
 static void
-pgraft_warn_restart_setting(const char *name, int old_value, int new_value)
+pgraft_worker_remember_settings(void)
 {
-	if (old_value == new_value)
+	raft_tick_interval = pgraft_guc_tick_interval;
+	raft_election_timeout = pgraft_guc_election_timeout;
+	raft_heartbeat_interval = pgraft_guc_heartbeat_interval;
+	raft_snapshot_count = pgraft_guc_snapshot_count;
+}
+
+/*
+ * Say that a reload changed a setting of the running raft node.
+ */
+static void
+pgraft_log_applied_setting(const char *name, int *in_force, int new_value)
+{
+	if (*in_force == new_value)
 		return;
 
-	ereport(WARNING,
-			(errmsg("pgraft: \"%s\" was changed from %d to %d, but the change takes effect only after a restart",
-					name, old_value, new_value),
-			 errhint("Restart the server to apply the new value.")));
+	ereport(LOG,
+			(errmsg("pgraft: \"%s\" changed from %d to %d",
+					name, *in_force, new_value)));
+	*in_force = new_value;
+}
+
+/*
+ * After a reload, give the running raft node the settings that changed.
+ *
+ * The timing settings are checked together first.  If they do not go
+ * together none of them is changed, and raft carries on with the values it
+ * has; the next reload is checked afresh.
+ */
+static void
+pgraft_worker_apply_settings(void)
+{
+	int			tick_interval = pgraft_guc_tick_interval;
+	int			election_timeout = pgraft_guc_election_timeout;
+	int			heartbeat_interval = pgraft_guc_heartbeat_interval;
+	int			snapshot_count = pgraft_guc_snapshot_count;
+	bool		timing_changed;
+	char	   *reason;
+
+	timing_changed = tick_interval != raft_tick_interval ||
+		election_timeout != raft_election_timeout ||
+		heartbeat_interval != raft_heartbeat_interval;
+
+	if (timing_changed)
+	{
+		reason = pgraft_check_timing(tick_interval, election_timeout,
+									 heartbeat_interval);
+		if (reason != NULL)
+		{
+			ereport(WARNING,
+					(errmsg("pgraft: the new timing settings were not applied"),
+					 errdetail("%s", reason),
+					 errhint("\"pgraft.election_timeout\" = %d, \"pgraft.heartbeat_interval\" = %d and \"pgraft.tick_interval\" = %d remain in force. Correct the settings and reload again.",
+							 raft_election_timeout, raft_heartbeat_interval,
+							 raft_tick_interval)));
+			pfree(reason);
+
+			tick_interval = raft_tick_interval;
+			election_timeout = raft_election_timeout;
+			heartbeat_interval = raft_heartbeat_interval;
+			timing_changed = false;
+		}
+	}
+
+	if (!timing_changed && snapshot_count == raft_snapshot_count)
+		return;
+
+	if (pgraft_go_apply_settings(tick_interval, election_timeout,
+								 heartbeat_interval, snapshot_count) != 0)
+	{
+		ereport(WARNING,
+				(errmsg("pgraft: the changed settings could not be applied to the running raft node"),
+				 errhint("Reload again once raft is running.")));
+		return;
+	}
+
+	pgraft_log_applied_setting("pgraft.tick_interval",
+							   &raft_tick_interval, tick_interval);
+	pgraft_log_applied_setting("pgraft.election_timeout",
+							   &raft_election_timeout, election_timeout);
+	pgraft_log_applied_setting("pgraft.heartbeat_interval",
+							   &raft_heartbeat_interval, heartbeat_interval);
+	pgraft_log_applied_setting("pgraft.snapshot_count",
+							   &raft_snapshot_count, snapshot_count);
 }
 
 /*
@@ -949,6 +1039,7 @@ pgraft_main(Datum main_arg)
 		return;
 	}
 	elog(LOG, "pgraft: background worker raft initialization successful");
+	pgraft_worker_remember_settings();
 	
 	/* Start the Go Raft goroutines */
 	elog(LOG, "pgraft: background worker starting Go Raft goroutines");
@@ -994,26 +1085,9 @@ pgraft_main(Datum main_arg)
 
 		if (ConfigReloadPending)
 		{
-			int			old_election_timeout = pgraft_guc_election_timeout;
-			int			old_heartbeat_interval = pgraft_guc_heartbeat_interval;
-			int			old_snapshot_count = pgraft_guc_snapshot_count;
-
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
-
-			/*
-			 * These are read only when raft starts.  A reload accepts a new
-			 * value without complaint, so say that it is not in effect yet.
-			 */
-			pgraft_warn_restart_setting("pgraft.election_timeout",
-										old_election_timeout,
-										pgraft_guc_election_timeout);
-			pgraft_warn_restart_setting("pgraft.heartbeat_interval",
-										old_heartbeat_interval,
-										pgraft_guc_heartbeat_interval);
-			pgraft_warn_restart_setting("pgraft.snapshot_count",
-										old_snapshot_count,
-										pgraft_guc_snapshot_count);
+			pgraft_worker_apply_settings();
 		}
 
 		if (pgraft_go_is_loaded())

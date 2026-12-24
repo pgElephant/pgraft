@@ -74,7 +74,7 @@ SELECT * FROM pgraft.get_nodes();
 ```
 PostgreSQL background worker (C)
     ↓ loads the Go raft library and starts raft from postgresql.conf
-Tick goroutine: raftNode.Tick() every 100 ms [etcd-io/raft]
+Tick goroutine: raftNode.Tick() every pgraft.tick_interval [etcd-io/raft]
     ↓
 Ready() messages
     ↓
@@ -108,7 +108,7 @@ The initial members come from `pgraft.initial_cluster` on every node. When you l
 
 ## Performance
 
-- **Tick Interval**: 100ms
+- **Tick Interval**: 100ms (default, configurable)
 - **Election Timeout**: 1000ms (default, configurable)
 - **Heartbeat**: 100ms (default, configurable)
 - **Memory**: ~50MB per node

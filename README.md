@@ -328,7 +328,7 @@ See the [cluster script guide](https://pgelephant.github.io/pgraft/user-guide/pg
 
 | Metric | Typical value | Notes |
 |---|---|---|
-| Tick interval | 100 ms | Raft tick; timing settings are rounded down to whole ticks |
+| Tick interval | 100 ms | Raft tick, `pgraft.tick_interval`; the timing settings are multiples of it |
 | Election timeout | 1000 ms | Configurable (500 – 3000 ms recommended) |
 | Heartbeat interval | 100 ms | Configurable (100 – 500 ms recommended) |
 | Failover time | 1 – 3 s | Election timeout plus detection |

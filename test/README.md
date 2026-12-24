@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go timing_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -35,8 +35,11 @@ leadership transfer (which targets are refused, which follower is
 picked, and how the outcome is recognised), the rewrite of the log
 that `pgraft.force_new_cluster` asks for, the counters behind
 `pgraft.stats`, the filtering of messages by `pgraft.log_level`, the
-log tail that `pgraft.max_log_entries` keeps behind a snapshot, and TLS
-for the peer transport: mutual certificate authentication, refusal of a peer
+log tail that `pgraft.max_log_entries` keeps behind a snapshot, the
+checks on the timing settings and the replacement of a running raft
+node by one with a new election timeout (which keeps its term, log and
+membership and waits the new timeout before it starts an election),
+and TLS for the peer transport: mutual certificate authentication, refusal of a peer
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.
 
@@ -122,6 +125,12 @@ the learner checks, and checks:
   whose lists differ only in order form one cluster with IDs taken from
   their names, which `transfer_leadership`, `add_learner`,
   `promote_learner` and `remove_node` accept
+- timing settings on a reload: a combination that breaks the ten-times
+  rule is refused and changes nothing, a new election timeout and
+  heartbeat interval take effect on all three nodes without a restart
+  with the leader handing over first, the next failover takes as long as
+  the new election timeout says, and a background worker that is
+  terminated is restarted after `pgraft.worker_restart_delay`
 
 It needs no running server, and the `openssl` command for the TLS
 certificates. The comment at the top of the script lists

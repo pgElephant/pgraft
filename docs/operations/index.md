@@ -318,7 +318,8 @@ The recovery is refused, and the worker does not start raft, when:
   member, whether from the stored membership or from
   `pgraft.initial_cluster`. The check does not ask what is listening:
   free the address, or turn the setting off. PostgreSQL restarts the
-  worker after 60 seconds, which repeats the check.
+  worker after `pgraft.worker_restart_delay` (default 5 seconds), which
+  repeats the check.
 - the node has no raft state, or its own log does not list it as a
   voting member.
 

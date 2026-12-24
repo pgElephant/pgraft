@@ -93,10 +93,10 @@ pgraft.heartbeat_interval = 100  # 100ms
 pgraft.heartbeat_interval = 200  # 200ms (less overhead)
 ```
 
-Raft counts time in 100 ms ticks, and both values are rounded down to
-whole ticks, so use multiples of 100; a heartbeat interval below 100 ms
-is treated as 100 ms. Both settings are read only when the server
-starts.
+Raft counts time in ticks of `pgraft.tick_interval`, 100 ms by default,
+and both values must be multiples of it. Lower the tick interval to use
+a heartbeat interval below 100 ms. Both settings take effect on a
+reload; pgraft refuses values that break these rules.
 
 ### Snapshot Configuration
 

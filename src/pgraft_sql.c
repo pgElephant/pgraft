@@ -184,6 +184,7 @@ pgraft_init_from_gucs(void)
 	
 	config.election_timeout = pgraft_guc_election_timeout;
 	config.heartbeat_interval = pgraft_guc_heartbeat_interval;
+	config.tick_interval = pgraft_guc_tick_interval;
 	config.snapshot_interval = pgraft_guc_snapshot_count;
 	config.quota_backend_bytes = pgraft_guc_quota_backend_bytes;
 	config.max_request_bytes = pgraft_guc_max_request_bytes;

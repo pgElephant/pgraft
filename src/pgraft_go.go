@@ -80,6 +80,7 @@ typedef struct pgraft_go_config {
 	int		advertise_client_port;
 	int		election_timeout;
 	int		heartbeat_interval;
+	int		tick_interval;
 	int		snapshot_interval;
 	int		quota_backend_bytes;
 	int		max_request_bytes;
@@ -180,9 +181,9 @@ type StorageState struct {
 // is also as much as one protobuf message can hold.
 const maxRaftMessageBytes = math.MaxInt32
 
-// tickInterval is how often tickLoop calls Tick().  The election timeout and
-// heartbeat interval are converted to ticks with it.
-const tickInterval = 100 * time.Millisecond
+// defaultTickIntervalMs is the raft tick interval used when the caller gives
+// none.  The interval in force is in raftTimingInForce.
+const defaultTickIntervalMs = 100
 
 // Deadlines for peer I/O.  A write with no deadline blocks the single Ready
 // consumer indefinitely when a peer is partitioned but its socket never
@@ -224,8 +225,19 @@ var (
 var (
 	peerLastHeard      = make(map[uint64]time.Time)
 	peerLastHeardMutex sync.RWMutex
-	peerActivityWindow time.Duration
+	peerActivityWindow time.Duration // follows the election timeout; see activityWindow
 )
+
+// activityWindow returns peerActivityWindow.  A reload that changes the
+// election timeout changes it while other goroutines read it.
+func activityWindow() time.Duration {
+	return time.Duration(atomic.LoadInt64((*int64)(&peerActivityWindow)))
+}
+
+// setActivityWindow sets peerActivityWindow.
+func setActivityWindow(d time.Duration) {
+	atomic.StoreInt64((*int64)(&peerActivityWindow), int64(d))
+}
 
 // notePeerHeard records that a raft message from the peer has just arrived.
 func notePeerHeard(id uint64) {
@@ -241,7 +253,7 @@ func peerHeardRecently(id uint64, now time.Time) bool {
 	peerLastHeardMutex.RLock()
 	last, ok := peerLastHeard[id]
 	peerLastHeardMutex.RUnlock()
-	return ok && now.Sub(last) <= peerActivityWindow
+	return ok && now.Sub(last) <= activityWindow()
 }
 
 // Levels of pgraft.log_level, in increasing severity.  They match the
@@ -1231,7 +1243,7 @@ func pgraft_go_start() C.int {
 	runGoroutine(func() { connectionMonitor() })
 
 	atomic.StoreInt32(&running, 1)
-	logInfo("raft started: Ready processing and ticking every %v", tickInterval)
+	logInfo("raft started: Ready processing and ticking every %v", currentRaftTiming().tick)
 
 	return 0
 }
@@ -1528,6 +1540,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	nodeName := C.GoString(config.name)
 	electionTimeout := int(config.election_timeout)
 	heartbeatInterval := int(config.heartbeat_interval)
+	tickIntervalMs := int(config.tick_interval)
 	snapshotInterval := int(config.snapshot_interval)
 	memberCount := int(config.cluster_member_count)
 
@@ -1574,11 +1587,11 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	// It was previously read from the config and then never used, so the log
 	// was never compacted at all.
 	if snapshotInterval > 0 {
-		snapshotThreshold = uint64(snapshotInterval)
+		atomic.StoreUint64(&snapshotThreshold, uint64(snapshotInterval))
 	} else {
-		snapshotThreshold = defaultSnapshotThreshold
+		atomic.StoreUint64(&snapshotThreshold, defaultSnapshotThreshold)
 		logWarning("pgraft.snapshot_count not set, using default snapshot interval of %d entries",
-			snapshotThreshold)
+			defaultSnapshotThreshold)
 	}
 
 	// Peers authenticate each other with a key derived from the cluster
@@ -1637,37 +1650,19 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 
 	// NOTE: Storage creation moved after Raft ID determination
 
-	// Calculate ticks from millisecond values (etcd-style); tickLoop ticks
-	// once every tickInterval.
-	tickIntervalMs := int(tickInterval / time.Millisecond)
-	electionTick := electionTimeout / tickIntervalMs
-	heartbeatTick := heartbeatInterval / tickIntervalMs
-
-	// Ensure minimum values
-	if electionTick < 1 {
-		electionTick = 10
-		logInfo("WARNING - election_timeout too small, using minimum 10 ticks (1000ms)")
+	// raft counts time in ticks.  The timeouts must be whole numbers of
+	// ticks, and raft panics on a combination it does not accept, so check
+	// them here, where the error can name the settings.
+	if tickIntervalMs <= 0 {
+		tickIntervalMs = defaultTickIntervalMs
 	}
-	if heartbeatTick < 1 {
-		heartbeatTick = 1
-		logInfo("WARNING - heartbeat_interval too small, using minimum 1 tick (100ms)")
-	}
-
-	// raft panics on a configuration it does not accept.  Check what we can
-	// up front so the operator gets an error that names the setting.
-	if electionTick <= heartbeatTick {
-		logError("pgraft.heartbeat_interval (%d ms, %d ticks) must be less than "+
-			"pgraft.election_timeout (%d ms, %d ticks); raft cannot start",
-			heartbeatInterval, heartbeatTick, electionTimeout, electionTick)
+	timing, err := checkRaftTiming(tickIntervalMs, electionTimeout, heartbeatInterval)
+	if err != nil {
+		logError("cannot start raft: %v", err)
 		return -1
 	}
-
-	logInfo("raft timing: electiontick=%d, heartbeatTick=%d (tick interval=%dms)",
-		electionTick, heartbeatTick, tickIntervalMs)
-
-	// NOTE: raftConfig will be fully initialized after we determine the Raft ID
-	// For now, just set the timing parameters
-	logInfo("raft timing prepared: electionTick=%d, heartbeatTick=%d (tick interval=%dms)",
+	electionTick, heartbeatTick := timing.electionTick, timing.heartbeatTick
+	logInfo("raft timing: electionTick=%d, heartbeatTick=%d (tick interval=%dms)",
 		electionTick, heartbeatTick, tickIntervalMs)
 
 	messageChan = make(chan raftpb.Message, 4096)
@@ -1890,7 +1885,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		// as leader instead of doing so indefinitely.
 		CheckQuorum: true,
 	}
-	peerActivityWindow = time.Duration(electionTick*tickIntervalMs) * time.Millisecond
+	setRaftTimingInForce(timing)
 	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
 
 	// The node stopped after storing a snapshot but before applying it, so
@@ -1925,7 +1920,9 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		logError("cannot start raft node %d: %v", thisNodeRaftID, err)
 		return -1
 	}
-	raftNode = node
+	bootstrapPending = len(peers) > 0
+	raftHandle = &nodeHandle{n: node}
+	raftNode = raftHandle
 	switch {
 	case isRestart:
 		logInfo("node %d ('%s') restarted from persistent state (term=%d, commit=%d)",
@@ -2443,7 +2440,7 @@ func pgraft_go_transfer_leadership(nodeID C.int) (rc C.int) {
 
 	// raft abandons a transfer after one election timeout; allow as long
 	// again for the new leader to be heard from.
-	limit := 2*peerActivityWindow + proposeTimeout
+	limit := 2*activityWindow() + proposeTimeout
 	leader, err := transferLeadership(node, uint64(nodeID), limit)
 	if err != nil {
 		logError("cannot transfer leadership: %v", err)
@@ -2655,16 +2652,470 @@ func pgraft_go_tick() C.int {
 	return 0
 }
 
-// tickLoop drives raft's logical clock, one Tick() every tickInterval.
+// raftTiming is raft's clock: how long a tick lasts, and the election timeout
+// and heartbeat interval counted in ticks.
+type raftTiming struct {
+	tick          time.Duration
+	electionTick  int
+	heartbeatTick int
+}
+
+func (t raftTiming) electionTimeout() time.Duration {
+	return time.Duration(t.electionTick) * t.tick
+}
+
+func (t raftTiming) heartbeatInterval() time.Duration {
+	return time.Duration(t.heartbeatTick) * t.tick
+}
+
+// minElectionMultiple is how many heartbeat intervals the election timeout
+// must span at least.  With fewer, a few delayed heartbeats are enough for a
+// follower to start an election against a healthy leader.
+const minElectionMultiple = 10
+
+// checkRaftTiming converts the timing settings, all in milliseconds, to
+// ticks.  The timeouts must be whole numbers of ticks, since raft counts
+// nothing finer, and the election timeout must be at least
+// minElectionMultiple heartbeat intervals.
+func checkRaftTiming(tickMs, electionMs, heartbeatMs int) (raftTiming, error) {
+	if tickMs <= 0 {
+		return raftTiming{}, fmt.Errorf("pgraft.tick_interval (%d ms) must be positive", tickMs)
+	}
+	if heartbeatMs <= 0 || heartbeatMs%tickMs != 0 {
+		return raftTiming{}, fmt.Errorf("pgraft.heartbeat_interval (%d ms) must be a multiple of "+
+			"pgraft.tick_interval (%d ms)", heartbeatMs, tickMs)
+	}
+	if electionMs <= 0 || electionMs%tickMs != 0 {
+		return raftTiming{}, fmt.Errorf("pgraft.election_timeout (%d ms) must be a multiple of "+
+			"pgraft.tick_interval (%d ms)", electionMs, tickMs)
+	}
+	if electionMs/minElectionMultiple < heartbeatMs {
+		return raftTiming{}, fmt.Errorf("pgraft.election_timeout (%d ms) must be at least %d times "+
+			"pgraft.heartbeat_interval (%d ms)", electionMs, minElectionMultiple, heartbeatMs)
+	}
+	return raftTiming{
+		tick:          time.Duration(tickMs) * time.Millisecond,
+		electionTick:  electionMs / tickMs,
+		heartbeatTick: heartbeatMs / tickMs,
+	}, nil
+}
+
+// The timing in force, and the timing a reload has asked for.  A change is
+// requested from the worker's thread and carried out by the Ready loop, which
+// is the only goroutine that may replace raft's node.
+var (
+	raftTimingMu      sync.Mutex
+	raftTimingInForce raftTiming
+	raftTimingWanted  raftTiming
+	raftTimingPending atomic.Bool              // raftTimingWanted is to be applied
+	raftTickNanos     atomic.Int64             // the tick in force, for tickLoop
+	retimeWake        = make(chan struct{}, 1) // wakes the Ready loop for a change
+)
+
+func currentRaftTiming() raftTiming {
+	raftTimingMu.Lock()
+	defer raftTimingMu.Unlock()
+	return raftTimingInForce
+}
+
+// setRaftTimingInForce records the timing raft now runs with.  The window in
+// which a peer counts as heard from follows the election timeout, and
+// tickLoop picks the tick up at its next tick.
+func setRaftTimingInForce(t raftTiming) {
+	raftTimingMu.Lock()
+	raftTimingInForce = t
+	raftTimingMu.Unlock()
+
+	setActivityWindow(t.electionTimeout())
+	raftTickNanos.Store(int64(t.tick))
+}
+
+// requestRaftTiming asks the Ready loop to change to the given timing.  A
+// request not yet carried out is replaced.
+func requestRaftTiming(t raftTiming) {
+	raftTimingMu.Lock()
+	raftTimingWanted = t
+	raftTimingPending.Store(true)
+	raftTimingMu.Unlock()
+
+	select {
+	case retimeWake <- struct{}{}:
+	default:
+	}
+}
+
+// settleRaftTiming ends the request for t, unless a newer one has replaced
+// it meanwhile.  It returns whether no request is left.
+func settleRaftTiming(t raftTiming) bool {
+	raftTimingMu.Lock()
+	defer raftTimingMu.Unlock()
+
+	if raftTimingWanted == t {
+		raftTimingPending.Store(false)
+	}
+	return !raftTimingPending.Load()
+}
+
+// Results of pgraft_go_apply_settings.
+const (
+	settingsApplied    = 0
+	settingsNotRunning = -1 // raft is not running
+	settingsRejected   = -2 // the timing settings do not go together
+)
+
+// pgraft_go_apply_settings puts the settings that can change on a reload
+// into effect: the snapshot count at once, the timing as soon as the Ready
+// loop has replaced raft's node (see retimer).  A combination of timing
+// settings that checkRaftTiming refuses changes nothing.
 //
-// electionTick and heartbeatTick are computed from the configured timeouts on
-// the assumption that a tick happens every tickInterval.  Ticking from the
+//export pgraft_go_apply_settings
+func pgraft_go_apply_settings(tickMs, electionMs, heartbeatMs, snapshotCount C.int) (rc C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			logError("panic in pgraft_go_apply_settings: %v", r)
+			rc = settingsNotRunning
+		}
+	}()
+
+	if _, ok := liveNode(); !ok {
+		return settingsNotRunning
+	}
+
+	timing, err := checkRaftTiming(int(tickMs), int(electionMs), int(heartbeatMs))
+	if err != nil {
+		logError("timing settings not applied: %v", err)
+		return settingsRejected
+	}
+
+	if snapshotCount > 0 {
+		if old := atomic.SwapUint64(&snapshotThreshold, uint64(snapshotCount)); old != uint64(snapshotCount) {
+			logInfo("snapshot count changed from %d to %d entries", old, uint64(snapshotCount))
+		}
+	}
+
+	if timing != currentRaftTiming() || raftTimingPending.Load() {
+		requestRaftTiming(timing)
+	}
+	return settingsApplied
+}
+
+// campaignTransferContext is the Context raft puts in the vote requests of
+// a node that was told to take over by the leader.
+const campaignTransferContext = "CampaignTransfer"
+
+// nodeHandle is the raft.Node everything else uses.  It forwards to the
+// node currently running, which the Ready loop replaces when the election
+// timeout or heartbeat interval changes: raft takes both when a node is
+// created and offers no way to change them afterwards.
+//
+// Ready, Advance and ApplyConfChange are called only by the Ready loop, which
+// is also the only goroutine that replaces the node, so they always reach the
+// node they are meant for.
+type nodeHandle struct {
+	mu        sync.RWMutex
+	n         raft.Node
+	holdVotes time.Time // no vote is granted before this time
+}
+
+var _ raft.Node = (*nodeHandle)(nil)
+
+// raftHandle is what raftNode holds once raft has been initialized.
+var raftHandle *nodeHandle
+
+func (h *nodeHandle) current() raft.Node {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.n
+}
+
+// replace puts n in the place of the running node and returns the old one,
+// which the caller stops.  Until hold no vote request is passed on to n.
+func (h *nodeHandle) replace(n raft.Node, hold time.Time) raft.Node {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	old := h.n
+	h.n = n
+	h.holdVotes = hold
+	return old
+}
+
+// retry calls f with the running node, again if that node was replaced
+// while f waited on it: the caller's request is for whichever node runs.
+func (h *nodeHandle) retry(f func(raft.Node) error) error {
+	for {
+		n := h.current()
+		err := f(n)
+		if err != raft.ErrStopped || h.current() == n {
+			return err
+		}
+	}
+}
+
+// holdsVote says whether a message is a vote request that must not reach the
+// node yet.  A follower with a leader does not vote for another node until an
+// election timeout has passed without hearing from that leader.  A node that
+// has just been replaced has forgotten its leader, so the handle keeps the
+// promise for it.  A request made on the leader's instruction is exempt, as
+// it is in raft.
+func (h *nodeHandle) holdsVote(m raftpb.Message, now time.Time) bool {
+	if m.Type != raftpb.MsgVote && m.Type != raftpb.MsgPreVote {
+		return false
+	}
+	if string(m.Context) == campaignTransferContext {
+		return false
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return now.Before(h.holdVotes)
+}
+
+func (h *nodeHandle) Tick() { h.current().Tick() }
+
+func (h *nodeHandle) Campaign(ctx context.Context) error {
+	return h.retry(func(n raft.Node) error { return n.Campaign(ctx) })
+}
+
+func (h *nodeHandle) Propose(ctx context.Context, data []byte) error {
+	return h.retry(func(n raft.Node) error { return n.Propose(ctx, data) })
+}
+
+func (h *nodeHandle) ProposeConfChange(ctx context.Context, cc raftpb.ConfChangeI) error {
+	return h.retry(func(n raft.Node) error { return n.ProposeConfChange(ctx, cc) })
+}
+
+func (h *nodeHandle) Step(ctx context.Context, m raftpb.Message) error {
+	if h.holdsVote(m, time.Now()) {
+		return nil
+	}
+	return h.retry(func(n raft.Node) error { return n.Step(ctx, m) })
+}
+
+func (h *nodeHandle) Ready() <-chan raft.Ready { return h.current().Ready() }
+
+func (h *nodeHandle) Advance() { h.current().Advance() }
+
+func (h *nodeHandle) ApplyConfChange(cc raftpb.ConfChangeI) *raftpb.ConfState {
+	return h.current().ApplyConfChange(cc)
+}
+
+func (h *nodeHandle) TransferLeadership(ctx context.Context, lead, transferee uint64) {
+	h.current().TransferLeadership(ctx, lead, transferee)
+}
+
+func (h *nodeHandle) ForgetLeader(ctx context.Context) error {
+	return h.retry(func(n raft.Node) error { return n.ForgetLeader(ctx) })
+}
+
+func (h *nodeHandle) ReadIndex(ctx context.Context, rctx []byte) error {
+	return h.retry(func(n raft.Node) error { return n.ReadIndex(ctx, rctx) })
+}
+
+// Status asks again if the node was replaced meanwhile: a stopped node
+// answers with an empty Status.
+func (h *nodeHandle) Status() raft.Status {
+	for {
+		n := h.current()
+		st := n.Status()
+		if h.current() == n {
+			return st
+		}
+	}
+}
+
+func (h *nodeHandle) ReportUnreachable(id uint64) { h.current().ReportUnreachable(id) }
+
+func (h *nodeHandle) ReportSnapshot(id uint64, status raft.SnapshotStatus) {
+	h.current().ReportSnapshot(id, status)
+}
+
+func (h *nodeHandle) Stop() { h.current().Stop() }
+
+// restartStorage is the storage a replacement node starts from.  Storage
+// knows the membership only as of its last snapshot, and raft does not hand
+// out again the configuration changes below Applied, so the membership as of
+// the applied index is supplied here.
+type restartStorage struct {
+	*PersistentStorage
+	conf raftpb.ConfState
+}
+
+func (s *restartStorage) InitialState() (raftpb.HardState, raftpb.ConfState, error) {
+	hs, _, err := s.PersistentStorage.InitialState()
+	return hs, s.conf, err
+}
+
+// newTimedNode creates a raft node with the given timing from the state in
+// storage.  conf is the membership and applied the index of the last entry
+// handed to the state machine, both as the node being replaced left them.
+// The term, the vote and the log come from storage, so the new node can
+// neither vote twice in a term nor lose an entry it acknowledged.
+func newTimedNode(base *raft.Config, storage *PersistentStorage, conf raftpb.ConfState,
+	applied uint64, t raftTiming) (raft.Node, error) {
+	cfg := *base
+	cfg.ElectionTick = t.electionTick
+	cfg.HeartbeatTick = t.heartbeatTick
+	cfg.Applied = applied
+	cfg.Storage = &restartStorage{PersistentStorage: storage, conf: conf}
+
+	return startRaftNode(&cfg, true, nil)
+}
+
+// soleVoter says whether id is the only voting member.
+func soleVoter(cs raftpb.ConfState, id uint64) bool {
+	return len(cs.Voters) == 1 && cs.Voters[0] == id && len(cs.VotersOutgoing) == 0
+}
+
+// bootstrapPending is set from the creation of a node that bootstraps a new
+// cluster until its first Ready has been processed.  Until then the
+// bootstrap exists only inside that node, and replacing the node would lose
+// it.  Used by initialization and then only by the Ready loop.
+var bootstrapPending bool
+
+// replaceRaftNode replaces the running node by one with timing t.  Only the
+// Ready loop calls it, between two Readys, when everything the old node has
+// handed out is durable, sent and applied.
+//
+// What the old node held only in memory is lost, as in a restart of the
+// process: a proposal not yet in a Ready, which its caller sees time out,
+// and the knowledge of who leads.  A leader comes back as a follower, which
+// is why the retimer hands leadership over first.
+func replaceRaftNode(t raftTiming) error {
+	// Take what the old node has ready, so as little as possible is lost.
+	for more := true; more; {
+		select {
+		case rd := <-raftNode.Ready():
+			processReady(rd)
+		default:
+			more = false
+		}
+	}
+	if stopping() {
+		return errStopped
+	}
+
+	old := currentRaftTiming()
+	lead := raftNode.Status().Lead
+	conf := getConfState()
+
+	node, err := newTimedNode(raftConfig, raftStorage, conf, atomic.LoadUint64(&appliedIndex), t)
+	if err != nil {
+		return err
+	}
+
+	// If the old node had a leader, it had promised not to vote for another
+	// node for an election timeout, by the old timing.
+	var hold time.Time
+	if lead != raft.None {
+		hold = time.Now().Add(old.electionTimeout())
+	}
+	raftHandle.replace(node, hold).Stop()
+
+	raftConfig.ElectionTick = t.electionTick
+	raftConfig.HeartbeatTick = t.heartbeatTick
+	setRaftTimingInForce(t)
+	readyStats.restarted()
+
+	// The new node knows no leader until it hears from one.
+	clusterStateMu.Lock()
+	clusterState.LeaderID = 0
+	clusterState.State = raft.StateFollower.String()
+	clusterStateMu.Unlock()
+
+	// Alone, it has nobody to wait for.
+	if soleVoter(conf, raftConfig.ID) {
+		node.Campaign(raftCtx)
+	}
+	return nil
+}
+
+// retimePollInterval is how often the Ready loop looks whether a leader has
+// handed over before its node is replaced.
+const retimePollInterval = 20 * time.Millisecond
+
+// retimer is the Ready loop's progress on a requested change of timing.
+//
+// A change of the tick alone needs no new node.  Otherwise the node is
+// replaced, and a leader first hands leadership to the most up to date
+// follower it can reach, so that the cluster is not left waiting an election
+// timeout for a leader that has gone.  If nobody can take over, or the
+// transfer does not complete, the node is replaced anyway and the others
+// elect a leader in the usual way.
+type retimer struct {
+	target       raftTiming
+	started      bool
+	handoffTried bool
+	deadline     time.Time // a leader waits no longer than this to hand over
+}
+
+// step carries the request forward.  It returns false if it has to be called
+// again shortly.
+func (rt *retimer) step(now time.Time) bool {
+	raftTimingMu.Lock()
+	want := raftTimingWanted
+	cur := raftTimingInForce
+	raftTimingMu.Unlock()
+
+	if want == cur {
+		rt.started = false
+		return settleRaftTiming(want)
+	}
+	if bootstrapPending {
+		return false
+	}
+
+	if want.electionTick == cur.electionTick && want.heartbeatTick == cur.heartbeatTick {
+		setRaftTimingInForce(want)
+		logInfo("raft tick interval changed from %v to %v (election timeout %v, heartbeat interval %v)",
+			cur.tick, want.tick, want.electionTimeout(), want.heartbeatInterval())
+		rt.started = false
+		return settleRaftTiming(want)
+	}
+
+	if !rt.started || rt.target != want {
+		*rt = retimer{target: want, started: true, deadline: now.Add(2 * cur.electionTimeout())}
+	}
+
+	st := raftNode.Status()
+	if st.RaftState == raft.StateLeader && now.Before(rt.deadline) {
+		if st.LeadTransferee != raft.None {
+			return false
+		}
+		if !rt.handoffTried {
+			rt.handoffTried = true
+			heard := func(id uint64) bool { return peerHeardRecently(id, now) }
+			if target, err := pickTransferTarget(st, heard); err == nil {
+				logInfo("handing leadership to node %d before changing the raft timing", target)
+				raftNode.TransferLeadership(raftCtx, st.ID, target)
+				return false
+			}
+		}
+	}
+
+	if err := replaceRaftNode(want); err != nil {
+		logError("raft timing not changed, election timeout %v and heartbeat interval %v "+
+			"remain in force: %v", cur.electionTimeout(), cur.heartbeatInterval(), err)
+	} else {
+		logInfo("raft timing changed: election timeout %v (was %v), heartbeat interval %v (was %v), "+
+			"tick interval %v (was %v)", want.electionTimeout(), cur.electionTimeout(),
+			want.heartbeatInterval(), cur.heartbeatInterval(), want.tick, cur.tick)
+	}
+	rt.started = false
+	return settleRaftTiming(want)
+}
+
+// tickLoop drives raft's logical clock, one Tick() every tick interval.
+//
+// The election timeout and heartbeat interval are counted in ticks on the
+// assumption that a tick happens every tick interval.  Ticking from the
 // background worker's loop broke that assumption whenever the worker was busy
 // (a command, a startup delay): a leader that stops ticking stops sending
 // heartbeats and loses its leadership.  A goroutine of its own keeps ticking
 // whatever the worker is doing.
 func tickLoop(node raft.Node, ctx context.Context, stop <-chan struct{}) {
-	ticker := time.NewTicker(tickInterval)
+	interval := time.Duration(raftTickNanos.Load())
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	first := true
@@ -2675,6 +3126,11 @@ func tickLoop(node raft.Node, ctx context.Context, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-ticker.C:
+			// A reload may have changed the tick.
+			if d := time.Duration(raftTickNanos.Load()); d != interval && d > 0 {
+				interval = d
+				ticker.Reset(d)
+			}
 			node.Tick()
 
 			// A single-member cluster has nobody to wait for, so campaign
@@ -2703,6 +3159,9 @@ func raftProcessingLoop() {
 
 	logInfo("Ready processing loop initialized (raftNode confirmed)")
 
+	var rt retimer
+	var poll <-chan time.Time
+
 	for {
 		select {
 		case <-raftCtx.Done():
@@ -2714,6 +3173,14 @@ func raftProcessingLoop() {
 		case rd := <-raftNode.Ready():
 			debugLog("DEBUG - Received Ready message from Raft node")
 			processReady(rd)
+		case <-retimeWake:
+		case <-poll:
+		}
+
+		// A change of timing is carried out here, between two Readys.
+		poll = nil
+		if raftTimingPending.Load() && !rt.step(time.Now()) {
+			poll = time.After(retimePollInterval)
 		}
 	}
 }
@@ -2866,6 +3333,7 @@ func processReady(rd raft.Ready) {
 
 	// 6. After all local processing, advance the Raft node.
 	raftNode.Advance()
+	bootstrapPending = false
 
 	// 7. Snapshot and compact once enough entries have accumulated.
 	//
@@ -4979,6 +5447,14 @@ func (o *readyObserver) start(hs raftpb.HardState) {
 	*o = readyObserver{campaignTerm: hs.Term}
 }
 
+// restarted tells the observer that raft's node was replaced by one that
+// starts as a follower.  The leader last seen is kept, so that hearing from
+// the same leader again does not count as a change of leader.
+func (o *readyObserver) restarted() {
+	o.state = raft.StateFollower
+	o.appended = nil
+}
+
 // observe counts what one Ready shows, for the node with the given ID.
 func (o *readyObserver) observe(rd raft.Ready, self uint64, now time.Time) {
 	if rd.SoftState != nil {
@@ -5074,7 +5550,7 @@ func collectPeerStats(status raft.Status, now time.Time) []peerStat {
 		peerLastHeardMutex.RUnlock()
 		if ok {
 			p.lastContactMs = max(now.Sub(last).Milliseconds(), 0)
-			p.active = now.Sub(last) <= peerActivityWindow
+			p.active = now.Sub(last) <= activityWindow()
 		}
 		peers = append(peers, p)
 	}
@@ -5158,7 +5634,8 @@ func pgraft_go_get_stats(out *C.pgraft_go_stats) (rc C.int) {
 
 // snapshotThreshold is how many applied entries may accumulate past the last
 // snapshot before we take a new one and compact the log behind it. Set from
-// pgraft.snapshot_count at init.
+// pgraft.snapshot_count at init and again when a reload changes it, so it is
+// read and written atomically.
 var snapshotThreshold uint64 = defaultSnapshotThreshold
 
 const defaultSnapshotThreshold = 10000
@@ -5261,14 +5738,15 @@ func maybeCompactLog() {
 func requestSnapshotIfDue() {
 	applied := atomic.LoadUint64(&appliedIndex)
 
-	if !snapshotDue(applied, snapshotLastIndex, snapshotThreshold, replayEnd) {
+	threshold := atomic.LoadUint64(&snapshotThreshold)
+	if !snapshotDue(applied, snapshotLastIndex, threshold, replayEnd) {
 		return
 	}
 
 	// One request at a time.  One the worker has not answered by the time
 	// another snapshotThreshold entries have been applied (it could not
 	// allocate the image, say) is given up on, and a new one made.
-	if snapshotRequestIndex != 0 && applied < snapshotRequestIndex+snapshotThreshold {
+	if snapshotRequestIndex != 0 && applied < snapshotRequestIndex+threshold {
 		return
 	}
 

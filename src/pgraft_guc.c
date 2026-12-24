@@ -35,6 +35,7 @@ char	   *pgraft_guc_listen_peer_urls = NULL;
 /* etcd-compatible consensus settings - exact same names and types */
 int			pgraft_guc_election_timeout = 1000;
 int			pgraft_guc_heartbeat_interval = 100;
+int			pgraft_guc_tick_interval = 100;
 int			pgraft_guc_snapshot_count = 10000;
 int			pgraft_guc_quota_backend_bytes = 2147483647; /* 2GB default (max int32) */
 int			pgraft_guc_max_request_bytes = 1572864; /* 1.5MB default */
@@ -56,6 +57,7 @@ bool		pgraft_guc_peer_client_cert_auth = false;
 
 /* PostgreSQL-specific settings (not in etcd) */
 char	   *pgraft_guc_go_library_path = "";
+int			pgraft_guc_worker_restart_delay = 5;
 int			pgraft_max_log_entries = 1000;
 int			pgraft_write_timeout = 10000;
 
@@ -275,6 +277,20 @@ pgraft_register_guc_variables(void)
 							NULL,
 							NULL);
 
+	DefineCustomIntVariable("pgraft.tick_interval",
+							"Length of a raft tick in milliseconds",
+							"Raft counts time in ticks. pgraft.election_timeout and "
+							"pgraft.heartbeat_interval must be multiples of it.",
+							&pgraft_guc_tick_interval,
+							100,
+							10,
+							1000,
+							PGC_SIGHUP,
+							GUC_UNIT_MS,
+							NULL,
+							NULL,
+							NULL);
+
 	DefineCustomIntVariable("pgraft.snapshot_count",
 							"Number of committed transactions to trigger a snapshot (same as etcd snapshot-count)",
 							"Number of committed entries before creating snapshot",
@@ -460,6 +476,20 @@ pgraft_register_guc_variables(void)
 							   NULL,
 							   NULL);
 
+	DefineCustomIntVariable("pgraft.worker_restart_delay",
+							"Seconds before the background worker is restarted after a failure",
+							"How long the postmaster waits before it starts the pgraft "
+							"background worker again after the worker has exited with an error.",
+							&pgraft_guc_worker_restart_delay,
+							5,
+							1,
+							3600,
+							PGC_POSTMASTER,
+							GUC_UNIT_S,
+							NULL,
+							NULL,
+							NULL);
+
 	DefineCustomIntVariable("pgraft.max_log_entries",
 							"Number of raft log entries kept behind a snapshot",
 							"When a snapshot is taken the log is compacted up to this many entries "
@@ -505,6 +535,39 @@ pgraft_peer_tls_configured(void)
 		(pgraft_guc_key_file && pgraft_guc_key_file[0] != '\0') ||
 		(pgraft_guc_peer_cert_file && pgraft_guc_peer_cert_file[0] != '\0') ||
 		(pgraft_guc_peer_key_file && pgraft_guc_peer_key_file[0] != '\0');
+}
+
+/*
+ * Check that the timing settings go together.  Raft counts time in ticks, so
+ * both timeouts must be whole numbers of ticks, and an election timeout of
+ * fewer than ten heartbeat intervals lets a few delayed heartbeats start an
+ * election against a healthy leader.
+ *
+ * Returns NULL if the settings are acceptable, and otherwise a palloc'd
+ * sentence saying which rule they break.  The Go layer applies the same
+ * rules (checkRaftTiming).
+ */
+char *
+pgraft_check_timing(int tick_interval, int election_timeout,
+					int heartbeat_interval)
+{
+	if (tick_interval <= 0)
+		return psprintf("\"pgraft.tick_interval\" (%d ms) must be positive.",
+						tick_interval);
+
+	if (heartbeat_interval <= 0 || heartbeat_interval % tick_interval != 0)
+		return psprintf("\"pgraft.heartbeat_interval\" (%d ms) must be a multiple of \"pgraft.tick_interval\" (%d ms).",
+						heartbeat_interval, tick_interval);
+
+	if (election_timeout <= 0 || election_timeout % tick_interval != 0)
+		return psprintf("\"pgraft.election_timeout\" (%d ms) must be a multiple of \"pgraft.tick_interval\" (%d ms).",
+						election_timeout, tick_interval);
+
+	if (election_timeout / 10 < heartbeat_interval)
+		return psprintf("\"pgraft.election_timeout\" (%d ms) must be at least ten times \"pgraft.heartbeat_interval\" (%d ms).",
+						election_timeout, heartbeat_interval);
+
+	return NULL;
 }
 
 /*
@@ -634,11 +697,17 @@ pgraft_validate_configuration(void)
 			 pgraft_guc_election_timeout);
 	}
 
-	/* Election timeout should be at least 5x heartbeat interval */
-	if (pgraft_guc_election_timeout < (pgraft_guc_heartbeat_interval * 5))
+	/* The timing settings must go together; a reload checks the same. */
 	{
-		elog(WARNING, "pgraft: election_timeout (%d ms) should be at least 5x heartbeat_interval (%d ms) for stability",
-			 pgraft_guc_election_timeout, pgraft_guc_heartbeat_interval);
+		char	   *reason = pgraft_check_timing(pgraft_guc_tick_interval,
+												 pgraft_guc_election_timeout,
+												 pgraft_guc_heartbeat_interval);
+
+		if (reason != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("pgraft: invalid timing settings"),
+					 errdetail("%s", reason)));
 	}
 
 	/* Validate performance settings */

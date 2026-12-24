@@ -230,9 +230,10 @@ Expected output should show:
 ### Raft Timing
 
 `pgraft.election_timeout` and `pgraft.heartbeat_interval` control how
-quickly a failed leader is replaced. Raft counts time in 100 ms ticks,
-so use multiples of 100, and keep the election timeout about ten times
-the heartbeat interval. Both are read only when the server starts.
+quickly a failed leader is replaced. Raft counts time in ticks of
+`pgraft.tick_interval` (100 ms by default), so both must be multiples
+of it, and the election timeout must be at least ten times the
+heartbeat interval. Both can be changed with a reload.
 
 **Low-latency network (the defaults):**
 

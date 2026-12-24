@@ -258,8 +258,9 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 - `pgraft.initial_cluster_token`: Shared token that peers use to authenticate each other
 
 ### 2. Raft Parameters
-- `pgraft.heartbeat_interval`: Heartbeat frequency (ms, in 100 ms ticks)
-- `pgraft.election_timeout`: Election timeout (ms, in 100 ms ticks)
+- `pgraft.heartbeat_interval`: Heartbeat frequency (ms, a multiple of the tick)
+- `pgraft.election_timeout`: Election timeout (ms, a multiple of the tick)
+- `pgraft.tick_interval`: Length of a raft tick (ms)
 - `pgraft.snapshot_count`: Applied entries between snapshots
 
 ### 3. Storage

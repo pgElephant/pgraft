@@ -69,6 +69,7 @@ extern char	   *pgraft_guc_listen_peer_urls;
 /* etcd-compatible consensus settings - exact same parameter names and types as etcd */
 extern int		pgraft_guc_election_timeout;
 extern int		pgraft_guc_heartbeat_interval;
+extern int		pgraft_guc_tick_interval;
 extern int		pgraft_guc_snapshot_count;
 extern int		pgraft_guc_quota_backend_bytes;
 extern int		pgraft_guc_max_request_bytes;
@@ -98,6 +99,7 @@ extern bool		pgraft_guc_peer_client_cert_auth;
 
 /* PostgreSQL-specific settings (not in etcd) */
 extern char	   *pgraft_guc_go_library_path;
+extern int		pgraft_guc_worker_restart_delay;
 extern int		pgraft_max_log_entries;
 extern int		pgraft_write_timeout;
 
@@ -106,6 +108,8 @@ void		pgraft_guc_init(void);
 void		pgraft_guc_shutdown(void);
 void		pgraft_register_guc_variables(void);
 void		pgraft_validate_configuration(void);
+char	   *pgraft_check_timing(int tick_interval, int election_timeout,
+								int heartbeat_interval);
 bool		pgraft_check_data_dir(int elevel);
 const char *pgraft_data_dir(void);
 void		pgraft_reject_removed_settings(void);
