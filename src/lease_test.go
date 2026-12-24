@@ -871,9 +871,12 @@ func TestKeyNeverHasTwoOwners(t *testing.T) {
 	}
 
 	// Cut off the leader for longer than an election takes, over and over.
+	// A new leader gives every lease its full time again, so the next change
+	// has to wait now and then until the key has moved on.
 	deadline := time.Now().Add(60 * time.Second)
 	for changes := 0; time.Now().Before(deadline); changes++ {
 		mu.Lock()
+		before := handovers
 		done := handovers >= 4 && changes >= 8
 		mu.Unlock()
 		if done || t.Failed() {
@@ -884,6 +887,18 @@ func TestKeyNeverHasTwoOwners(t *testing.T) {
 		time.Sleep(600 * time.Millisecond)
 		c.isolate(leader, false)
 		time.Sleep(600 * time.Millisecond)
+		if changes%2 == 0 {
+			continue
+		}
+		for end := time.Now().Add(3 * ttl * time.Second); time.Now().Before(end); {
+			mu.Lock()
+			moved := handovers > before
+			mu.Unlock()
+			if moved {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
 	cancel()
 	wg.Wait()
