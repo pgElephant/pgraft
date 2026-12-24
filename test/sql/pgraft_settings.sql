@@ -102,3 +102,12 @@ SELECT name || ': ' || vartype || ', default ' || quote_literal(boot_val)
   FROM pg_settings
  WHERE name LIKE 'pgraft.client\_api\_%' AND context = 'postmaster'
  ORDER BY name;
+
+--
+-- The history that watches read, and the database for notifications.
+--
+SELECT name, context, unit, min_val, max_val, quote_literal(boot_val) AS boot_val
+  FROM pg_settings
+ WHERE name IN ('pgraft.history_max_bytes', 'pgraft.history_revisions',
+                'pgraft.notify_database')
+ ORDER BY name;

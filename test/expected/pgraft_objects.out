@@ -19,8 +19,8 @@ SELECT object
            AND deptype = 'e'
            AND classid <> 'pg_type'::regclass) AS members
  ORDER BY object COLLATE "C";
-                                 object                                 
-------------------------------------------------------------------------
+                                 object                                  
+-------------------------------------------------------------------------
  function pgraft.add_learner(integer,text,integer)
  function pgraft.add_node(integer,text,integer)
  function pgraft.get_applied_index()
@@ -39,6 +39,7 @@ SELECT object
  function pgraft.init()
  function pgraft.is_leader()
  function pgraft.kv_compact()
+ function pgraft.kv_compact(bigint)
  function pgraft.kv_count_prefix(text,bigint,boolean)
  function pgraft.kv_count_range(text,text,bigint,boolean)
  function pgraft.kv_delete(text)
@@ -53,6 +54,7 @@ SELECT object
  function pgraft.kv_get_entry(text,boolean)
  function pgraft.kv_get_prefix(text,bigint,boolean,text,bigint,boolean)
  function pgraft.kv_get_stats()
+ function pgraft.kv_history()
  function pgraft.kv_list_keys()
  function pgraft.kv_list_keys(boolean)
  function pgraft.kv_put(text,text)
@@ -63,6 +65,9 @@ SELECT object
  function pgraft.kv_revision()
  function pgraft.kv_revision(boolean)
  function pgraft.kv_txn(jsonb)
+ function pgraft.kv_watch(text,bigint,bigint,integer,boolean)
+ function pgraft.kv_watch_prefix(text,bigint,bigint,integer,boolean)
+ function pgraft.kv_watch_range(text,text,bigint,bigint,integer,boolean)
  function pgraft.log_append(bigint,text)
  function pgraft.log_apply(bigint)
  function pgraft.log_commit(bigint)
@@ -92,7 +97,7 @@ SELECT object
  view pgraft.peer_stats
  view pgraft.stats
  view pgraft.worker_status
-(71 rows)
+(76 rows)
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside

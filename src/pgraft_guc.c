@@ -69,6 +69,9 @@ char	   *pgraft_guc_go_library_path = "";
 int			pgraft_guc_worker_restart_delay = 5;
 int			pgraft_max_log_entries = 1000;
 int			pgraft_write_timeout = 10000;
+int			pgraft_guc_history_revisions = 10000;
+int			pgraft_guc_history_max_bytes = 64 * 1024 * 1024;
+char	   *pgraft_guc_notify_database = NULL;
 
 /* Values of pgraft.log_level; the names are the ones etcd uses. */
 static const struct config_enum_entry pgraft_log_level_options[] = {
@@ -615,6 +618,45 @@ pgraft_register_guc_variables(void)
 							NULL,
 							NULL);
 
+	DefineCustomIntVariable("pgraft.history_revisions",
+							"Number of store revisions whose changes are kept for watches",
+							"The leader compacts the history of the key/value store, on every node, "
+							"once it holds a tenth more revisions than this.",
+							&pgraft_guc_history_revisions,
+							10000,
+							100,
+							INT_MAX / 2,
+							PGC_SIGHUP,
+							0,
+							NULL,
+							NULL,
+							NULL);
+
+	DefineCustomIntVariable("pgraft.history_max_bytes",
+							"Maximum size of the history of the key/value store",
+							"The leader compacts the history, on every node, once it is larger than "
+							"this, even if fewer than pgraft.history_revisions remain.",
+							&pgraft_guc_history_max_bytes,
+							64 * 1024 * 1024,
+							65536,
+							1024 * 1024 * 1024,
+							PGC_SIGHUP,
+							GUC_UNIT_BYTE,
+							NULL,
+							NULL,
+							NULL);
+
+	DefineCustomStringVariable("pgraft.notify_database",
+							   "Database in which changes of the key/value store are announced with NOTIFY",
+							   "A background worker connects to it and notifies the channel \"pgraft_kv\". "
+							   "Empty for no notifications.",
+							   &pgraft_guc_notify_database,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
 }
 
 /*

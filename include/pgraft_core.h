@@ -32,13 +32,14 @@ typedef enum
 	COMMAND_TRANSFER_LEADERSHIP = 10,
 	COMMAND_KV_TXN = 11,		/* conditional write or transaction */
 	COMMAND_ADD_LEARNER = 20,
-	COMMAND_PROMOTE_LEARNER = 21
+	COMMAND_PROMOTE_LEARNER = 21,
+	COMMAND_KV_COMPACT = 30		/* compaction of the store's history */
 }			COMMAND_TYPE;
 
 /* Commands that carry a raft entry for the key/value store */
 #define PGRAFT_IS_KV_COMMAND_TYPE(type) \
 	((type) == COMMAND_KV_PUT || (type) == COMMAND_KV_DELETE || \
-	 (type) == COMMAND_KV_TXN)
+	 (type) == COMMAND_KV_TXN || (type) == COMMAND_KV_COMPACT)
 
 /* Commands that change the membership and carry the member in node_id */
 #define PGRAFT_IS_MEMBERSHIP_COMMAND(type) \
@@ -288,6 +289,8 @@ pgraft_cluster_t *pgraft_core_get_shared_memory(void);
 void		pgraft_worker_main(Datum main_arg);
 void		pgraft_main(Datum main_arg);
 void		pgraft_register_worker(void);
+void		pgraft_notify_main(Datum main_arg);
+void		pgraft_register_notify_worker(void);
 
 /* Worker control functions */
 pgraft_worker_state_t *pgraft_worker_get_state(void);
@@ -390,6 +393,7 @@ void		pgraft_apply_queue_report_drops(void);
  */
 uint32		pgraft_wait_event_worker_main(void);
 uint32		pgraft_wait_event_kv_apply(void);
+uint32		pgraft_wait_event_kv_watch(void);
 uint32		pgraft_wait_event_membership_change(void);
 uint32		pgraft_wait_event_leadership_transfer(void);
 uint32		pgraft_wait_event_log_command(void);

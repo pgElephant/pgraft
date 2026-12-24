@@ -1113,6 +1113,59 @@ pgraft_json_get_string_field(const char *json_data, const char *field)
 }
 
 /*
+ * Set *result to the integer member "field" of the JSON object in json_data.
+ * Returns false if it is missing or not an integer.
+ */
+bool
+pgraft_json_get_int64_field(const char *json_data, const char *field,
+							int64_t *result)
+{
+	json_object *root = json_tokener_parse(json_data);
+	json_object *val;
+	bool		found = false;
+
+	if (root == NULL)
+		return false;
+
+	if (json_object_is_type(root, json_type_object) &&
+		json_object_object_get_ex(root, field, &val) &&
+		json_object_is_type(val, json_type_int))
+	{
+		*result = json_object_get_int64(val);
+		found = true;
+	}
+
+	json_object_put(root);
+	return found;
+}
+
+/*
+ * Create the raft entry that compacts the store's history.  Returns a
+ * palloc'd string and its length in *json_len, or NULL on failure.
+ */
+char *
+pgraft_json_create_kv_compaction(int64_t revision, const char *client_id,
+								 size_t *json_len)
+{
+	json_object *root = json_object_new_object();
+
+	if (!root)
+	{
+		elog(WARNING, "pgraft_json: failed to create JSON object");
+		return NULL;
+	}
+
+	json_object_object_add(root, "type", json_object_new_string("kv_compact"));
+	json_object_object_add(root, "revision", json_object_new_int64(revision));
+	json_object_object_add(root, "timestamp",
+						   json_object_new_int64(GetCurrentTimestamp()));
+	json_object_object_add(root, "client_id",
+						   json_object_new_string(client_id ? client_id : ""));
+
+	return kv_txn_json_to_string(root, json_len);
+}
+
+/*
  * Create KV stats JSON using json-c library
  */
 int

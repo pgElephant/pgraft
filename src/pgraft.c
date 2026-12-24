@@ -62,6 +62,7 @@ static int pgraft_log_commit_system(int64 log_index);
 static int pgraft_log_apply_system(int64 log_index);
 static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
 static void pgraft_worker_apply_committed(void);
+static void pgraft_worker_compact_history(void);
 static void pgraft_worker_report_drops(pgraft_worker_state_t *state);
 /* Function declaration moved to header */
 
@@ -226,6 +227,7 @@ _PG_init(void)
 
 	/* Register background worker */
 	pgraft_register_worker();
+	pgraft_register_notify_worker();
 	elog(LOG, "pgraft: background worker registration completed");
 
 	elog(LOG, "pgraft: extension initialized successfully");
@@ -302,13 +304,31 @@ pgraft_worker_on_exit(int code, Datum arg)
 #define PGRAFT_APPEND_POLL_MS	200
 
 /*
- * Propose a key/value entry to raft, wait until it has been committed or raft
- * gives up on it, and set the command's status.
+ * Wait until the entry just proposed has been committed or raft gives up on
+ * it, and return the result.
  *
  * The wait can take many seconds when the other members are out of reach.
  * Sessions must learn in the meantime that this node has lost the leadership,
  * so the state they read is refreshed all along.  Later commands wait, which
  * keeps the writes in order.
+ */
+static int
+pgraft_worker_append_wait(void)
+{
+	int			result;
+
+	while ((result = pgraft_go_append_poll(PGRAFT_APPEND_POLL_MS)) == PGRAFT_GO_APPEND_PENDING)
+	{
+		CHECK_FOR_INTERRUPTS();
+		pgraft_update_shared_memory_from_go();
+		pgraft_stats_collect();
+	}
+	return result;
+}
+
+/*
+ * Propose a key/value entry to raft, wait for its outcome, and set the
+ * command's status.
  *
  * COMPLETED means that raft has been handed the entry.  The status stays that
  * way if the outcome is not known: the entry may be committed yet, and is then
@@ -327,12 +347,7 @@ pgraft_worker_append(pgraft_command_t *cmd, const char *opname,
 		cmd->status = COMMAND_STATUS_COMPLETED;
 		pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 
-		while ((result = pgraft_go_append_poll(PGRAFT_APPEND_POLL_MS)) == PGRAFT_GO_APPEND_PENDING)
-		{
-			CHECK_FOR_INTERRUPTS();
-			pgraft_update_shared_memory_from_go();
-			pgraft_stats_collect();
-		}
+		result = pgraft_worker_append_wait();
 	}
 
 	if (result == PGRAFT_GO_APPEND_TIMED_OUT || result == PGRAFT_GO_APPEND_STOPPED)
@@ -534,9 +549,11 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 		case COMMAND_KV_PUT:
 		case COMMAND_KV_DELETE:
 		case COMMAND_KV_TXN:
+		case COMMAND_KV_COMPACT:
 			{
 				const char *opname = (cmd->type == COMMAND_KV_PUT) ? "PUT" :
-					(cmd->type == COMMAND_KV_DELETE) ? "DELETE" : "TXN";
+					(cmd->type == COMMAND_KV_DELETE) ? "DELETE" :
+					(cmd->type == COMMAND_KV_TXN) ? "TXN" : "COMPACT";
 				char	   *payload;
 
 				elog(DEBUG1, "pgraft: processing KV %s for key=%s", opname, cmd->kv_key);
@@ -716,6 +733,7 @@ pgraft_worker_apply_committed(void)
 	for (;;)
 	{
 		volatile int rc = PGRAFT_APPLY_RETRY;
+		volatile bool out_of_memory = false;
 
 		if (!have_pending)
 		{
@@ -739,6 +757,7 @@ pgraft_worker_apply_committed(void)
 		PG_CATCH();
 		{
 			MemoryContextSwitchTo(loop_ctx);
+			out_of_memory = ERRCODE_TO_CATEGORY(geterrcode()) == ERRCODE_INSUFFICIENT_RESOURCES;
 			EmitErrorReport();
 			FlushErrorState();
 			LWLockReleaseAll();
@@ -747,6 +766,10 @@ pgraft_worker_apply_committed(void)
 		PG_END_TRY();
 		MemoryContextSwitchTo(loop_ctx);
 		MemoryContextReset(apply_ctx);
+
+		/* The history must not keep an entry from being applied. */
+		if (out_of_memory)
+			pgraft_kv_shed_history();
 
 		if (rc != PGRAFT_APPLY_RETRY)
 		{
@@ -778,6 +801,51 @@ pgraft_worker_apply_committed(void)
 						   attempts)));
 		return;
 	}
+}
+
+/*
+ * Compact the history of the key/value store when it has outgrown its
+ * settings.
+ *
+ * Only the leader does, by proposing a raft entry that names the revision, so
+ * that every node drops the same events at the same point of the log and a
+ * watcher finds the same history wherever it goes.  The settings that count
+ * are therefore the leader's.
+ *
+ * The history grows only with writes, so it is looked at once per revision,
+ * and after a reload.  That also covers a proposal that fails: if it is lost
+ * the next write brings another.
+ */
+static int64_t history_checked_at = 0;
+
+static void
+pgraft_worker_compact_history(void)
+{
+	int64_t		revision = pgraft_kv_peek_revision();
+	int64_t		target;
+	char	   *payload;
+	size_t		len = 0;
+	int			result;
+
+	if (revision == history_checked_at || !pgraft_go_is_loaded() ||
+		!pgraft_core_is_leader())
+		return;
+	history_checked_at = revision;
+
+	target = pgraft_kv_compaction_target();
+	if (target == 0)
+		return;
+
+	payload = pgraft_json_create_kv_compaction(target, "", &len);
+	if (payload == NULL)
+		return;
+	result = pgraft_go_append_start(payload, (int) len);
+	if (result == 0)
+		result = pgraft_worker_append_wait();
+	if (result != 0)
+		elog(LOG, "pgraft: the compaction of the key/value history to revision " INT64_FORMAT " was not confirmed (result=%d); it is tried again after the next write",
+			 target, result);
+	pfree(payload);
 }
 
 /*
@@ -843,6 +911,20 @@ pgraft_wait_event_kv_apply(void)
 
 	if (wait_event == 0)
 		wait_event = WaitEventExtensionNew("PgraftKvApply");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
+uint32
+pgraft_wait_event_kv_watch(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftKvWatch");
 	return wait_event;
 #else
 	return PG_WAIT_EXTENSION;
@@ -1214,6 +1296,7 @@ pgraft_main(Datum main_arg)
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 			pgraft_worker_apply_settings();
+			history_checked_at = 0;
 		}
 
 		if (pgraft_go_is_loaded())
@@ -1293,6 +1376,7 @@ pgraft_main(Datum main_arg)
 		 * BackgroundWorkerInitializeConnection() and a transaction.
 		 */
 		pgraft_worker_apply_committed();
+		pgraft_worker_compact_history();
 
 		/*
 		 * Save the key/value store if it has changed and its last save is not

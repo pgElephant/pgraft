@@ -111,6 +111,9 @@ extern char	   *pgraft_guc_go_library_path;
 extern int		pgraft_guc_worker_restart_delay;
 extern int		pgraft_max_log_entries;
 extern int		pgraft_write_timeout;
+extern int		pgraft_guc_history_revisions;
+extern int		pgraft_guc_history_max_bytes;
+extern char	   *pgraft_guc_notify_database;
 
 /* GUC functions */
 void		pgraft_guc_init(void);

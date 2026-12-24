@@ -8,8 +8,8 @@ SELECT public_function
          WHERE p.pronamespace = 'pgraft'::regnamespace
            AND has_function_privilege('public', p.oid, 'EXECUTE')) AS functions
  ORDER BY public_function COLLATE "C";
-                        public_function                        
----------------------------------------------------------------
+                        public_function                         
+----------------------------------------------------------------
  pgraft.get_applied_index()
  pgraft.get_apply_queue_stats()
  pgraft.get_cluster_status()
@@ -34,16 +34,20 @@ SELECT public_function
  pgraft.kv_get_entry(text,boolean)
  pgraft.kv_get_prefix(text,bigint,boolean,text,bigint,boolean)
  pgraft.kv_get_stats()
+ pgraft.kv_history()
  pgraft.kv_list_keys()
  pgraft.kv_list_keys(boolean)
  pgraft.kv_range(text,text,bigint,boolean,text,bigint,boolean)
  pgraft.kv_revision()
  pgraft.kv_revision(boolean)
+ pgraft.kv_watch(text,bigint,bigint,integer,boolean)
+ pgraft.kv_watch_prefix(text,bigint,bigint,integer,boolean)
+ pgraft.kv_watch_range(text,text,bigint,bigint,integer,boolean)
  pgraft.log_get_entry(bigint)
  pgraft.log_get_replication_status()
  pgraft.log_get_stats()
  pgraft.member_id(text)
-(33 rows)
+(37 rows)
 
 -- The consistent reads are as public as the plain ones.
 SELECT count(*) AS consistent_reads,
@@ -93,6 +97,8 @@ SELECT pgraft.kv_txn('{}');
 ERROR:  permission denied for function kv_txn
 SELECT pgraft.kv_delete_prefix('k');
 ERROR:  permission denied for function kv_delete_prefix
+SELECT pgraft.kv_compact(1);
+ERROR:  permission denied for function kv_compact
 SELECT pgraft.kv_reset();
 ERROR:  permission denied for function kv_reset
 SELECT pgraft.add_node(4, '127.0.0.1', 7004);

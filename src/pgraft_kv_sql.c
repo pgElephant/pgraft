@@ -394,8 +394,8 @@ pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
  * COMPACT operation - kept for compatibility
  * Usage: SELECT pgraft.kv_compact();
  *
- * A deleted key's memory is freed when it is deleted, so there is nothing to
- * compact.
+ * The history of changes is compacted by itself and by the form of this
+ * function that takes a revision; there is nothing else to compact.
  */
 Datum
 pgraft_kv_compact_sql(PG_FUNCTION_ARGS)
@@ -714,11 +714,11 @@ read_range(const pgraft_kv_range_t *range,
 			break;
 		case PGRAFT_KV_PAST_REVISION:
 			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					(errcode(PGRAFT_ERRCODE_COMPACTED),
 					 errmsg("pgraft_kv: revision " INT64_FORMAT " is no longer available",
 							options->revision),
-					 errdetail("The store is at revision " INT64_FORMAT " and keeps only the current one.",
-							   result->revision)));
+					 errdetail("The store is at revision " INT64_FORMAT ", and the oldest revision that can still be read is " INT64_FORMAT ".",
+							   result->revision, result->oldest_revision)));
 			break;
 		default:
 			break;

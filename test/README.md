@@ -79,6 +79,8 @@ checks:
 - ranges and prefixes: order, bounds, paging, counts, the revision a read
   reports, `pgraft.kv_delete_prefix()`, and ranges in a transaction
 - consistent reads, which on a single node agree with the plain ones
+- watches: the changes of a key, a range and a prefix, resuming, limits,
+  waiting, reads at a past revision, and what a compaction leaves
 - that the counters in `pgraft.stats` move with a write and return to
   zero on `pgraft.stats_reset()`
 - keys and values at their limits, and ones that JSON or SQL could
@@ -178,6 +180,12 @@ the learner checks, and checks:
   closed after a shutdown with a connection open and back after a restart
   of the background worker, and an address in use, which is reported
   while raft runs
+- watches: a follower's watcher sees every change in order although the
+  leader crashes; one that was away gets exactly what it missed, on any
+  node; a waiting one is woken and can be cancelled; notifications; a
+  compaction, by hand and automatic, leaves the same history on every
+  node; and a node restored from a snapshot serves a watch from before it,
+  also after a restart and a crash
 
 It needs no running server, the `openssl` command for the TLS
 certificates and `curl` for the client port. The comment at the top of the script lists

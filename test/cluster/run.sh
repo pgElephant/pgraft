@@ -90,6 +90,14 @@
 #                        closes with the server, also with a connection open,
 #                        and is back after the background worker restarts; an
 #                        address in use is reported and raft runs without it
+#  21. watches           a watcher on a follower sees every change in order
+#                        although the leader crashes; one that was away gets
+#                        exactly what it missed, on any node; a waiting watch
+#                        is woken and can be cancelled; a listener is
+#                        notified; compaction, by hand and by itself, leaves
+#                        the same history everywhere, and a watch from before
+#                        it fails; and a node restored from a snapshot serves
+#                        a watch from before it, also after a crash
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.  The TLS and client port steps need the openssl command,
@@ -2348,6 +2356,276 @@ else
         || fail "raft does not run without the client port"
     stop_node 4
 fi
+
+# ---------------------------------------------------------------------------
+log "21. watches"
+
+# watch_rows NODE AFTER ARGS: the changes under watch/ after revision AFTER,
+# one per line as "revision type key value".
+watch_rows() {
+    q "$1" "SELECT concat(revision, ' ', type, ' ', key, ' ', value)
+            FROM pgraft.kv_watch_prefix('watch/', $2${3:+, $3})"
+}
+# watcher NODE AFTER FILE: follow watch/ on NODE from revision AFTER on, a few
+# changes at a time, and write them to FILE, until $WORKDIR/watch.stop exists
+# and there is nothing more to read.
+# shellcheck disable=SC2329  # run in the background
+watcher() {
+    local n=$1 after=$2 out=$3 rows events stopping
+    while :; do
+        stopping=
+        [ -e "$WORKDIR/watch.stop" ] && stopping=1
+        if ! rows=$(watch_rows "$n" "$after" "10, 1000, true" 2>&1); then
+            echo "failed: $rows" >> "$out"
+            return 1
+        fi
+        after=$(awk '$2 == "progress" { print $1 }' <<< "$rows")
+        events=$(awk '$2 != "progress"' <<< "$rows")
+        if [ -n "$events" ]; then
+            echo "$events" >> "$out"
+        elif [ -n "$stopping" ]; then
+            return 0
+        fi
+    done
+}
+# watch_puts NODE FROM TO: put v<i> for i in FROM..TO, one write each, going
+# round five keys.  Prints how many were acknowledged.
+watch_puts() {
+    q "$1" "SELECT count(*) FROM generate_series($2, $3) AS i
+            WHERE pgraft.kv_put('watch/k' || i % 5, 'v' || i)"
+}
+# history_digest NODE: what the node's history holds, and a digest of every
+# change in it.
+history_digest() {
+    q "$1" "SELECT concat_ws('|', h.oldest_revision, h.revision, h.num_events, h.total_bytes,
+                             (SELECT md5(string_agg(w::text, ',' ORDER BY w.n))
+                                FROM pgraft.kv_watch_range('', '', h.oldest_revision - 1)
+                                     WITH ORDINALITY AS w(revision, type, key, value,
+                                                          create_revision, mod_revision, version,
+                                                          prev_value, prev_revision, n)))
+            FROM pgraft.kv_history() AS h"
+}
+# shellcheck disable=SC2329  # called through wait_for
+history_digest_is() { [ "$(history_digest "$1")" = "$2" ]; }
+# history_same WHAT NODES...: every one of NODES reaches the leader's history.
+history_same() {
+    local what=$1 digest n
+    shift
+    digest=$(history_digest "$leader")
+    for n in "$@"; do
+        wait_for 60 "node$n to match the leader's history" history_digest_is "$n" "$digest" \
+            && pass "node$n has the leader's history $what" \
+            || fail "node$n: $(history_digest "$n"), leader: $digest ($what)"
+    done
+}
+# shellcheck disable=SC2329  # called through wait_for
+watch_is_waiting() {
+    [ "$(q "$1" "SELECT count(*) FROM pg_stat_activity
+                 WHERE application_name = 'pgraft_watch'
+                   AND state = 'active' AND wait_event IS NOT NULL")" = 1 ]
+}
+# shellcheck disable=SC2329  # called through wait_for
+history_is_short() {
+    [ "$(q "$1" "SELECT revision - oldest_revision < 110 FROM pgraft.kv_history()")" = t ]
+}
+
+# Notifications need a restart; a short log makes snapshots cheap to provoke.
+for n in 1 2 3; do
+    cat >> "$(datadir "$n")/postgresql.conf" <<EOF_CONF
+pgraft.notify_database = 'postgres'
+pgraft.max_log_entries = 50
+pgraft.election_timeout = 1000
+pgraft.heartbeat_interval = 100
+EOF_CONF
+    stop_node "$n"
+done
+for n in 1 2 3; do
+    start_node "$n"
+done
+if leader=$(wait_node_leader 90 1 2 3); then
+    pass "node$leader leads"
+else
+    fail "no leader agreed by all three nodes before the watches"
+    exit 1
+fi
+r=$(q "$leader" "SELECT pgraft.kv_put('watch_ready', 'yes')")
+[ "$r" = "t" ] || fail "kv_put before the watches returned '$r'"
+kv_same_everywhere "before the watches" 1 2 3
+
+# A watcher on a follower sees every change, in order and once, although the
+# leader crashes half way.  Nothing else writes, so the revisions are known.
+old=$leader
+rest=$(others "$old")
+follower=$(awk '{print $1}' <<< "$rest")
+from=$(q "$leader" "SELECT pgraft.kv_revision()")
+expected=$(for i in $(seq 1 40); do
+               echo "$((from + i)) put watch/k$((i % 5)) v$i"
+           done
+           echo "$((from + 41)) delete watch/k0 ")
+rm -f "$WORKDIR/watch.stop"
+: > "$WORKDIR/watch.out"
+watcher "$follower" "$from" "$WORKDIR/watch.out" &
+watcher_pid=$!
+r=$(watch_puts "$leader" 1 20)
+[ "$r" = 20 ] && pass "20 writes through node$leader" || fail "$r of 20 writes through node$leader"
+"$bindir/pg_ctl" -D "$(datadir "$old")" -m immediate -w stop >/dev/null 2>&1
+# shellcheck disable=SC2086
+if wait_for 90 "a new leader among nodes $rest" some_leader $rest; then
+    for n in $rest; do
+        is_leader "$n" && leader=$n
+    done
+    pass "node$leader leads after node$old crashed"
+else
+    fail "no new leader among nodes $rest"
+    exit 1
+fi
+r=$(watch_puts "$leader" 21 40)
+[ "$r" = 20 ] && pass "20 writes through node$leader" || fail "$r of 20 writes through node$leader"
+r=$(q "$leader" "SELECT pgraft.kv_delete('watch/k0')")
+[ "$r" = "t" ] || fail "kv_delete of a watched key returned '$r'"
+wait_for 60 "node$follower to apply the writes" kv_revision_is "$follower" "$((from + 41))" \
+    || fail "node$follower is at revision $(q "$follower" "SELECT pgraft.kv_revision()"), not $((from + 41))"
+touch "$WORKDIR/watch.stop"
+wait "$watcher_pid"
+if [ "$(cat "$WORKDIR/watch.out")" = "$expected" ]; then
+    pass "the watcher on node$follower saw all 41 changes in order"
+else
+    fail "the watcher on node$follower saw something else:"
+    diff <(echo "$expected") "$WORKDIR/watch.out" | head -n 20
+fi
+
+# A watcher that was away gets exactly what it missed, on whichever node it
+# comes back, also the one that crashed.
+start_node "$old"
+leader=$(wait_node_leader 90 1 2 3) || fail "no leader agreed by all three nodes after the crash"
+for n in 1 2 3; do
+    wait_for 60 "node$n to apply the writes" kv_revision_is "$n" "$((from + 41))"
+    r=$(watch_rows "$n" "$((from + 30))")
+    [ "$r" = "$(tail -n 11 <<< "$expected")" ] \
+        && pass "node$n returns exactly the 11 changes after a revision" \
+        || fail "node$n returned these changes after revision $((from + 30)): $r"
+done
+history_same "after a crash" 1 2 3
+
+# A waiting watch is woken by the change, and ended by a cancel request.
+follower=$(others "$leader" | awk '{print $1}')
+PGAPPNAME=pgraft_watch q "$follower" "SELECT type || ' ' || value
+    FROM pgraft.kv_watch('watch/wait', pgraft.kv_revision(), wait_ms => 60000)" \
+    > "$WORKDIR/watch_wait.out" 2>&1 &
+waiter=$!
+wait_for 15 "the watch to wait" watch_is_waiting "$follower" || fail "the watch does not wait"
+q "$leader" "SELECT pgraft.kv_put('watch/other', 'x')" >/dev/null
+t0=$(date +%s)
+q "$leader" "SELECT pgraft.kv_put('watch/wait', 'woken')" >/dev/null
+wait "$waiter"
+took=$(( $(date +%s) - t0 ))
+r=$(cat "$WORKDIR/watch_wait.out")
+[ "$r" = "put woken" ] && [ "$took" -le 10 ] \
+    && pass "a waiting watch returned the change after ${took}s" \
+    || fail "a waiting watch returned '$r' after ${took}s"
+PGAPPNAME=pgraft_watch q "$follower" "SELECT *
+    FROM pgraft.kv_watch('watch/wait', pgraft.kv_revision(), wait_ms => -1)" \
+    > "$WORKDIR/watch_wait.out" 2>&1 &
+waiter=$!
+wait_for 15 "the watch to wait" watch_is_waiting "$follower" || fail "the watch does not wait"
+q "$follower" "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+               WHERE application_name = 'pgraft_watch'" >/dev/null
+wait "$waiter"
+grep -q "canceling statement due to user request" "$WORKDIR/watch_wait.out" \
+    && pass "a waiting watch can be cancelled" \
+    || fail "a cancelled watch returned '$(cat "$WORKDIR/watch_wait.out")'"
+
+# A session on a follower is notified of what the leader writes.  psql shows
+# notifications when a statement ends.
+wait_for 60 "the notify worker on node$follower" \
+    grep -q "sending notifications of key/value changes" "$WORKDIR/node$follower.log" \
+    || fail "the notify worker of node$follower does not run"
+"$bindir/psql" -X -At -h "$WORKDIR" -p "$(pgport "$follower")" -U postgres -d postgres \
+    -c "LISTEN pgraft_kv" -c "SELECT pg_sleep(6)" > "$WORKDIR/watch_notify.out" 2>&1 &
+listener=$!
+sleep 2
+rev=$(q "$leader" "SELECT pgraft.kv_revision()")
+q "$leader" "SELECT pgraft.kv_put('watch/notify', 'x')" >/dev/null
+q "$leader" "SELECT pgraft.kv_txn('{\"success\": [
+    {\"op\": \"put\", \"key\": \"watch/notify\", \"value\": \"y\"},
+    {\"op\": \"put\", \"key\": \"watch/notify2\", \"value\": \"y\"}]}')" >/dev/null
+wait "$listener"
+grep -qF "{\"revision\": $((rev + 1)), \"changes\": 1, \"type\": \"put\", \"key\": \"watch/notify\"}" \
+        "$WORKDIR/watch_notify.out" \
+    && grep -qF "{\"revision\": $((rev + 2)), \"changes\": 2}" "$WORKDIR/watch_notify.out" \
+    && pass "node$follower notified a listener of both writes" \
+    || fail "a listener on node$follower got: $(cat "$WORKDIR/watch_notify.out")"
+
+# Compaction is the same on every node, and only the leader takes it.
+q "$follower" "SELECT pgraft.kv_compact($((from + 31)))" >/dev/null 2>&1 \
+    && fail "a follower accepted kv_compact" || pass "a follower refuses kv_compact"
+r=$(q "$leader" "SELECT pgraft.kv_compact($((from + 31)))")
+[ "$r" = "t" ] && pass "kv_compact on the leader returned true" \
+               || fail "kv_compact on the leader returned '$r'"
+history_same "after a compaction" 1 2 3
+r=$(watch_rows "$follower" "$((from + 30))" 1)
+[ "$r" = "$((from + 31)) put watch/k1 v31" ] \
+    && pass "a watch from the oldest revision works" \
+    || fail "a watch from the oldest revision returned '$r'"
+r=$(watch_rows "$follower" "$((from + 29))" 2>&1)
+if grep -q "the changes after revision $((from + 29)) have been compacted" <<< "$r" &&
+   grep -q "still available is $((from + 31))\." <<< "$r"; then
+    pass "a watch from a compacted revision fails and names the oldest one"
+else
+    fail "a watch from a compacted revision returned '$r'"
+fi
+
+# A node restored from a snapshot serves a watch from before the snapshot, and
+# from before it was stopped, and still does after a restart and a crash.
+lagger=$follower
+kv_same_everywhere "before node$lagger is stopped" "$lagger"
+from=$(q "$leader" "SELECT pgraft.kv_revision()")
+stop_node "$lagger"
+restore_mark=$(log_lines "$lagger")
+writers=()
+for w in 0 1 2 3 4 5; do
+    q "$leader" "SELECT count(*) FROM generate_series(1, 60) i
+                 WHERE pgraft.kv_put('watch/s$w', 'v' || i)" >/dev/null &
+    writers+=("$!")
+done
+wait "${writers[@]}"
+r=$(q "$leader" "SELECT pgraft.kv_revision() - $from")
+[ "$r" = 360 ] && pass "360 writes without node$lagger" || fail "$r of 360 writes without node$lagger"
+start_node "$lagger"
+wait_for 120 "node$lagger to catch up" kv_revision_is "$lagger" "$((from + 360))"
+logged_since "$lagger" "$restore_mark" "restored the store from raft snapshot" \
+    && pass "node$lagger was restored from a snapshot" \
+    || fail "node$lagger was not restored from a snapshot"
+missed=$(watch_rows "$leader" "$from")
+[ "$(wc -l <<< "$missed" | tr -d ' ')" = 360 ] || fail "the leader does not return 360 changes"
+[ "$(watch_rows "$lagger" "$from")" = "$missed" ] \
+    && pass "node$lagger serves a watch from before the snapshot" \
+    || fail "node$lagger does not return the changes the leader does"
+history_same "from a snapshot" "$lagger"
+stop_node "$lagger"
+start_node "$lagger"
+history_same "after a restart" "$lagger"
+r=$(watch_puts "$leader" 1 5)
+[ "$r" = 5 ] || fail "$r of 5 writes"
+wait_for 60 "node$lagger to apply the writes" kv_revision_is "$lagger" "$((from + 365))"
+"$bindir/pg_ctl" -D "$(datadir "$lagger")" -m immediate -w stop >/dev/null
+start_node "$lagger"
+history_same "after a snapshot and a crash" "$lagger"
+
+# The leader compacts by itself, here on a reload with a smaller limit.
+for n in 1 2 3; do
+    echo "pgraft.history_revisions = 100" >> "$(datadir "$n")/postgresql.conf"
+    "$bindir/pg_ctl" -D "$(datadir "$n")" reload >/dev/null
+done
+wait_for 30 "the leader to compact its history" history_is_short "$leader" \
+    && pass "the leader compacted the history by itself" \
+    || fail "the leader did not compact its history: $(history_digest "$leader")"
+r=$(watch_puts "$leader" 1 40)
+[ "$r" = 40 ] || fail "$r of 40 writes"
+wait_for 30 "the history to stay short" history_is_short "$leader" \
+    && pass "the history stays within its limit" \
+    || fail "the history outgrew its limit: $(history_digest "$leader")"
+history_same "after an automatic compaction" 1 2 3
 
 # ---------------------------------------------------------------------------
 log "shutting down"

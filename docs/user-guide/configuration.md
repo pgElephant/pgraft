@@ -229,6 +229,47 @@ entry whatever its own settings say.
     choose a value the nodes have memory for. Whatever the setting, the
     store is kept below 2 GB, the most a snapshot can carry.
 
+## History of Changes
+
+Every node keeps the recent changes of the key/value store, for
+[watches](sql-functions.md#watches) and for reads at a past revision.
+
+| Parameter | Type | Default | Range | Context |
+|-----------|------|---------|-------|---------|
+| `pgraft.history_revisions` | integer | `10000` | 100 to 1073741823 | sighup |
+| `pgraft.history_max_bytes` | integer (bytes) | `67108864` | 65536 to 1073741824 | sighup |
+| `pgraft.notify_database` | string | empty | | postmaster |
+
+`pgraft.history_revisions`
+:   Number of store revisions whose changes are kept. The leader compacts
+    the history back to this number once it holds a tenth more, and every
+    node does so at the same point of the raft log. The leader's setting
+    is the one that counts, so give every node the same.
+
+`pgraft.history_max_bytes`
+:   Largest size of the history, as `total_bytes` in `pgraft.kv_history()`
+    reports it. A larger one is compacted to nine tenths of this, even if
+    fewer than `pgraft.history_revisions` revisions remain. The latest
+    revision is always kept, whatever its size. The leader's setting counts
+    here too.
+
+`pgraft.notify_database`
+:   Name of a database in which changes are announced with `NOTIFY`; see
+    [Notifications](sql-functions.md#notifications). It starts one more
+    background worker, which needs a slot of `max_worker_processes` and
+    stays connected to that database, so the database cannot be dropped
+    meanwhile. When empty, nothing is announced. It acts on the node it is
+    set on, and a change needs a restart.
+
+The history does not count towards `pgraft.quota_backend_bytes`, so it can
+never cause a write to be refused. It takes memory of its own on every
+node, up to about `pgraft.history_max_bytes` and what is written between
+two compactions, and as much again in `kv_store.dat` and in a snapshot. If
+the store and its history would together exceed the 2 GB that a snapshot can
+carry, the history is compacted further.
+
+A replaced or deleted value stays in the history until it is compacted.
+
 ## Library Location
 
 | Parameter | Type | Default | Context |
@@ -432,7 +473,7 @@ changes nothing else, because they had no effect.
 | `pgraft.listen_metrics_urls`, `pgraft.metrics` | There is no metrics listener. Read `pgraft.stats` and `pgraft.peer_stats` over SQL; see [Monitoring](../operations/monitoring.md#cumulative-statistics). |
 | `pgraft.log_outputs`, `pgraft.log_package_levels` | Messages go to the PostgreSQL server log. `pgraft.log_level` sets their level. |
 | `pgraft.max_snapshots`, `pgraft.max_wals` | The raft log and its latest snapshot are one file, so there are no files to retain. `pgraft.max_log_entries` sets how much of the log is kept. |
-| `pgraft.auto_compaction_mode`, `pgraft.auto_compaction_retention`, `pgraft.compaction_batch_limit` | The key/value store keeps no history to compact. `pgraft.snapshot_count` controls compaction of the raft log. |
+| `pgraft.auto_compaction_mode`, `pgraft.auto_compaction_retention`, `pgraft.compaction_batch_limit` | `pgraft.history_revisions` and `pgraft.history_max_bytes` bound the [history](#history-of-changes) of the key/value store. `pgraft.snapshot_count` controls compaction of the raft log. |
 | `pgraft.batch_size`, `pgraft.max_batch_delay` | None. |
 | `pgraft.peer_cert_allowed_cn`, `pgraft.peer_cert_allowed_hostname` | None. A peer is accepted if its certificate is signed by `pgraft.trusted_ca_file`. |
 | `pgraft.cipher_suites` | None. The peer transport uses TLS 1.3, whose cipher suites are not configurable. |

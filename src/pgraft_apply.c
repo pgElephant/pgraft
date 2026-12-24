@@ -498,6 +498,25 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 		goto finish;
 	}
 
+	/* A compaction drops old history and changes no key. */
+	if (type != NULL && strcmp(type, "kv_compact") == 0)
+	{
+		int64_t		revision;
+
+		if (!pgraft_json_get_int64_field(json_data, "revision", &revision))
+		{
+			reject_reason = "compaction without a revision";
+			result = PGRAFT_APPLY_REJECTED;
+		}
+		else
+		{
+			kv_result = pgraft_kv_apply_compaction(revision, (int64_t) raft_index);
+			if (kv_result == PGRAFT_KV_REJECTED)
+				reject_reason = "compaction to a revision that has not been reached";
+		}
+		goto finish;
+	}
+
 	/* Parse JSON to extract operation details using json-c */
 	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value) != 0) {
 		reject_reason = "malformed key/value entry";

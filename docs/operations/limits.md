@@ -277,19 +277,26 @@ the server log for `pgraft:` messages to find the cause.
   the result. The whole transaction is one raft entry, so it must fit in
   `pgraft.max_request_bytes`, and the store must have room for the puts
   of either branch.
-- The store keeps the current value of each key and its revisions, not
-  the earlier values. A read cannot ask for the store as it was at an
-  earlier revision: `at_revision` accepts only the current one. There
-  are no change notifications either.
+- Changes are kept for the last `pgraft.history_revisions` revisions
+  (10000 by default), or fewer if they take more than
+  `pgraft.history_max_bytes` (64 MB by default). A watch or a read at an
+  older revision fails with an error that names the oldest one left, and
+  the client has to read the current state again.
+- A watch is a query that returns; it does not push. One that waits keeps
+  its session busy and holds back vacuum in its database. Notifications
+  (`pgraft.notify_database`) can be lost while a session is not
+  connected, and only say that there is something to read.
 - `pgraft.kv_put()` and `pgraft.kv_delete()` do not report the revision
   they produced. `pgraft.kv_put_local()`, `pgraft.kv_delete_local()` and
   `pgraft.kv_reset()` change one node's store only, revisions included,
   and are for offline repair.
-- A deleted key's space is free at once. `pgraft.kv_compact()` has
-  nothing left to do and is kept only for compatibility.
+- A deleted key no longer counts towards `pgraft.quota_backend_bytes`,
+  but its last value, like every value that was replaced, stays in memory
+  until the history is compacted beyond it.
 - The store lives in dynamic shared memory, outside `shared_buffers`,
   and uses about as much memory as it holds data, plus about 100 bytes
-  for each key. Taking a snapshot, saving the store and restoring it from
+  for each key. The history of changes comes on top of that, up to about
+  `pgraft.history_max_bytes`. Taking a snapshot, saving the store and restoring it from
   a snapshot each need a copy of it for a moment, so leave memory for
   two to three times its size.
 - The store is saved as a whole to `kv_store.dat` in `pgraft.data_dir`:
@@ -299,7 +306,8 @@ the server log for `pgraft:` messages to find the cause.
   written. After a crash the node reads the file and applies the
   committed entries that follow it from its raft log, or from a snapshot
   if the log has been compacted further.
-- A snapshot carries the whole store in one raft message. A store of
+- A snapshot carries the whole store and its history in one raft
+  message. A store of
   hundreds of megabytes takes long to send, and a follower that needs it
   cannot catch up if the transfer does not finish within the peer write
   timeout of five seconds. Keep the store small compared with what the

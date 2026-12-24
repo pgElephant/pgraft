@@ -241,6 +241,9 @@ SELECT pgraft.kv_delete('app/config');                             -- leader onl
 SELECT key, value FROM pgraft.kv_get_prefix('app/');               -- any node
 SELECT * FROM pgraft.kv_delete_prefix('app/tmp/');                 -- leader only
 
+-- What has changed since a revision, to follow the store
+SELECT * FROM pgraft.kv_watch_prefix('app/', 42);                  -- any node
+
 -- Write only if the key is unchanged since it was read (0: must not exist)
 SELECT * FROM pgraft.kv_get_entry('app/config');                   -- any node
 SELECT * FROM pgraft.kv_put_if('app/lock', 'me', 0);               -- leader only

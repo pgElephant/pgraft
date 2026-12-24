@@ -175,3 +175,18 @@ SELECT name || ': ' || vartype || ', default ' || quote_literal(boot_val)
  pgraft.client_api_trusted_ca_file: string, default ''
 (7 rows)
 
+--
+-- The history that watches read, and the database for notifications.
+--
+SELECT name, context, unit, min_val, max_val, quote_literal(boot_val) AS boot_val
+  FROM pg_settings
+ WHERE name IN ('pgraft.history_max_bytes', 'pgraft.history_revisions',
+                'pgraft.notify_database')
+ ORDER BY name;
+           name           |  context   | unit | min_val |  max_val   |  boot_val  
+--------------------------+------------+------+---------+------------+------------
+ pgraft.history_max_bytes | sighup     | B    | 65536   | 1073741824 | '67108864'
+ pgraft.history_revisions | sighup     |      | 100     | 1073741823 | '10000'
+ pgraft.notify_database   | postmaster |      |         |            | ''
+(3 rows)
+

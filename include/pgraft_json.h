@@ -46,6 +46,13 @@ int64_t pgraft_json_get_txn_deleted(const char *response);
 /* Return a palloc'd copy of a string member of a JSON object, or NULL */
 char *pgraft_json_get_string_field(const char *json_data, const char *field);
 
+/* Read an integer member of a JSON object; false if there is none */
+bool pgraft_json_get_int64_field(const char *json_data, const char *field, int64_t *result);
+
+/* Create the raft entry that compacts the store's history to a revision */
+char *pgraft_json_create_kv_compaction(int64_t revision, const char *client_id,
+									   size_t *json_len);
+
 /* Create KV stats JSON using json-c library */
 int pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size_t buffer_size);
 

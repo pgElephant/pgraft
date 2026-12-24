@@ -64,6 +64,10 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_list_keys(boolean)` | `PUBLIC` |
 | `pgraft.kv_get_entry(text, boolean)` | `PUBLIC` |
 | `pgraft.kv_revision(boolean)` | `PUBLIC` |
+| `pgraft.kv_watch(text, bigint, bigint, integer, boolean)` | `PUBLIC` |
+| `pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean)` | `PUBLIC` |
+| `pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean)` | `PUBLIC` |
+| `pgraft.kv_history()` | `PUBLIC` |
 | `pgraft.init()` | superuser, or granted roles |
 | `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
 | `pgraft.remove_node(integer)` | superuser, or granted roles |
@@ -84,6 +88,7 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_put_local(text, text)` | superuser, or granted roles |
 | `pgraft.kv_delete_local(text)` | superuser, or granted roles |
 | `pgraft.kv_compact()` | superuser, or granted roles |
+| `pgraft.kv_compact(bigint)` | superuser, or granted roles |
 | `pgraft.kv_reset()` | superuser, or granted roles |
 | `pgraft.stats_reset()` | superuser, or granted roles |
 
@@ -689,7 +694,7 @@ Both functions take the same optional arguments:
 | `max_keys`    | `0`     | Most rows to return; `0` for no limit |
 | `keys_only`   | `false` | Leave `value` `NULL`, for when only the keys are wanted |
 | `start_after` | `''`    | Skip every key up to and including this one |
-| `at_revision` | `0`     | Store revision to read at; `0` for the current one |
+| `at_revision` | `0`     | Store revision to read at, a past one included; `0` for the current one |
 | `consistent`  | `false` | See [Consistent reads](#consistent-reads) |
 
 **Returns:** one row for each key, in byte order.
@@ -722,11 +727,14 @@ SELECT key, more, revision
 ```
 
 Each page is a read of its own, and writes may come between them. Pass the
-`revision` of the first page as `at_revision` to the others to be told: a
-page can then only be read while the store is still at that revision, and
-fails with an error once it has changed, in which case start again. pgraft
-keeps no earlier revisions, so a past revision cannot be read, and neither
-can one that this node has not reached.
+`revision` of the first page as `at_revision` to the others, and all of them
+show the store as it was at that revision.
+
+A past revision can be read as far back as the
+[history of changes](configuration.md#history-of-changes) goes. An older one
+fails with SQLSTATE `PR001`, and the error names the oldest that can still
+be read. A revision that this node has not reached is an error too. Reading
+a past revision takes longer the more changes were made since.
 
 A negative `max_keys` or `at_revision` is an error.
 
@@ -999,9 +1007,106 @@ SELECT * FROM pgraft.kv_get_stats();
 
 ---
 
+### `pgraft.kv_watch(key text, after_revision bigint, ...)`
+### `pgraft.kv_watch_range(start_key text, end_key text, after_revision bigint, ...)`
+### `pgraft.kv_watch_prefix(prefix text, after_revision bigint, ...)`
+Return the changes made after a revision to one key, to a range of keys or
+to every key that starts with a prefix. See [Watches](#watches) for how to
+follow the store with them.
+
+```sql
+SELECT revision, type, key, value, prev_value
+  FROM pgraft.kv_watch_prefix('members/', 27);
+--  revision |  type  |    key     |  value   | prev_value
+-- ----------+--------+------------+----------+------------
+--        29 | put    | members/n2 | 10.0.0.9 | 10.0.0.2
+--        31 | delete | members/n1 |          | 10.0.0.1
+```
+
+The bounds of a range are those of
+`pgraft.kv_range()`. The three functions take the same optional arguments:
+
+| Argument     | Default | Description |
+|--------------|---------|-------------|
+| `max_events` | `0`     | Stop after this many changes; `0` for no limit. The changes of one revision are never split, so there can be more |
+| `wait_ms`    | `0`     | If there is no change yet, wait this many milliseconds for one; `0` does not wait, `-1` waits without limit |
+| `progress`   | `false` | Add a last row that tells how far the call has read |
+
+**Returns:** one row for each key that a write changed, in the order of the
+revisions.
+
+| Column          | Type   | Description |
+|-----------------|--------|-------------|
+| revision        | bigint | Store revision of the change. The changes of one transaction or prefix delete share it |
+| type            | text   | `put`, `delete`, or `progress` for the row that `progress` adds |
+| key             | text   | The key |
+| value           | text   | The new value; `NULL` for a delete |
+| create_revision | bigint | The key's, see [Revisions](#revisions); `0` for a delete |
+| mod_revision    | bigint | Same as `revision` |
+| version         | bigint | The key's; `0` for a delete |
+| prev_value      | text   | The value before the change; `NULL` if the key did not exist |
+| prev_revision   | bigint | The key's `mod_revision` before the change; `0` if it did not exist |
+
+In a `progress` row `revision` is the one up to which every change has been
+returned, and the other columns are `NULL`.
+
+An `after_revision` that this node has not reached yet is not an error;
+there are just no changes after it. If changes after `after_revision` are no
+longer kept, the call fails with SQLSTATE `PR001`:
+
+```text
+ERROR:  pgraft_kv: the changes after revision 27 have been compacted
+DETAIL:  The oldest revision whose changes are still available is 1201.
+HINT:  Read the current state, and watch from the revision that read reports.
+```
+
+---
+
+### `pgraft.kv_history()`
+Report what this node's history of changes holds.
+
+```sql
+SELECT * FROM pgraft.kv_history();
+```
+
+**Returns:** always one row.
+
+| Column          | Type   | Description |
+|-----------------|--------|-------------|
+| oldest_revision | bigint | Oldest revision whose changes are kept; one more than `revision` if none are |
+| revision        | bigint | The store revision |
+| num_events      | bigint | Changes kept, one for each key a write changed |
+| total_bytes     | bigint | Size of the history; bounded by `pgraft.history_max_bytes` |
+
+The oldest `after_revision` a watch can use is `oldest_revision - 1`, and
+the oldest `at_revision` a read can use is `oldest_revision`.
+
+---
+
+### `pgraft.kv_compact(revision bigint)`
+Drop the changes before `revision` from the history of every node
+(Raft-replicated). The leader does this by itself as the history outgrows
+its [settings](configuration.md#history-of-changes), so there is rarely a
+reason to call it. The current value of every key stays, and the store
+revision does not change.
+
+```sql
+SELECT pgraft.kv_compact(1200);
+```
+
+**Returns:** `true` when the compaction has been applied on the leader, or
+SQL `NULL` when it was not confirmed within `pgraft.write_timeout`. See
+[Waiting for a commit](#waiting-for-a-commit). A revision that the store has
+not reached is an error, and so is one that the history no longer reaches
+back to (SQLSTATE `PR001`).
+
+!!! note "Leader Only"
+    Must be called on the leader node.
+
+---
+
 ### `pgraft.kv_compact()`
-Does nothing and returns `true`. A deleted key's space is freed when it is
-deleted, so there is nothing to compact; the function is kept so that
+Without a revision, does nothing and returns `true`. It is kept so that
 callers written for earlier releases keep working.
 
 ```sql
@@ -1023,6 +1128,90 @@ SELECT pgraft.kv_reset();
 
 !!! danger "Destructive Operation"
     This deletes all key-value data. Use with caution.
+
+---
+
+## Watches
+
+A watch follows the changes of the key/value store without reading it again
+and again. Every node keeps a history of the recent changes, and it is the
+same on all of them, so a watch works on any member, learners included, and
+can move from one to another.
+
+A client that follows a prefix does this:
+
+1. Read the prefix and note the store revision of the read.
+2. Ask for the changes after that revision, waiting for some to arrive.
+3. Apply them, note the revision of the `progress` row, and go back to
+   step 2 with it.
+
+```sql
+SELECT count, revision FROM pgraft.kv_count_prefix('members/');     -- 31
+SELECT * FROM pgraft.kv_get_prefix('members/', at_revision => 31);
+SELECT * FROM pgraft.kv_watch_prefix('members/', 31,
+                                     wait_ms => 10000, progress => true);
+```
+
+The count comes first because it reports the revision also when the prefix
+has no keys.
+
+- **Resuming.** The revision is all a client has to remember. After a lost
+  connection or a restart, also on another node, the call with the last
+  revision returns exactly what was missed, in order and once. A node that
+  lags behind returns the rest once it has applied it.
+- **Too late.** If the changes after that revision are no longer kept, the
+  call fails with SQLSTATE `PR001` instead of leaving something out. The
+  client then starts again with step 1. How far back the history goes is set
+  with `pgraft.history_revisions` and `pgraft.history_max_bytes`; see
+  [History of changes](configuration.md#history-of-changes).
+- **Progress.** The `progress` row also moves on when other keys change.
+  Without it, a client whose prefix is seldom written would keep an old
+  revision until it is no longer available.
+- **Waiting.** With `wait_ms` the call returns as soon as there is a change,
+  or without rows when the time is over. A cancel request or
+  `statement_timeout` ends the wait. The session is busy while it waits,
+  and like any long query it holds back vacuum in its database, so prefer
+  waits of some seconds in a loop to `-1`.
+- **Restart and snapshots.** The history is saved with the store and is part
+  of a raft snapshot. A node that restarts, crashes or catches up from a
+  snapshot therefore serves a watch as before.
+- **Reset.** `pgraft.kv_reset()` clears this node's history with its store,
+  and revisions start again from 1. A call that is waiting then fails. After
+  a reset a revision noted earlier means nothing on that node until it has
+  caught up.
+- **Out of memory.** A node that runs out of shared memory drops its own
+  history rather than fail to apply a write, and says so in the server log.
+  Watches that need it fail there with `PR001`, and can go on with another
+  node.
+
+### Notifications
+
+A session can also be told that something has changed, with PostgreSQL's
+`LISTEN`, and need not wait in a query. Set
+[`pgraft.notify_database`](configuration.md#history-of-changes) on the nodes
+where this is wanted; a background worker then sends a notification on the
+channel `pgraft_kv` in that database for each revision:
+
+```sql
+LISTEN pgraft_kv;
+-- Asynchronous notification "pgraft_kv" with payload
+-- "{"revision": 32, "changes": 1, "type": "put", "key": "members/n3"}"
+```
+
+| Member     | Description |
+|------------|-------------|
+| `revision` | Store revision of the write |
+| `changes`  | Number of keys it changed |
+| `type`     | `put` or `delete`; only if `changes` is 1 |
+| `key`      | The key; only if `changes` is 1 |
+
+A payload with `revision` alone means that changes may have gone
+unannounced, for instance because the worker has just started. PostgreSQL
+does not keep notifications for a session that is not connected. So take a
+notification as a hint to call a watch function with the last revision seen,
+not as the change itself, and call it once after `LISTEN` too. Notifications
+are sent on every node that has the setting, followers included, but not on
+a PostgreSQL standby.
 
 ---
 
@@ -1083,7 +1272,8 @@ HINT:  A read that is not consistent returns what this node has applied, which m
 
 `pgraft.kv_put()`, `pgraft.kv_delete()`, `pgraft.kv_put_if()`,
 `pgraft.kv_delete_if()`, `pgraft.kv_delete_prefix()`, `pgraft.kv_txn()`,
-`pgraft.add_node()` and `pgraft.remove_node()` hand their change to the
+`pgraft.kv_compact(revision)`, `pgraft.add_node()` and
+`pgraft.remove_node()` hand their change to the
 background worker and wait until it has been committed and applied on the
 leader. The wait is the same for all of them:
 

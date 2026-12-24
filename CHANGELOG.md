@@ -13,6 +13,21 @@ maintained on the `V2_STABLE` branch.
 
 ### Added
 
+- Watches on the key/value store. Every node keeps a history of the
+  recent changes, the same on all of them.
+  `pgraft.kv_watch(key, after_revision)`, `pgraft.kv_watch_range()` and
+  `pgraft.kv_watch_prefix()` return the changes made after a revision, in
+  order, with the value before each. A client that passes the last
+  revision it has seen gets exactly what it missed, on any member, also
+  after a change of leader, a restart or a snapshot. With `wait_ms` the
+  functions wait for the first change. A revision that is no longer kept
+  is an error with SQLSTATE `PR001` that names the oldest one available.
+  The leader compacts the history on every node when it outgrows
+  `pgraft.history_revisions` (default 10000) or
+  `pgraft.history_max_bytes` (default 64 MB); `pgraft.kv_compact(revision)`
+  does so by hand, and `pgraft.kv_history()` shows what is kept. With
+  `pgraft.notify_database` set, a background worker also announces every
+  revision with `NOTIFY` on the channel `pgraft_kv` (#92).
 - The key/value store can be read and deleted by range.
   `pgraft.kv_range(start_key, end_key)` and
   `pgraft.kv_get_prefix(prefix)` return the keys with their values and
@@ -20,7 +35,8 @@ maintained on the `V2_STABLE` branch.
   `max_keys` limits the rows, `start_after` reads the next page and
   `keys_only` leaves out the values; every row reports the number of keys
   in the range, whether more are left and the store revision of the read.
-  `at_revision` makes a read fail unless the store is at that revision.
+  `at_revision` reads the store as it was at a past revision, as far back
+  as its history goes.
   `pgraft.kv_count_range()` and `pgraft.kv_count_prefix()` return only
   the number of keys and the revision.
   `pgraft.kv_delete_prefix(prefix)` deletes every key under a prefix as
@@ -65,12 +81,12 @@ maintained on the `V2_STABLE` branch.
   its slot. It now lives in dynamic shared memory that grows and shrinks
   with its contents: a value may be as large as fits in a raft entry of
   `pgraft.max_request_bytes`, the store may grow to
-  `pgraft.quota_backend_bytes`, and a deleted key's space is free at
-  once. Both settings existed but did nothing; the leader now applies
+  `pgraft.quota_backend_bytes`, and a deleted key no longer counts
+  towards it. Both settings existed but did nothing; the leader now applies
   them, and a write beyond either fails with an error.
   `pgraft.kv_list_keys()` returns the keys in byte order,
   `pgraft.kv_get_stats()` and `pgraft.kv_store_status` have a
-  `total_bytes` column, and `pgraft.kv_compact()` does nothing. Snapshots
+  `total_bytes` column, and `pgraft.kv_compact()` without a revision does nothing. Snapshots
   and `kv_store.dat` carry the whole store in a new layout. The file is
   no longer rewritten for every write: it is saved at most once a second
   and at shutdown, and after a crash the raft log supplies what it lacks

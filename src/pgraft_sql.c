@@ -1368,6 +1368,8 @@ pgraft_command_type_name(COMMAND_TYPE type)
 			return "kv_delete";
 		case COMMAND_KV_TXN:
 			return "kv_txn";
+		case COMMAND_KV_COMPACT:
+			return "kv_compact";
 		case COMMAND_TRANSFER_LEADERSHIP:
 			return "transfer_leadership";
 	}

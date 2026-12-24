@@ -4,6 +4,7 @@
 #include "postgres.h"
 #include "storage/shmem.h"
 #include "port/atomics.h"
+#include "storage/condition_variable.h"
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
 
@@ -54,8 +55,10 @@ typedef struct pgraft_kv_entry
 	int64_t		create_revision;	/* Store revision that created the key */
 	int64_t		mod_revision;	/* Store revision that last changed it */
 	int64_t		lease_id;		/* Reserved; 0 */
+	int64_t		event_seq;		/* Its event in the history, or 0 */
 	uint32		key_len;
 	uint32		value_len;
+	bool		superseded;		/* Out of the store; the history keeps it */
 	char		data[FLEXIBLE_ARRAY_MEMBER];
 } pgraft_kv_entry_t;
 
@@ -64,6 +67,50 @@ typedef struct pgraft_kv_entry
 
 /* Revision of a store that has never been written to, as in etcd */
 #define PGRAFT_KV_FIRST_REVISION	1
+
+/*
+ * The history: one event for each key a write changed, in the order the
+ * changes were applied, so in revision order.
+ *
+ * An event has no copy of the data.  "entry" is the entry a put stored, and
+ * is invalid for a delete.  "prev" is the entry the change replaced or
+ * deleted, and is invalid if there was none.  An entry that leaves the store
+ * is not freed but handed to the event that replaced it, as its prev, and is
+ * freed together with that event.  So every entry that is no longer in the
+ * store is the prev of exactly one event, and dropping the oldest event frees
+ * its prev and nothing else.
+ *
+ * compact_revision has etcd's meaning: every event of that revision and later
+ * ones is kept, and none before it, and the store can be read as it was at
+ * any revision from it on.  It is one more than the store revision when no
+ * event is kept at all.  The events of one revision are kept or dropped
+ * together.
+ *
+ * The history is part of the store: it is compacted by a raft entry, which
+ * the leader proposes when the history outgrows its settings, and it is
+ * saved, and carried by snapshots, with the store.  So every node has the
+ * same history.  The one exception is a node that runs out of shared memory:
+ * it drops its own history rather than fail to apply a write, and its
+ * compact_revision then says so.
+ */
+typedef struct pgraft_kv_event
+{
+	int64_t		revision;
+	dsa_pointer entry;
+	dsa_pointer prev;
+} pgraft_kv_event_t;
+
+typedef struct pgraft_kv_history
+{
+	dsa_pointer events;			/* ring of pgraft_kv_event_t[capacity] */
+	int64_t		capacity;		/* a power of two, or 0 */
+	int64_t		head;			/* position of the oldest event */
+	int64_t		num_events;
+	int64_t		first_seq;		/* number of the oldest event, from 1 */
+	int64_t		bytes;			/* what it adds to an image of the store */
+	int64_t		compact_revision;
+	bool		lost;			/* no room for an event of this write */
+} pgraft_kv_history_t;
 
 /*
  * The outcome of a transaction, kept for the backend that waits for it.
@@ -110,6 +157,7 @@ typedef struct pgraft_kv_store
 	int64_t		total_operations;	/* Total number of operations performed */
 	int64_t		last_applied_index;	/* Last Raft log index applied to store */
 	int64_t		revision;			/* Store revision; see pgraft_kv_entry */
+	pgraft_kv_history_t history;	/* Recent changes */
 
 	/* Statistics */
 	int64_t		puts;				/* Number of PUT operations */
@@ -150,6 +198,13 @@ typedef struct pgraft_kv_store
 	 */
 	pg_atomic_uint64 changes;
 	pg_atomic_uint64 saved_changes;
+
+	/*
+	 * Copy of revision that can be read without a lock, from any thread, and
+	 * what processes waiting for it to change sleep on.
+	 */
+	pg_atomic_uint64 revision_atomic;
+	ConditionVariable revision_cv;
 } pgraft_kv_store_t;
 
 /* Store counters, for the statistics functions */
@@ -202,8 +257,8 @@ typedef struct pgraft_kv_range_options
 	bool		count_only;		/* return no items, only their number */
 
 	/*
-	 * Store revision to read at, or 0 for the current one.  Only the current
-	 * state is kept, so any other revision is refused.
+	 * Store revision to read at, or 0 for the current one.  A past one can be
+	 * read as far back as the history goes.
 	 */
 	int64_t		revision;
 } pgraft_kv_range_options_t;
@@ -212,11 +267,68 @@ typedef struct pgraft_kv_range_options
 typedef struct pgraft_kv_range_result
 {
 	int64_t		revision;		/* store revision of that state */
+	int64_t		oldest_revision;	/* oldest one that can be read */
 	int64_t		count;			/* keys in the range, whatever the limit */
 	bool		more;			/* the limit left some of them out */
 	int64_t		nitems;
 	pgraft_kv_item_t *items;	/* in key order; NULL if there are none */
 } pgraft_kv_range_result_t;
+
+/*
+ * One change, as returned by pgraft_kv_read_events().  Changes of the same
+ * revision were made by one write.
+ *
+ * For a delete kv has the key and the revision of the delete in mod_revision,
+ * as in etcd; its value is NULL and its other numbers are 0.
+ */
+typedef struct pgraft_kv_event_item
+{
+	int			type;			/* PGRAFT_KV_PUT or PGRAFT_KV_DELETE */
+	int64_t		revision;
+	pgraft_kv_item_t kv;
+	bool		has_prev;		/* the key existed before */
+	int64_t		prev_revision;	/* its mod_revision then, or 0 */
+	pgraft_kv_item_t prev;		/* set only if has_prev and want_prev */
+} pgraft_kv_event_item_t;
+
+/* How to read events; all zero returns every event with its value */
+typedef struct pgraft_kv_event_options
+{
+	/*
+	 * Stop once this many events, or this many bytes of keys and values, have
+	 * been collected; 0: no limit.  A revision is never split, so there can be
+	 * more of both by what is left of the last revision.
+	 */
+	int64_t		limit;
+	size_t		max_bytes;
+	bool		keys_only;		/* leave out the values */
+	bool		want_prev;		/* return the previous entry too */
+} pgraft_kv_event_options_t;
+
+typedef struct pgraft_kv_event_result
+{
+	int64_t		store_revision;
+	int64_t		oldest_revision;	/* oldest one whose events are kept */
+
+	/*
+	 * Every event of the range up to and including this revision has been
+	 * returned, now or before: pass it as after_revision the next time.  It
+	 * moves on also when no event was in the range.
+	 */
+	int64_t		revision;
+	bool		more;			/* a limit ended the read before the end */
+	int64_t		nevents;
+	pgraft_kv_event_item_t *events; /* in revision order; NULL if none */
+} pgraft_kv_event_result_t;
+
+/* What the history holds, for pgraft.kv_history() */
+typedef struct pgraft_kv_history_stats
+{
+	int64_t		oldest_revision;
+	int64_t		revision;
+	int64_t		num_events;
+	int64_t		bytes;
+} pgraft_kv_history_stats_t;
 
 /*
  * A transaction, with the shape of etcd's Txn: if every compare holds the
@@ -329,6 +441,13 @@ typedef struct pgraft_kv_txn_result
 #define PGRAFT_KV_FUTURE_REVISION	(-5)	/* not reached yet */
 #define PGRAFT_KV_PAST_REVISION		(-6)	/* no longer kept */
 
+/*
+ * SQLSTATE for a revision that has been compacted away.  It is pgraft's own,
+ * so that a client can tell this error, after which it has to read the
+ * current state, from every other one.
+ */
+#define PGRAFT_ERRCODE_COMPACTED	MAKE_SQLSTATE('P','R','0','0','1')
+
 /* Key/Value store functions */
 void		pgraft_kv_init_shared_memory(void);
 pgraft_kv_store_t *pgraft_kv_get_store(void);
@@ -363,6 +482,69 @@ bool		pgraft_kv_get_entry(const char *key, pgraft_kv_item_t *item,
 int64_t		pgraft_kv_get_revision(void);
 
 /*
+ * The same without a lock, so also on a thread that is not PostgreSQL's.  It
+ * is 0 until the store has been read (see pgraft_kv_startup()).
+ */
+int64_t		pgraft_kv_peek_revision(void);
+
+/*
+ * Read the events of a range after after_revision, in revision order, out of
+ * one state of the store.  after_revision is the last revision the caller has
+ * seen, or 0 to start from the first write.  One that the store has not
+ * reached yet gives no events and is not an error: the node may lag behind.
+ *
+ * Returns PGRAFT_KV_OK and fills *result, whose contents are palloc'd, or
+ * PGRAFT_KV_PAST_REVISION if events after after_revision have been compacted
+ * away, with only store_revision and oldest_revision set.  The history can
+ * then be followed from after_revision = oldest_revision - 1.
+ *
+ * A caller that serves many watchers need not call this for each of them.
+ * Compare pgraft_kv_peek_revision() with the revision last served, read the
+ * new events once with the range {"", 0, NULL, 0}, and give each watcher
+ * those whose key pgraft_kv_range_has_key() finds in its range.  Only a
+ * watcher that starts in the past needs a read of its own.
+ */
+int			pgraft_kv_read_events(const pgraft_kv_range_t *range,
+								  int64_t after_revision,
+								  const pgraft_kv_event_options_t *options,
+								  pgraft_kv_event_result_t *result);
+bool		pgraft_kv_range_has_key(const pgraft_kv_range_t *range,
+									const char *key, size_t key_len);
+
+/*
+ * Like pgraft_kv_read_events(), but if there is no event yet wait for one,
+ * for at most timeout_ms milliseconds (0: do not wait, -1: no limit).  Ended
+ * by a cancel request.  Returns with no events when the time is over.
+ */
+int			pgraft_kv_wait_events(const pgraft_kv_range_t *range,
+								  int64_t after_revision,
+								  const pgraft_kv_event_options_t *options,
+								  int timeout_ms,
+								  pgraft_kv_event_result_t *result);
+
+/*
+ * Compaction of the history.
+ *
+ * pgraft_kv_queue_compaction() queues a compaction to a revision for the
+ * background worker like pgraft_kv_queue_operation().  It raises an ERROR if
+ * the revision has been compacted already or has not been reached.
+ *
+ * pgraft_kv_compaction_target() returns the revision to compact to for the
+ * history to be back within its settings, or 0 if it is not beyond them.
+ *
+ * pgraft_kv_apply_compaction() applies a committed compaction.  Returns
+ * PGRAFT_KV_OK, also if there is nothing left to drop, or PGRAFT_KV_REJECTED
+ * for a revision the store has not reached, on every node alike.
+ *
+ * pgraft_kv_shed_history() drops this node's history to free shared memory.
+ */
+int			pgraft_kv_queue_compaction(int64_t revision, const char *client_id);
+int64_t		pgraft_kv_compaction_target(void);
+int			pgraft_kv_apply_compaction(int64_t revision, int64_t log_index);
+void		pgraft_kv_shed_history(void);
+void		pgraft_kv_get_history_stats(pgraft_kv_history_stats_t *stats);
+
+/*
  * Set *range to every key that starts with prefix.  The range ends at the
  * prefix's successor: the prefix with its last byte that is not 0xff raised
  * by one and what follows it dropped.  A prefix that is empty or all 0xff has
@@ -380,7 +562,8 @@ void		pgraft_kv_range_after(pgraft_kv_range_t *range, const char *key);
 /*
  * Read a range out of one state of the store.  Returns PGRAFT_KV_OK and fills
  * *result, whose items are palloc'd, or returns PGRAFT_KV_FUTURE_REVISION or
- * PGRAFT_KV_PAST_REVISION with only result->revision, the store's own, set.
+ * PGRAFT_KV_PAST_REVISION with only result->revision, the store's own, and
+ * result->oldest_revision set.
  */
 int			pgraft_kv_read_range(const pgraft_kv_range_t *range,
 								 const pgraft_kv_range_options_t *options,

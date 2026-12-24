@@ -66,7 +66,8 @@ END
 $$;
 SELECT pgraft.kv_exists('regress_kv/huge') AS huge_exists;
 
--- Deleting a key gives its space back at once; there is nothing to compact.
+-- Deleting a key gives its space back to the store.  kv_compact() without a
+-- revision does nothing.
 SELECT bool_and(pgraft.kv_delete(k)) AS deleted
   FROM json_array_elements_text(pgraft.kv_list_keys()::json) AS k
  WHERE k LIKE 'regress\_kv/%';
@@ -297,23 +298,20 @@ SELECT count, revision - :rng0 AS revision FROM pgraft.kv_count_prefix('regress_
 SELECT count, revision - :rng0 AS revision
   FROM pgraft.kv_count_range('regress_rng/a', 'regress_rng/c');
 
--- A read at the current revision is a read of the store as it is; no other
--- revision can be read.
+-- A read at the current revision is a read of the store as it is, and one at
+-- a past revision of the store as it was then.  A later one cannot be read.
 SELECT (SELECT count(*) FROM pgraft.kv_get_prefix('regress_rng/', at_revision => :rng0 + 7)) AS rows,
        (SELECT count FROM pgraft.kv_count_prefix('regress_rng/', :rng0 + 7)) AS count;
 
+SELECT key, value, count, revision - :rng0 AS revision
+  FROM pgraft.kv_get_prefix('regress_rng/', at_revision => :rng0 + 3);
+
 DO $$
-DECLARE
-    delta int;
 BEGIN
-    FOREACH delta IN ARRAY ARRAY[-1, 1] LOOP
-        BEGIN
-            PERFORM pgraft.kv_get_prefix('regress_rng/', at_revision => pgraft.kv_revision() + delta);
-        EXCEPTION
-            WHEN object_not_in_prerequisite_state THEN
-                RAISE NOTICE '%', regexp_replace(SQLERRM, '[0-9]+', 'N');
-        END;
-    END LOOP;
+    PERFORM pgraft.kv_get_prefix('regress_rng/', at_revision => pgraft.kv_revision() + 1);
+EXCEPTION
+    WHEN object_not_in_prerequisite_state THEN
+        RAISE NOTICE '%', regexp_replace(SQLERRM, '[0-9]+', 'N');
 END
 $$;
 

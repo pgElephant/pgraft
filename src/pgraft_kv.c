@@ -55,7 +55,8 @@ static dsa_area *kv_area = NULL;
  * instance on the host, cleared on reboot, and open to symlink attacks.  The
  * old file is never read: its contents may belong to another instance.
  *
- * The file holds a header, the entries in key order and a CRC.  It is
+ * The file holds a header, the entries in key order, the history of recent
+ * changes and a CRC.  It is
  * written to a temporary file, fsync'd and renamed into place with
  * durable_rename(), and writers are serialized by the store's persistence
  * lock so that an older image can never overwrite a newer one.
@@ -82,11 +83,11 @@ static dsa_area *kv_area = NULL;
 #define PGRAFT_KV_INDEX_MIN			1024
 
 /*
- * Image header.  revision is the store revision.  The reserved fields are
- * zero for now.  They leave room for more store-wide state (the next lease
- * ID, the sizes of sections that follow the entries, such as leases or a
- * history of changes) without a new layout: an image written today reads as
- * one with no such sections.
+ * Image header.  revision is the store revision.  Two sections can follow the
+ * entries: the leases, and the history (see pgraft_kv_file_event).  Their
+ * fields are zero in an image that has none, also in one written before there
+ * were any.  A compact_revision of zero stands for "nothing before the next
+ * revision", which is what an image without a history knows.
  */
 typedef struct pgraft_kv_file_header
 {
@@ -102,7 +103,12 @@ typedef struct pgraft_kv_file_header
 	int64		deletes;
 	int64		gets;
 	int64		revision;
-	int64		reserved[7];
+	int64		num_leases;		/* reserved for leases; 0 */
+	int64		lease_section_bytes;	/* likewise */
+	int64		num_events;
+	int64		history_section_bytes;
+	int64		compact_revision;
+	int64		reserved[2];
 } pgraft_kv_file_header;
 
 /* Precedes each entry's key and value bytes, which carry no terminators */
@@ -120,6 +126,39 @@ typedef struct pgraft_kv_file_entry
 } pgraft_kv_file_entry;
 
 /*
+ * An event of the history section, followed by its key.  Then come the
+ * entries it needs that are nowhere else in the image, each as a
+ * pgraft_kv_file_entry and the value, without the key: the one a put stored,
+ * unless it is still in the store (EVENT_CURRENT), and the one it replaced,
+ * if the event that stored that one is no longer kept (EVENT_PREV_HERE).  If
+ * it is kept, prev_event is its position in the section, and -1 otherwise.
+ */
+typedef struct pgraft_kv_file_event
+{
+	int64		revision;
+	int64		prev_event;
+	uint32		type;			/* PGRAFT_KV_PUT or PGRAFT_KV_DELETE */
+	uint32		flags;
+	uint32		key_len;
+	uint32		reserved;
+} pgraft_kv_file_event;
+
+#define PGRAFT_KV_EVENT_CURRENT		0x01
+#define PGRAFT_KV_EVENT_PREV_HERE	0x02
+
+/*
+ * What the history adds to an image: for each event itself and its key, and
+ * for each entry it keeps that is no longer in the store its header and value.
+ */
+#define PGRAFT_KV_EVENT_BYTES(key_len) \
+	((int64_t) sizeof(pgraft_kv_file_event) + (int64_t) (key_len))
+#define PGRAFT_KV_SUPERSEDED_BYTES(value_len) \
+	((int64_t) sizeof(pgraft_kv_file_entry) + (int64_t) (value_len))
+
+/* Smallest history ring, in events; a power of two */
+#define PGRAFT_KV_HISTORY_MIN		1024
+
+/*
  * What an entry adds to the store's size, total_bytes: its key, its value
  * and its header in an image.  Counting the header makes total_bytes the size
  * of the store on disk and in a snapshot, less the image's own header and
@@ -134,7 +173,11 @@ typedef struct pgraft_kv_file_entry
  */
 #define PGRAFT_KV_STORE_BYTES_MAX	(INT64CONST(0x7FFFFFFF) - 64 * 1024 * 1024)
 
+/* The store and its history together; a snapshot leaves out what is more. */
+#define PGRAFT_KV_IMAGE_BYTES_MAX	(INT64CONST(0x7FFFFFFF) - 32 * 1024 * 1024)
+
 static int	pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path);
+static void pgraft_kv_history_init(pgraft_kv_history_t *history, int64_t compact_revision);
 
 /* Path of the persisted store; computed once per process. */
 static const char *
@@ -192,6 +235,9 @@ pgraft_kv_init_shared_memory(void)
 		pg_atomic_init_u64(&g_kv_store->log_position, 0);
 		pg_atomic_init_u64(&g_kv_store->changes, 0);
 		pg_atomic_init_u64(&g_kv_store->saved_changes, 0);
+		pg_atomic_init_u64(&g_kv_store->revision_atomic, 0);
+		ConditionVariableInit(&g_kv_store->revision_cv);
+		pgraft_kv_history_init(&g_kv_store->history, PGRAFT_KV_FIRST_REVISION);
 
 		elog(DEBUG1, "pgraft: key/value store initialized");
 	}
@@ -266,7 +312,10 @@ pgraft_kv_attach(void)
 
 			/* A file that is missing or not valid is not tried again. */
 			if (rc != PGRAFT_KV_NO_MEMORY)
+			{
 				store->loaded = true;
+				pg_atomic_write_u64(&store->revision_atomic, (uint64) store->revision);
+			}
 		}
 		LWLockRelease(store->lock);
 
@@ -307,12 +356,11 @@ pgraft_kv_entry_at(dsa_pointer dp)
  * before the keys it starts.  Caller holds the store lock.
  */
 static int64_t
-pgraft_kv_search(pgraft_kv_store_t *store, const char *key, size_t key_len,
-				 bool *found)
+pgraft_kv_search_index(const dsa_pointer *index, int64_t nentries,
+					   const char *key, size_t key_len, bool *found)
 {
-	dsa_pointer *index = pgraft_kv_index(store);
 	int64_t		lo = 0;
-	int64_t		hi = store->num_entries;
+	int64_t		hi = nentries;
 
 	*found = false;
 	while (lo < hi)
@@ -338,6 +386,14 @@ pgraft_kv_search(pgraft_kv_store_t *store, const char *key, size_t key_len,
 			hi = mid;
 	}
 	return lo;
+}
+
+static int64_t
+pgraft_kv_search(pgraft_kv_store_t *store, const char *key, size_t key_len,
+				 bool *found)
+{
+	return pgraft_kv_search_index(pgraft_kv_index(store), store->num_entries,
+								  key, key_len, found);
 }
 
 /*
@@ -458,10 +514,236 @@ pgraft_kv_bytes_cmp(const char *a, size_t alen, const char *b, size_t blen)
 }
 
 /*
+ * The history of changes (see pgraft_kv_event in pgraft_kv.h).
+ */
+static void
+pgraft_kv_history_init(pgraft_kv_history_t *history, int64_t compact_revision)
+{
+	memset(history, 0, sizeof(*history));
+	history->events = InvalidDsaPointer;
+	history->first_seq = 1;
+	history->compact_revision = compact_revision;
+}
+
+/* The i-th oldest event.  Caller holds the store lock. */
+static inline pgraft_kv_event_t *
+pgraft_kv_event_at(const pgraft_kv_history_t *history, int64_t i)
+{
+	pgraft_kv_event_t *ring = (pgraft_kv_event_t *)
+		dsa_get_address(kv_area, history->events);
+
+	return &ring[(history->head + i) & (history->capacity - 1)];
+}
+
+/* The entry that has an event's key: a delete has only the previous one. */
+static inline pgraft_kv_entry_t *
+pgraft_kv_event_key_entry(const pgraft_kv_event_t *event)
+{
+	return pgraft_kv_entry_at(event->entry != InvalidDsaPointer ?
+							  event->entry : event->prev);
+}
+
+/* Free the entries only the history has, and the ring. */
+static void
+pgraft_kv_history_clear(pgraft_kv_history_t *history)
+{
+	int64_t		i;
+
+	for (i = 0; i < history->num_events; i++)
+	{
+		pgraft_kv_event_t *event = pgraft_kv_event_at(history, i);
+
+		if (event->prev != InvalidDsaPointer)
+			dsa_free(kv_area, event->prev);
+	}
+	if (history->events != InvalidDsaPointer)
+		dsa_free(kv_area, history->events);
+
+	history->events = InvalidDsaPointer;
+	history->capacity = 0;
+	history->head = 0;
+	/* Not reused, so that entries still in the store name no other event. */
+	history->first_seq += history->num_events;
+	history->num_events = 0;
+	history->bytes = 0;
+}
+
+/*
+ * By how much the history shrinks when event, the oldest one, is dropped: the
+ * event itself and the entry it replaced, which nothing else has any more.
+ */
+static int64_t
+pgraft_kv_event_cost(const pgraft_kv_event_t *event)
+{
+	int64_t		cost = PGRAFT_KV_EVENT_BYTES(pgraft_kv_event_key_entry(event)->key_len);
+
+	if (event->prev != InvalidDsaPointer)
+		cost += PGRAFT_KV_SUPERSEDED_BYTES(pgraft_kv_entry_at(event->prev)->value_len);
+	return cost;
+}
+
+/*
+ * Drop every event before revision.  Caller holds the store lock exclusively.
+ */
+static void
+pgraft_kv_compact_history_locked(pgraft_kv_store_t *store, int64_t revision)
+{
+	pgraft_kv_history_t *history = &store->history;
+
+	while (history->num_events > 0)
+	{
+		pgraft_kv_event_t *event = pgraft_kv_event_at(history, 0);
+
+		if (event->revision >= revision)
+			break;
+		history->bytes -= pgraft_kv_event_cost(event);
+		if (event->prev != InvalidDsaPointer)
+			dsa_free(kv_area, event->prev);
+		history->head = (history->head + 1) & (history->capacity - 1);
+		history->first_seq++;
+		history->num_events--;
+	}
+	history->compact_revision = Max(history->compact_revision, revision);
+}
+
+/*
+ * Drop the whole history to get its memory back.  This makes it differ from
+ * that of the other nodes, which compact_revision shows.  Caller holds the
+ * store lock exclusively and is not in the middle of a change.
+ */
+static void
+pgraft_kv_shed_history_locked(pgraft_kv_store_t *store)
+{
+	if (store->history.num_events == 0)
+		return;
+
+	ereport(WARNING,
+			(errcode(ERRCODE_OUT_OF_MEMORY),
+			 errmsg("pgraft_kv: dropping the history of the key/value store on this node to free shared memory"),
+			 errdetail("It held " INT64_FORMAT " changes, from revision " INT64_FORMAT " on. A watch on this node can start only after revision " INT64_FORMAT ".",
+					   store->history.num_events,
+					   store->history.compact_revision, store->revision)));
+	pgraft_kv_history_clear(&store->history);
+	store->history.compact_revision = store->revision + 1;
+	pg_atomic_fetch_add_u64(&store->changes, 1);
+}
+
+/*
+ * Make room for nevents more events, before the first change of a write.
+ *
+ * This is where the history allocates, so that recording an event cannot
+ * fail half way through a write.  If there is no memory the history is
+ * dropped, and if that does not help the write goes unrecorded: see
+ * pgraft_kv_record_event_locked().  A ring that has become much too large is
+ * replaced as well.  Caller holds the store lock exclusively.
+ */
+static void
+pgraft_kv_reserve_events_locked(pgraft_kv_store_t *store, int64_t nevents)
+{
+	pgraft_kv_history_t *history = &store->history;
+	int64_t		needed = history->num_events + nevents;
+	int64_t		capacity = PGRAFT_KV_HISTORY_MIN;
+	bool		grow = needed > history->capacity;
+	dsa_pointer newdp;
+	pgraft_kv_event_t *ring;
+	int64_t		i;
+
+	if (!grow && (history->capacity <= PGRAFT_KV_HISTORY_MIN ||
+				  needed > history->capacity / 8))
+		return;
+
+	while (capacity < needed)
+		capacity *= 2;
+	newdp = dsa_allocate_extended(kv_area,
+								  (size_t) capacity * sizeof(pgraft_kv_event_t),
+								  DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	if (newdp == InvalidDsaPointer)
+	{
+		if (grow && history->num_events > 0)
+		{
+			pgraft_kv_shed_history_locked(store);
+			pgraft_kv_reserve_events_locked(store, nevents);
+		}
+		return;
+	}
+
+	ring = (pgraft_kv_event_t *) dsa_get_address(kv_area, newdp);
+	for (i = 0; i < history->num_events; i++)
+		ring[i] = *pgraft_kv_event_at(history, i);
+	if (history->events != InvalidDsaPointer)
+		dsa_free(kv_area, history->events);
+	history->events = newdp;
+	history->capacity = capacity;
+	history->head = 0;
+}
+
+/*
+ * Record a change that is part of the write producing "revision": entry is
+ * the one a put stored and prev the one that left the store; either may be
+ * invalid, but not both.  The history takes over prev.  Caller holds the
+ * store lock exclusively and has reserved room.  Nothing here can fail: if
+ * there is no room after all the whole history is dropped, since one with a
+ * gap would be wrong, and pgraft_kv_set_revision_locked() notes that it
+ * begins after this write.
+ */
+static void
+pgraft_kv_record_event_locked(pgraft_kv_store_t *store, int64_t revision,
+							  dsa_pointer entry, dsa_pointer prev)
+{
+	pgraft_kv_history_t *history = &store->history;
+	pgraft_kv_event_t *event;
+
+	if (history->lost || history->num_events >= history->capacity)
+	{
+		if (!history->lost)
+			pgraft_kv_history_clear(history);
+		history->lost = true;
+		if (prev != InvalidDsaPointer)
+			dsa_free(kv_area, prev);
+		return;
+	}
+
+	event = pgraft_kv_event_at(history, history->num_events);
+	event->revision = revision;
+	event->entry = entry;
+	event->prev = prev;
+	if (entry != InvalidDsaPointer)
+		pgraft_kv_entry_at(entry)->event_seq = history->first_seq + history->num_events;
+	if (prev != InvalidDsaPointer)
+		pgraft_kv_entry_at(prev)->superseded = true;
+	history->num_events++;
+	history->bytes += pgraft_kv_event_cost(event);
+}
+
+/*
+ * Move the store to the revision of the write just made.  Every write that
+ * changed the store ends here.  Caller holds the store lock exclusively, and
+ * wakes those who wait on revision_cv once it has released it.
+ */
+static void
+pgraft_kv_set_revision_locked(pgraft_kv_store_t *store, int64_t revision)
+{
+	store->revision = revision;
+	pg_atomic_write_u64(&store->revision_atomic, (uint64) revision);
+
+	if (store->history.lost)
+	{
+		store->history.lost = false;
+		store->history.compact_revision = revision + 1;
+		ereport(WARNING,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("pgraft_kv: out of shared memory for the history of the key/value store"),
+				 errdetail("A watch on this node can start only after revision " INT64_FORMAT ".",
+						   revision)));
+	}
+}
+
+/*
  * Put the new entry newdp where pos says its key is (found) or belongs, as
  * the write that produces store revision "revision".  The caller holds the
- * store lock exclusively, has made room in the index array, and sets the
- * store's revision.  Nothing here can fail.
+ * store lock exclusively, has made room in the index array and the history,
+ * and sets the store's revision with pgraft_kv_set_revision_locked().
+ * Nothing here can fail.
  */
 static void
 pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
@@ -470,6 +752,7 @@ pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
 {
 	pgraft_kv_entry_t *entry = pgraft_kv_entry_at(newdp);
 	dsa_pointer *index = pgraft_kv_index(store);
+	dsa_pointer olddp = InvalidDsaPointer;
 
 	entry->updated_at = timestamp;
 	entry->log_index = log_index;
@@ -477,14 +760,14 @@ pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
 
 	if (found)
 	{
-		/* Replace the entry; the old one's memory is free at once. */
+		/* Replace the entry; the old one goes to the history. */
 		pgraft_kv_entry_t *old = pgraft_kv_entry_at(index[pos]);
 
 		entry->version = old->version + 1;
 		entry->created_at = old->created_at;
 		entry->create_revision = old->create_revision;
 		store->total_bytes += (int64_t) entry->value_len - (int64_t) old->value_len;
-		dsa_free(kv_area, index[pos]);
+		olddp = index[pos];
 		index[pos] = newdp;
 	}
 	else
@@ -499,14 +782,18 @@ pgraft_kv_place_entry_locked(pgraft_kv_store_t *store, int64_t pos, bool found,
 		store->total_bytes += PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
 	}
 
+	pgraft_kv_record_event_locked(store, revision, newdp, olddp);
+
 	store->puts++;
 	store->total_operations++;
 }
 
 /*
- * Remove n entries, the first of them at pos, and free their memory.  Every
- * delete goes through here.  The caller holds the store lock exclusively and
- * sets the store's revision.  Nothing here can fail.
+ * Remove n entries, the first of them at pos, and hand them to the history.
+ * Every delete goes through here.  The caller holds the store lock
+ * exclusively, has made room in the history, and afterwards moves the store
+ * to the next revision, the one this delete belongs to, with
+ * pgraft_kv_set_revision_locked().  Nothing here can fail.
  */
 static void
 pgraft_kv_remove_entries_locked(pgraft_kv_store_t *store, int64_t pos, int64_t n)
@@ -522,7 +809,8 @@ pgraft_kv_remove_entries_locked(pgraft_kv_store_t *store, int64_t pos, int64_t n
 		pgraft_kv_entry_t *entry = pgraft_kv_entry_at(index[i]);
 
 		store->total_bytes -= PGRAFT_KV_ENTRY_BYTES(entry->key_len, entry->value_len);
-		dsa_free(kv_area, index[i]);
+		pgraft_kv_record_event_locked(store, store->revision + 1,
+									  InvalidDsaPointer, index[i]);
 	}
 
 	/* Close the gap once, not once per entry. */
@@ -701,6 +989,8 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	}
 	if (newdp == InvalidDsaPointer)
 	{
+		/* The history must not cost a write: the next attempt has more room. */
+		pgraft_kv_shed_history_locked(store);
 		LWLockRelease(store->lock);
 		ereport(WARNING,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -709,10 +999,12 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 		return PGRAFT_KV_NO_MEMORY;
 	}
 
+	pgraft_kv_reserve_events_locked(store, 1);
+
 	/* Every put changes the store, so every put is a new revision. */
-	store->revision++;
-	pgraft_kv_place_entry_locked(store, pos, found, newdp, store->revision,
+	pgraft_kv_place_entry_locked(store, pos, found, newdp, store->revision + 1,
 								 log_index, timestamp);
+	pgraft_kv_set_revision_locked(store, store->revision + 1);
 
 	/*
 	 * Only ever advance.  This value is saved with the store and is what we
@@ -722,6 +1014,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t log_index)
 	pgraft_kv_advance_applied_locked(store, log_index);
 
 	LWLockRelease(store->lock);
+	ConditionVariableBroadcast(&store->revision_cv);
 
 	elog(DEBUG1, "pgraft_kv: %s key '%s'", found ? "updated" : "created", key);
 
@@ -781,7 +1074,7 @@ pgraft_kv_get(const char *key, int64_t *version)
  * the same on every node), PGRAFT_KV_REJECTED on invalid input and, for a
  * local change, PGRAFT_KV_PERSIST_FAILED if it could not be saved.
  *
- * The entry's memory is freed at once.
+ * The entry's memory is freed when the history lets go of it.
  */
 int
 pgraft_kv_delete(const char *key, int64_t log_index)
@@ -804,8 +1097,9 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	if (found)
 	{
 		/* Deleting a key that is not there changes nothing: no revision. */
+		pgraft_kv_reserve_events_locked(store, 1);
 		pgraft_kv_remove_entries_locked(store, pos, 1);
-		store->revision++;
+		pgraft_kv_set_revision_locked(store, store->revision + 1);
 
 		/* Shrinking is optional, so its failure does not matter. */
 		(void) pgraft_kv_resize_index(store, store->num_entries);
@@ -825,6 +1119,7 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 		elog(DEBUG1, "pgraft_kv: key '%s' not found for deletion", key);
 		return PGRAFT_KV_NOT_FOUND;
 	}
+	ConditionVariableBroadcast(&store->revision_cv);
 
 	/* A local change has no raft log behind it, so save it now. */
 	if (log_index == 0 && pgraft_kv_save_to_disk(pgraft_kv_persist_path()) != 0)
@@ -951,11 +1246,10 @@ pgraft_kv_range_after(pgraft_kv_range_t *range, const char *key)
 	}
 }
 
-static bool
-pgraft_kv_range_contains(const pgraft_kv_range_t *range, const char *key)
+bool
+pgraft_kv_range_has_key(const pgraft_kv_range_t *range, const char *key,
+						size_t key_len)
 {
-	size_t		key_len = strlen(key);
-
 	return pgraft_kv_bytes_cmp(range->start, range->start_len, key, key_len) <= 0 &&
 		(range->end == NULL ||
 		 pgraft_kv_bytes_cmp(key, key_len, range->end, range->end_len) < 0);
@@ -1026,6 +1320,161 @@ pgraft_kv_collect_range_locked(pgraft_kv_store_t *store,
 }
 
 /*
+ * The position of the first event after revision, or the number of events if
+ * there is none.  Caller holds the store lock.
+ */
+static int64_t
+pgraft_kv_find_event_locked(pgraft_kv_store_t *store, int64_t revision)
+{
+	int64_t		lo = 0;
+	int64_t		hi = store->history.num_events;
+
+	while (lo < hi)
+	{
+		int64_t		mid = lo + (hi - lo) / 2;
+
+		if (pgraft_kv_event_at(&store->history, mid)->revision <= revision)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* A key changed after the revision that is read, and what it was before. */
+typedef struct pgraft_kv_past_key
+{
+	const pgraft_kv_entry_t *key;	/* an entry with that key */
+	int64_t		event;
+	dsa_pointer prev;
+} pgraft_kv_past_key;
+
+/* By key, and for one key the oldest event first. */
+static int
+pgraft_kv_past_key_cmp(const void *a, const void *b)
+{
+	const pgraft_kv_past_key *ka = (const pgraft_kv_past_key *) a;
+	const pgraft_kv_past_key *kb = (const pgraft_kv_past_key *) b;
+	int			cmp = pgraft_kv_bytes_cmp(PGRAFT_KV_ENTRY_KEY(ka->key), ka->key->key_len,
+										  PGRAFT_KV_ENTRY_KEY(kb->key), kb->key->key_len);
+
+	if (cmp == 0)
+		cmp = (ka->event > kb->event) - (ka->event < kb->event);
+	return cmp;
+}
+
+/*
+ * Fill *result from the entries of a range as they were at options->revision,
+ * which the history must reach back to.
+ *
+ * A key that has not changed since is what it is now.  For one that has, the
+ * first change after that revision has the entry it replaced, if any.  So
+ * the keys of the range as it stands are merged with the changed ones, which
+ * costs a pass over the later events and not over the whole history.  Caller
+ * holds the store lock.
+ */
+static void
+pgraft_kv_collect_past_locked(pgraft_kv_store_t *store,
+							  const pgraft_kv_range_t *range,
+							  const pgraft_kv_range_options_t *options,
+							  pgraft_kv_range_result_t *result)
+{
+	pgraft_kv_history_t *history = &store->history;
+	dsa_pointer *index = pgraft_kv_index(store);
+	pgraft_kv_past_key *changed;
+	int64_t		nchanged = 0;
+	int64_t		nalloc = 0;
+	int64_t		pos;
+	int64_t		last;
+	int64_t		i;
+
+	pos = pgraft_kv_find_event_locked(store, options->revision);
+	changed = palloc_extended((Size) Max(history->num_events - pos, 1) * sizeof(pgraft_kv_past_key),
+							  MCXT_ALLOC_HUGE);
+	for (i = pos; i < history->num_events; i++)
+	{
+		pgraft_kv_event_t *event = pgraft_kv_event_at(history, i);
+		pgraft_kv_entry_t *key = pgraft_kv_event_key_entry(event);
+
+		if (!pgraft_kv_range_has_key(range, PGRAFT_KV_ENTRY_KEY(key), key->key_len))
+			continue;
+		changed[nchanged].key = key;
+		changed[nchanged].event = i;
+		changed[nchanged].prev = event->prev;
+		nchanged++;
+	}
+	qsort(changed, (size_t) nchanged, sizeof(pgraft_kv_past_key), pgraft_kv_past_key_cmp);
+
+	last = pgraft_kv_locate_range_locked(store, range, &pos);
+	last += pos;
+	i = 0;
+	while (pos < last || i < nchanged)
+	{
+		pgraft_kv_entry_t *entry = NULL;
+		int			cmp;
+
+		if (pos >= last)
+			cmp = 1;
+		else if (i >= nchanged)
+			cmp = -1;
+		else
+		{
+			entry = pgraft_kv_entry_at(index[pos]);
+			cmp = pgraft_kv_bytes_cmp(PGRAFT_KV_ENTRY_KEY(entry), entry->key_len,
+									  PGRAFT_KV_ENTRY_KEY(changed[i].key),
+									  changed[i].key->key_len);
+		}
+
+		if (cmp < 0)
+			entry = pgraft_kv_entry_at(index[pos++]);
+		else
+		{
+			const pgraft_kv_entry_t *key = changed[i].key;
+
+			entry = (changed[i].prev != InvalidDsaPointer) ?
+				pgraft_kv_entry_at(changed[i].prev) : NULL;
+			if (cmp == 0)
+				pos++;
+
+			/* Only the first change of a key counts. */
+			do
+				i++;
+			while (i < nchanged &&
+				   pgraft_kv_bytes_cmp(PGRAFT_KV_ENTRY_KEY(changed[i].key),
+									   changed[i].key->key_len,
+									   PGRAFT_KV_ENTRY_KEY(key), key->key_len) == 0);
+		}
+
+		/* The key did not exist then. */
+		if (entry == NULL)
+			continue;
+
+		result->count++;
+		if (options->count_only)
+			continue;
+		if (options->limit > 0 && result->nitems >= options->limit)
+		{
+			result->more = true;
+			continue;
+		}
+		if (result->nitems >= nalloc)
+		{
+			nalloc = Max(nalloc * 2, 64);
+			if (result->items == NULL)
+				result->items = palloc((Size) nalloc * sizeof(pgraft_kv_item_t));
+			else
+				result->items = repalloc_huge(result->items,
+											  (Size) nalloc * sizeof(pgraft_kv_item_t));
+		}
+		(void) pgraft_kv_copy_item(entry, &result->items[result->nitems],
+								   options->keys_only, 0);
+		result->nitems++;
+	}
+
+	pfree(changed);
+}
+
+/*
  * Read a range of entries, in key order, out of one state of the store.
  *
  * The store lock is held shared from the first entry to the last, so no
@@ -1047,10 +1496,16 @@ pgraft_kv_read_range(const pgraft_kv_range_t *range,
 
 	LWLockAcquire(store->lock, LW_SHARED);
 	result->revision = store->revision;
+	result->oldest_revision = Min(store->history.compact_revision, store->revision);
 	if (options->revision > store->revision)
 		rc = PGRAFT_KV_FUTURE_REVISION;
-	else if (options->revision > 0 && options->revision < store->revision)
+	else if (options->revision > 0 && options->revision < result->oldest_revision)
 		rc = PGRAFT_KV_PAST_REVISION;
+	else if (options->revision > 0 && options->revision < store->revision)
+	{
+		pgraft_kv_collect_past_locked(store, range, options, result);
+		result->revision = options->revision;
+	}
 	else
 		(void) pgraft_kv_collect_range_locked(store, range, options->limit,
 											  options->keys_only,
@@ -1061,6 +1516,295 @@ pgraft_kv_read_range(const pgraft_kv_range_t *range,
 		pg_atomic_fetch_add_u64(&store->gets, 1);
 
 	return rc;
+}
+
+int64_t
+pgraft_kv_peek_revision(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	/* Lock-free: may be called from a thread that cannot take an LWLock. */
+	return store ? (int64_t) pg_atomic_read_u64(&store->revision_atomic) : 0;
+}
+
+/*
+ * Read the events of a range after a revision (see pgraft_kv.h).
+ *
+ * The limits are looked at only between revisions, so the events of one
+ * write are returned together or not at all.
+ */
+int
+pgraft_kv_read_events(const pgraft_kv_range_t *range, int64_t after_revision,
+					  const pgraft_kv_event_options_t *options,
+					  pgraft_kv_event_result_t *result)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_history_t *history;
+	int64_t		nalloc = 0;
+	size_t		nbytes = 0;
+	int64_t		i;
+
+	memset(result, 0, sizeof(*result));
+
+	/* Raises an ERROR if there is no store. */
+	(void) pgraft_kv_attach();
+	history = &store->history;
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	result->store_revision = store->revision;
+	result->oldest_revision = history->compact_revision;
+	if (after_revision < history->compact_revision - 1)
+	{
+		LWLockRelease(store->lock);
+		return PGRAFT_KV_PAST_REVISION;
+	}
+
+	result->revision = after_revision;
+	for (i = pgraft_kv_find_event_locked(store, after_revision);
+		 i < history->num_events; i++)
+	{
+		pgraft_kv_event_t *event = pgraft_kv_event_at(history, i);
+		pgraft_kv_entry_t *key = pgraft_kv_event_key_entry(event);
+		pgraft_kv_event_item_t *item;
+
+		if (event->revision != result->revision)
+		{
+			if ((options->limit > 0 && result->nevents >= options->limit) ||
+				(options->max_bytes > 0 && nbytes >= options->max_bytes))
+			{
+				result->more = true;
+				break;
+			}
+			result->revision = event->revision;
+		}
+
+		if (!pgraft_kv_range_has_key(range, PGRAFT_KV_ENTRY_KEY(key), key->key_len))
+			continue;
+
+		if (result->nevents >= nalloc)
+		{
+			nalloc = Max(nalloc * 2, 16);
+			if (result->events == NULL)
+				result->events = palloc((Size) nalloc * sizeof(pgraft_kv_event_item_t));
+			else
+				result->events = repalloc_huge(result->events,
+											   (Size) nalloc * sizeof(pgraft_kv_event_item_t));
+		}
+		item = &result->events[result->nevents++];
+		memset(item, 0, sizeof(*item));
+
+		item->revision = event->revision;
+		if (event->entry != InvalidDsaPointer)
+		{
+			item->type = PGRAFT_KV_PUT;
+			(void) pgraft_kv_copy_item(key, &item->kv, options->keys_only, 0);
+			if (item->kv.value != NULL)
+				nbytes += key->value_len;
+		}
+		else
+		{
+			item->type = PGRAFT_KV_DELETE;
+			(void) pgraft_kv_copy_item(key, &item->kv, true, 0);
+			item->kv.value_len = 0;
+			item->kv.version = 0;
+			item->kv.log_index = 0;
+			item->kv.create_revision = 0;
+			item->kv.mod_revision = event->revision;
+			item->kv.lease_id = 0;
+		}
+		nbytes += key->key_len;
+
+		if (event->prev != InvalidDsaPointer)
+		{
+			pgraft_kv_entry_t *prev = pgraft_kv_entry_at(event->prev);
+
+			item->has_prev = true;
+			item->prev_revision = prev->mod_revision;
+			if (options->want_prev)
+			{
+				(void) pgraft_kv_copy_item(prev, &item->prev, options->keys_only, 0);
+				if (item->prev.value != NULL)
+					nbytes += prev->value_len;
+			}
+		}
+	}
+
+	/* Everything there is has been looked at. */
+	if (!result->more)
+		result->revision = Max(after_revision, store->revision);
+	LWLockRelease(store->lock);
+
+	return PGRAFT_KV_OK;
+}
+
+/*
+ * Read the events of a range, waiting for the first (see pgraft_kv.h).
+ */
+int
+pgraft_kv_wait_events(const pgraft_kv_range_t *range, int64_t after_revision,
+					  const pgraft_kv_event_options_t *options, int timeout_ms,
+					  pgraft_kv_event_result_t *result)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	TimestampTz deadline = 0;
+	int64_t		seen = 0;
+	int			rc;
+
+	if (store == NULL || timeout_ms == 0)
+		return pgraft_kv_read_events(range, after_revision, options, result);
+
+	if (timeout_ms > 0)
+		deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), timeout_ms);
+
+	/* From here on no change can slip in between a look and the sleep. */
+	ConditionVariablePrepareToSleep(&store->revision_cv);
+	for (;;)
+	{
+		long		sleep_ms = -1;
+
+		rc = pgraft_kv_read_events(range, after_revision, options, result);
+		if (rc != PGRAFT_KV_OK || result->nevents > 0)
+			break;
+
+		/* pgraft.kv_reset(): the revisions start over and mean other writes. */
+		if (result->store_revision < seen)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("pgraft_kv: the key/value store was reset during the watch"),
+					 errhint("Read the current state and watch from its revision.")));
+		seen = result->store_revision;
+
+		/* Do not look at the same events again. */
+		after_revision = result->revision;
+
+		if (timeout_ms > 0)
+		{
+			TimestampTz now = GetCurrentTimestamp();
+
+			if (now >= deadline)
+				break;
+			sleep_ms = (long) ((deadline - now + 999) / 1000);
+		}
+
+		/* A cancel or termination request ends the sleep with an error. */
+		(void) ConditionVariableTimedSleep(&store->revision_cv, sleep_ms,
+										   pgraft_wait_event_kv_watch());
+	}
+	ConditionVariableCancelSleep();
+
+	return rc;
+}
+
+/*
+ * The revision the history should be compacted to, or 0 (see pgraft_kv.h).
+ *
+ * The history may exceed pgraft.history_revisions by a tenth before it is
+ * compacted, and then goes back to that number; when it exceeds
+ * pgraft.history_max_bytes it goes down to nine tenths of it.  So not every
+ * write causes a compaction, which is a raft entry of its own.  The store and
+ * its history must also fit in a snapshot together.
+ *
+ * The latest revision is never compacted, whatever its size.
+ */
+int64_t
+pgraft_kv_compaction_target(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_history_t *history;
+	int64_t		keep = pgraft_guc_history_revisions;
+	int64_t		max_bytes;
+	int64_t		target;
+	int64_t		bytes;
+	int64_t		i;
+
+	if (!store)
+		return 0;
+	(void) pgraft_kv_attach();
+	history = &store->history;
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	target = history->compact_revision;
+	if (store->revision - target + 1 > keep + keep / 10)
+		target = store->revision - keep + 1;
+
+	max_bytes = Min((int64_t) pgraft_guc_history_max_bytes,
+					Max(PGRAFT_KV_IMAGE_BYTES_MAX - store->total_bytes, 0));
+	bytes = history->bytes;
+	if (bytes > max_bytes)
+	{
+		for (i = 0; i < history->num_events && bytes > max_bytes / 10 * 9; i++)
+		{
+			pgraft_kv_event_t *event = pgraft_kv_event_at(history, i);
+
+			bytes -= pgraft_kv_event_cost(event);
+			target = Max(target, event->revision + 1);
+		}
+	}
+	target = Min(target, store->revision);
+	if (target <= history->compact_revision)
+		target = 0;
+	LWLockRelease(store->lock);
+
+	return target;
+}
+
+/*
+ * Apply a committed compaction (see pgraft_kv.h).
+ */
+int
+pgraft_kv_apply_compaction(int64_t revision, int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int			rc = PGRAFT_KV_OK;
+
+	if (!store)
+		return PGRAFT_KV_REJECTED;
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	if (revision > store->revision)
+		rc = PGRAFT_KV_REJECTED;
+	else
+	{
+		pgraft_kv_compact_history_locked(store, revision);
+		pgraft_kv_advance_applied_locked(store, log_index);
+	}
+	LWLockRelease(store->lock);
+
+	if (rc == PGRAFT_KV_OK)
+		elog(DEBUG1, "pgraft_kv: compacted the history to revision " INT64_FORMAT, revision);
+	return rc;
+}
+
+/* Drop this node's history to free shared memory. */
+void
+pgraft_kv_shed_history(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	/* Without a mapping of the area this process has nothing to do with it. */
+	if (!store || kv_area == NULL)
+		return;
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	pgraft_kv_shed_history_locked(store);
+	LWLockRelease(store->lock);
+}
+
+void
+pgraft_kv_get_history_stats(pgraft_kv_history_stats_t *stats)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	/* Raises an ERROR if there is no store. */
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	stats->oldest_revision = store->history.compact_revision;
+	stats->revision = store->revision;
+	stats->num_events = store->history.num_events;
+	stats->bytes = store->history.bytes;
+	LWLockRelease(store->lock);
 }
 
 /*
@@ -1095,11 +1839,413 @@ pgraft_kv_get_stats(pgraft_kv_counters_t *stats)
 }
 
 /*
- * Build an image of the store: a header, the entries in key order and a CRC
- * of both.  It is taken under the store lock, so it is consistent.  If
- * applied_index is not negative it is recorded as the image's applied index
- * instead of the store's own.  *changes, if not NULL, receives the store's
- * change counter as of the image.
+ * The history section of an image.
+ *
+ * pgraft_kv_image_history_bytes() returns its size.  A snapshot that would
+ * become too large for a raft message goes without the history, so that the
+ * history can never keep a node from catching up.  Caller holds the store
+ * lock.
+ */
+static int64_t
+pgraft_kv_image_history_bytes(pgraft_kv_store_t *store, bool snapshot)
+{
+	if (snapshot &&
+		store->total_bytes + store->history.bytes > PGRAFT_KV_IMAGE_BYTES_MAX)
+	{
+		elog(WARNING, "pgraft_kv: leaving the history out of a snapshot: with it the snapshot would be too large");
+		return 0;
+	}
+	return store->history.bytes;
+}
+
+/* Write an entry's header and value at p.  Returns the end. */
+static char *
+pgraft_kv_write_superseded(char *p, const pgraft_kv_entry_t *entry)
+{
+	pgraft_kv_file_entry fe;
+
+	memset(&fe, 0, sizeof(fe));
+	fe.version = entry->version;
+	fe.created_at = entry->created_at;
+	fe.updated_at = entry->updated_at;
+	fe.log_index = entry->log_index;
+	fe.create_revision = entry->create_revision;
+	fe.mod_revision = entry->mod_revision;
+	fe.lease_id = entry->lease_id;
+	fe.key_len = entry->key_len;
+	fe.value_len = entry->value_len;
+	memcpy(p, &fe, sizeof(fe));
+	p += sizeof(fe);
+	memcpy(p, PGRAFT_KV_ENTRY_VALUE(entry), entry->value_len);
+	return p + entry->value_len;
+}
+
+/*
+ * Write the history section, of the size determined before, at p and set its
+ * fields in *hdr.  Returns the end.  Caller holds the store lock.
+ */
+static char *
+pgraft_kv_write_history(pgraft_kv_store_t *store, char *p,
+						int64_t history_bytes, pgraft_kv_file_header *hdr)
+{
+	pgraft_kv_history_t *history = &store->history;
+	int64_t		i;
+
+	if (history_bytes != history->bytes)
+	{
+		/* Left out: the image's history begins after the store's revision. */
+		hdr->compact_revision = store->revision + 1;
+		return p;
+	}
+
+	for (i = 0; i < history->num_events; i++)
+	{
+		pgraft_kv_event_t *event = pgraft_kv_event_at(history, i);
+		pgraft_kv_entry_t *key = pgraft_kv_event_key_entry(event);
+		pgraft_kv_entry_t *prev = NULL;
+		pgraft_kv_file_event fe;
+
+		memset(&fe, 0, sizeof(fe));
+		fe.revision = event->revision;
+		fe.prev_event = -1;
+		fe.key_len = key->key_len;
+		if (event->entry != InvalidDsaPointer)
+		{
+			fe.type = PGRAFT_KV_PUT;
+			if (!key->superseded)
+				fe.flags |= PGRAFT_KV_EVENT_CURRENT;
+		}
+		else
+			fe.type = PGRAFT_KV_DELETE;
+		if (event->prev != InvalidDsaPointer)
+		{
+			prev = pgraft_kv_entry_at(event->prev);
+			if (prev->event_seq >= history->first_seq)
+				fe.prev_event = prev->event_seq - history->first_seq;
+			else
+				fe.flags |= PGRAFT_KV_EVENT_PREV_HERE;
+		}
+
+		memcpy(p, &fe, sizeof(fe));
+		p += sizeof(fe);
+		memcpy(p, PGRAFT_KV_ENTRY_KEY(key), key->key_len);
+		p += key->key_len;
+		if (fe.type == PGRAFT_KV_PUT && !(fe.flags & PGRAFT_KV_EVENT_CURRENT))
+			p = pgraft_kv_write_superseded(p, key);
+		if (fe.flags & PGRAFT_KV_EVENT_PREV_HERE)
+			p = pgraft_kv_write_superseded(p, prev);
+	}
+
+	hdr->num_events = history->num_events;
+	hdr->history_section_bytes = history_bytes;
+	hdr->compact_revision = history->compact_revision;
+	return p;
+}
+
+/* An event of an image, with pointers into it */
+typedef struct pgraft_kv_image_event
+{
+	pgraft_kv_file_event fe;
+	const char *key;
+	const char *stored;			/* entry stored by a put, or NULL */
+	const char *prev;			/* entry replaced, or NULL */
+} pgraft_kv_image_event;
+
+/* Step over an entry in the history section.  NULL if it is not valid. */
+static const char *
+pgraft_kv_skip_superseded(const char *p, const char *end, uint32 key_len)
+{
+	pgraft_kv_file_entry fe;
+
+	if ((size_t) (end - p) < sizeof(fe))
+		return NULL;
+	memcpy(&fe, p, sizeof(fe));
+	p += sizeof(fe);
+	if (fe.key_len != key_len || (size_t) (end - p) < (size_t) fe.value_len)
+		return NULL;
+	return p + fe.value_len;
+}
+
+/* Read the event at p.  Returns the end, or NULL if it is not valid. */
+static const char *
+pgraft_kv_read_image_event(const char *p, const char *end,
+						   pgraft_kv_image_event *event)
+{
+	memset(event, 0, sizeof(*event));
+	if ((size_t) (end - p) < sizeof(event->fe))
+		return NULL;
+	memcpy(&event->fe, p, sizeof(event->fe));
+	p += sizeof(event->fe);
+
+	if (event->fe.key_len == 0 || event->fe.key_len > PGRAFT_KV_MAX_KEY_LEN ||
+		(size_t) (end - p) < event->fe.key_len)
+		return NULL;
+	event->key = p;
+	p += event->fe.key_len;
+
+	if (event->fe.type == PGRAFT_KV_PUT)
+	{
+		if (!(event->fe.flags & PGRAFT_KV_EVENT_CURRENT))
+		{
+			event->stored = p;
+			p = pgraft_kv_skip_superseded(p, end, event->fe.key_len);
+		}
+	}
+	else if (event->fe.type != PGRAFT_KV_DELETE ||
+			 (event->fe.flags & PGRAFT_KV_EVENT_CURRENT))
+		return NULL;
+
+	if (p != NULL && (event->fe.flags & PGRAFT_KV_EVENT_PREV_HERE))
+	{
+		if (event->fe.prev_event != -1)
+			return NULL;
+		event->prev = p;
+		p = pgraft_kv_skip_superseded(p, end, event->fe.key_len);
+	}
+	return p;
+}
+
+/*
+ * Check the history section of an image, which lies from p to end.
+ *
+ * Revisions must not descend, and every entry in the section must be replaced
+ * by exactly one later event of the same key: the store frees it with that
+ * one.  Whether an event marked as current has its entry in the store is
+ * checked when the history is built.
+ */
+static bool
+pgraft_kv_parse_history(const pgraft_kv_file_header *hdr, const char *p,
+						const char *end)
+{
+	pgraft_kv_image_event *events;
+	int64		revision = hdr->compact_revision;
+	int64		unclaimed = 0;
+	int64		i;
+	bool		valid = true;
+
+	if (hdr->num_events < 0 || hdr->history_section_bytes != end - p ||
+		hdr->num_events > hdr->history_section_bytes / (int64) sizeof(pgraft_kv_file_event) ||
+		hdr->compact_revision < 0 ||
+		hdr->compact_revision > Max(hdr->revision, PGRAFT_KV_FIRST_REVISION) + 1)
+		return false;
+	if (hdr->num_events == 0)
+		return p == end;
+	if (hdr->compact_revision == 0)
+		return false;
+
+	events = malloc((size_t) hdr->num_events * sizeof(pgraft_kv_image_event));
+	if (events == NULL)
+		return false;
+
+	for (i = 0; i < hdr->num_events && valid; i++)
+	{
+		pgraft_kv_image_event *event = &events[i];
+
+		p = pgraft_kv_read_image_event(p, end, event);
+		if (p == NULL || event->fe.revision < revision ||
+			event->fe.revision > hdr->revision)
+		{
+			valid = false;
+			break;
+		}
+		revision = event->fe.revision;
+
+		if (event->fe.prev_event != -1)
+		{
+			pgraft_kv_image_event *prev;
+
+			if (event->fe.prev_event < 0 || event->fe.prev_event >= i)
+				valid = false;
+			else
+			{
+				prev = &events[event->fe.prev_event];
+				if (prev->stored == NULL || prev->fe.key_len != event->fe.key_len ||
+					memcmp(prev->key, event->key, event->fe.key_len) != 0)
+					valid = false;
+				prev->stored = NULL;	/* claimed */
+				unclaimed--;
+			}
+		}
+		else if (event->fe.type == PGRAFT_KV_DELETE && event->prev == NULL)
+			valid = false;		/* a delete of nothing */
+
+		if (event->stored != NULL)
+			unclaimed++;
+	}
+	free(events);
+
+	return valid && p == end && unclaimed == 0;
+}
+
+/*
+ * Make an entry in the store's memory area from one in the history section.
+ * Returns InvalidDsaPointer if shared memory runs out.
+ */
+static dsa_pointer
+pgraft_kv_load_superseded(const char *key, const char *p)
+{
+	pgraft_kv_file_entry fe;
+	pgraft_kv_entry_t *entry;
+	dsa_pointer dp;
+
+	memcpy(&fe, p, sizeof(fe));
+	dp = pgraft_kv_new_entry(key, fe.key_len, p + sizeof(fe), fe.value_len);
+	if (dp == InvalidDsaPointer)
+		return dp;
+
+	entry = pgraft_kv_entry_at(dp);
+	entry->version = fe.version;
+	entry->created_at = fe.created_at;
+	entry->updated_at = fe.updated_at;
+	entry->log_index = fe.log_index;
+	entry->create_revision = fe.create_revision;
+	entry->mod_revision = fe.mod_revision;
+	entry->lease_id = fe.lease_id;
+	return dp;
+}
+
+/*
+ * Build the history of a parsed image in *history.  index_dp is the index
+ * array built from the same image, whose entries the events refer to.
+ *
+ * Without the memory for it the history is left empty, beginning after the
+ * image's revision: the store itself is worth more than its past.
+ */
+static void
+pgraft_kv_build_history(const char *image, const pgraft_kv_file_header *hdr,
+						dsa_pointer index_dp, pgraft_kv_history_t *history)
+{
+	dsa_pointer *index = (dsa_pointer *) dsa_get_address(kv_area, index_dp);
+	int64_t		revision = Max(hdr->revision, PGRAFT_KV_FIRST_REVISION);
+	const char *p = image + sizeof(*hdr) + hdr->total_bytes + hdr->lease_section_bytes;
+	const char *end = p + hdr->history_section_bytes;
+	int64_t		pos;
+	int64_t		i;
+	bool		found;
+	bool		complete = true;
+
+	pgraft_kv_history_init(history, hdr->compact_revision > 0 ?
+						   hdr->compact_revision : revision + 1);
+	if (hdr->num_events == 0)
+		return;
+
+	history->capacity = PGRAFT_KV_HISTORY_MIN;
+	while (history->capacity < hdr->num_events)
+		history->capacity *= 2;
+	history->events = dsa_allocate_extended(kv_area,
+											(size_t) history->capacity * sizeof(pgraft_kv_event_t),
+											DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	if (history->events == InvalidDsaPointer)
+		complete = false;
+
+	for (i = 0; i < hdr->num_events && complete; i++)
+	{
+		pgraft_kv_image_event event;
+		dsa_pointer entry = InvalidDsaPointer;
+		dsa_pointer prev = InvalidDsaPointer;
+		pgraft_kv_event_t *slot;
+
+		p = pgraft_kv_read_image_event(p, end, &event);
+		if (event.stored != NULL)
+		{
+			entry = pgraft_kv_load_superseded(event.key, event.stored);
+			if (entry == InvalidDsaPointer)
+				complete = false;
+		}
+		else if (event.fe.type == PGRAFT_KV_PUT)
+		{
+			pos = pgraft_kv_search_index(index, hdr->num_entries, event.key,
+										 event.fe.key_len, &found);
+			if (found &&
+				pgraft_kv_entry_at(index[pos])->mod_revision == event.fe.revision &&
+				pgraft_kv_entry_at(index[pos])->event_seq == 0)
+				entry = index[pos];
+			else
+				complete = false;
+		}
+
+		if (event.prev != NULL)
+		{
+			prev = pgraft_kv_load_superseded(event.key, event.prev);
+			if (prev == InvalidDsaPointer)
+				complete = false;
+		}
+		else if (event.fe.prev_event >= 0)
+			prev = pgraft_kv_event_at(history, event.fe.prev_event)->entry;
+
+		if (!complete)
+		{
+			if (event.stored != NULL && entry != InvalidDsaPointer)
+				dsa_free(kv_area, entry);
+			if (event.prev != NULL && prev != InvalidDsaPointer)
+				dsa_free(kv_area, prev);
+			break;
+		}
+
+		slot = pgraft_kv_event_at(history, i);
+		slot->revision = event.fe.revision;
+		slot->entry = entry;
+		slot->prev = prev;
+		if (entry != InvalidDsaPointer)
+			pgraft_kv_entry_at(entry)->event_seq = history->first_seq + i;
+		if (prev != InvalidDsaPointer)
+			pgraft_kv_entry_at(prev)->superseded = true;
+		history->num_events++;
+		history->bytes += pgraft_kv_event_cost(slot);
+	}
+
+	if (complete)
+		return;
+
+	/*
+	 * Entries that no event has replaced yet are either in the store, whose
+	 * entries must not name an event, or were waiting for one.
+	 */
+	for (i = 0; i < history->num_events; i++)
+	{
+		pgraft_kv_event_t *event = pgraft_kv_event_at(history, i);
+		pgraft_kv_entry_t *entry;
+
+		if (event->entry == InvalidDsaPointer)
+			continue;
+		entry = pgraft_kv_entry_at(event->entry);
+		if (entry->superseded)
+			continue;
+		pos = pgraft_kv_search_index(index, hdr->num_entries,
+									 PGRAFT_KV_ENTRY_KEY(entry), entry->key_len,
+									 &found);
+		if (found && index[pos] == event->entry)
+			entry->event_seq = 0;
+		else
+			dsa_free(kv_area, event->entry);
+	}
+	pgraft_kv_history_clear(history);
+	pgraft_kv_history_init(history, revision + 1);
+	ereport(WARNING,
+			(errmsg("pgraft_kv: could not restore the history of the key/value store"),
+			 errdetail("A watch on this node can start only after revision " INT64_FORMAT ".",
+					   revision)));
+}
+
+/*
+ * Put a history built from an image in place of the store's, after
+ * pgraft_kv_install_locked().  Caller holds the store lock exclusively.
+ */
+static void
+pgraft_kv_install_history_locked(pgraft_kv_store_t *store,
+								 const pgraft_kv_history_t *history)
+{
+	pgraft_kv_history_clear(&store->history);
+	store->history = *history;
+	pg_atomic_write_u64(&store->revision_atomic, (uint64) store->revision);
+}
+
+/*
+ * Build an image of the store: a header, the entries in key order, the
+ * history and a CRC of all three.  It is taken under the store lock, so it is
+ * consistent.  If applied_index is not negative it is recorded as the image's
+ * applied index instead of the store's own.  *changes, if not NULL, receives
+ * the store's change counter as of the image.
  *
  * The image is malloc'd: it may be handed to the Go layer, and it may be
  * larger than palloc allows.  Returns NULL if memory runs out.
@@ -1114,6 +2260,7 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 	char	   *p;
 	size_t		body_len;
 	int64_t		i;
+	int64_t		history_bytes;
 	pg_crc32c	crc;
 
 	memset(&hdr, 0, sizeof(hdr));
@@ -1124,7 +2271,8 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 
 	LWLockAcquire(store->lock, LW_SHARED);
 
-	body_len = sizeof(hdr) + (size_t) store->total_bytes;
+	history_bytes = pgraft_kv_image_history_bytes(store, applied_index >= 0);
+	body_len = sizeof(hdr) + (size_t) store->total_bytes + (size_t) history_bytes;
 	buf = malloc(body_len + sizeof(crc));
 	if (buf == NULL)
 	{
@@ -1155,6 +2303,7 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 		memcpy(p, PGRAFT_KV_ENTRY_VALUE(entry), entry->value_len);
 		p += entry->value_len;
 	}
+	p = pgraft_kv_write_history(store, p, history_bytes, &hdr);
 	Assert((size_t) (p - buf) == body_len);
 
 	hdr.num_entries = store->num_entries;
@@ -1215,7 +2364,8 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 		hdr->version != PGRAFT_KV_FILE_VERSION ||
 		hdr->header_size != sizeof(pgraft_kv_file_header) ||
 		hdr->entry_header_size != sizeof(pgraft_kv_file_entry) ||
-		hdr->num_entries < 0 || hdr->total_bytes < 0 || hdr->revision < 0)
+		hdr->num_entries < 0 || hdr->total_bytes < 0 || hdr->revision < 0 ||
+		hdr->num_leases != 0 || hdr->lease_section_bytes != 0)
 	{
 		elog(WARNING, "pgraft_kv: %s is not a valid key/value store image", what);
 		return false;
@@ -1263,7 +2413,7 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 		p += fe.value_len;
 		nbytes += PGRAFT_KV_ENTRY_BYTES(fe.key_len, fe.value_len);
 	}
-	if (p != end || nbytes != hdr->total_bytes)
+	if (nbytes != hdr->total_bytes || !pgraft_kv_parse_history(hdr, p, end))
 		goto corrupt;
 
 	return true;
@@ -1535,6 +2685,7 @@ static int
 pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 {
 	pgraft_kv_file_header hdr;
+	pgraft_kv_history_t history;
 	dsa_pointer index_dp;
 	int64_t		capacity;
 	char	   *image;
@@ -1603,11 +2754,14 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 	}
 
 	rc = pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity);
+	if (rc == PGRAFT_KV_OK)
+		pgraft_kv_build_history(image, &hdr, index_dp, &history);
 	free(image);
 	if (rc != PGRAFT_KV_OK)
 		return rc;
 
 	pgraft_kv_install_locked(store, &hdr, index_dp, capacity);
+	pgraft_kv_install_history_locked(store, &history);
 
 	/* What was just read is what is on disk. */
 	pg_atomic_write_u64(&store->saved_changes,
@@ -1658,7 +2812,9 @@ pgraft_kv_serialize_snapshot(int64_t log_index, size_t *len)
  * applied index becomes exactly log_index, and it is saved to disk before
  * returning.  The new contents are built next to the old ones and swapped in
  * under the lock, so a reader sees one or the other, and a failure part way
- * leaves the old ones in place.
+ * leaves the old ones in place.  The history is replaced too: a watcher on
+ * this node goes on without a gap if the snapshot's history reaches back to
+ * where it is, and is told that the revision is compacted if it does not.
  *
  * A store that has already applied beyond log_index is left alone: it holds
  * a later state that already includes the snapshot's.  One at exactly
@@ -1670,6 +2826,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 	pgraft_kv_file_header hdr;
+	pgraft_kv_history_t history;
 	dsa_pointer index_dp;
 	int64_t		capacity;
 	char		what[64];
@@ -1697,17 +2854,27 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("pgraft_kv: out of shared memory restoring %s (" INT64_FORMAT " entries, " INT64_FORMAT " bytes)",
 						what, (int64) hdr.num_entries, (int64) hdr.total_bytes)));
+		pgraft_kv_shed_history();
 		return PGRAFT_KV_NO_MEMORY;
 	}
+	pgraft_kv_build_history(image, &hdr, index_dp, &history);
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 	current = store->last_applied_index;
 	if (current < log_index)
+	{
 		pgraft_kv_install_locked(store, &hdr, index_dp, capacity);
+		pgraft_kv_install_history_locked(store, &history);
+	}
 	LWLockRelease(store->lock);
 
 	if (current >= log_index)
+	{
+		pgraft_kv_history_clear(&history);
 		pgraft_kv_free_contents(index_dp, hdr.num_entries);
+	}
+	else
+		ConditionVariableBroadcast(&store->revision_cv);
 
 	if (current > log_index)
 	{
@@ -1770,8 +2937,9 @@ pgraft_kv_check_local_write_allowed(const char *funcname)
  * Reset the store
  *
  * Clears this node's copy and its applied index, so that raft re-applies the
- * retained log when the worker next starts.  Local only; callers must check
- * pgraft_kv_check_local_write_allowed() first.
+ * retained log when the worker next starts.  The history goes too, and builds
+ * up again with the log.  Local only; callers must
+ * check pgraft_kv_check_local_write_allowed() first.
  */
 void
 pgraft_kv_reset(void)
@@ -1803,9 +2971,13 @@ pgraft_kv_reset(void)
 	pg_atomic_write_u64(&store->last_applied_atomic, 0);
 	pg_atomic_write_u64(&store->log_position, 0);
 	pg_atomic_fetch_add_u64(&store->changes, 1);
+	pgraft_kv_history_clear(&store->history);
+	pgraft_kv_history_init(&store->history, PGRAFT_KV_FIRST_REVISION);
+	pg_atomic_write_u64(&store->revision_atomic, (uint64) store->revision);
 	pgraft_kv_free_contents(old_index, old_entries);
 
 	LWLockRelease(store->lock);
+	ConditionVariableBroadcast(&store->revision_cv);
 
 	/* Persist the now empty store */
 	pgraft_kv_save_to_disk(pgraft_kv_persist_path());
@@ -1981,6 +3153,41 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 }
 
 /*
+ * Queue a compaction of the history for the background worker (see
+ * pgraft_kv.h).
+ */
+int
+pgraft_kv_queue_compaction(int64_t revision, const char *client_id)
+{
+	pgraft_kv_history_stats_t stats;
+	char	   *payload;
+	size_t		payload_len = 0;
+
+	pgraft_kv_check_leader();
+
+	pgraft_kv_get_history_stats(&stats);
+	if (revision > stats.revision)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft_kv: cannot compact to revision " INT64_FORMAT ", which is in the future",
+						revision),
+				 errdetail("The store is at revision " INT64_FORMAT ".", stats.revision)));
+	if (revision <= stats.oldest_revision)
+		ereport(ERROR,
+				(errcode(PGRAFT_ERRCODE_COMPACTED),
+				 errmsg("pgraft_kv: the history has already been compacted to revision " INT64_FORMAT,
+						stats.oldest_revision)));
+
+	payload = pgraft_json_create_kv_compaction(revision, client_id, &payload_len);
+	if (payload == NULL)
+		elog(ERROR, "pgraft_kv: failed to build the raft entry for a compaction");
+
+	pgraft_kv_queue_payload(COMMAND_KV_COMPACT, "", payload, payload_len,
+							client_id, "the compaction");
+	return 0;
+}
+
+/*
  * Set *range to the keys an operation of a transaction covers.  Uses the
  * operation's own strings, except for the end of a prefix, which is palloc'd.
  */
@@ -2066,7 +3273,7 @@ pgraft_kv_validate_branch(const pgraft_kv_txn_op_t *ops, int nops,
 		for (j = 0; j < nops; j++)
 		{
 			if (j == i || ops[j].type == PGRAFT_KV_GET ||
-				!pgraft_kv_range_contains(&ranges[j], ops[i].key))
+				!pgraft_kv_range_has_key(&ranges[j], ops[i].key, strlen(ops[i].key)))
 				continue;
 			if (ops[j].span == PGRAFT_KV_SPAN_KEY)
 				return psprintf("key \"%s\" is written more than once in the \"%s\" branch",
@@ -2278,6 +3485,7 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	int			nops;
 	int			nputs = 0;
 	int			i;
+	int64_t		nevents = 0;
 	bool		found;
 	bool		succeeded = true;
 	bool		changed = false;
@@ -2319,6 +3527,8 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	for (i = 0; i < nops; i++)
 	{
 		newdp[i] = InvalidDsaPointer;
+		if (ops[i].type == PGRAFT_KV_DELETE)
+			nevents += pgraft_kv_locate_range_locked(store, &ranges[i], &pos);
 		if (ops[i].type != PGRAFT_KV_PUT || !have_memory)
 			continue;
 		newdp[i] = pgraft_kv_new_entry(ops[i].key, strlen(ops[i].key),
@@ -2338,6 +3548,7 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 			if (newdp[i] != InvalidDsaPointer)
 				dsa_free(kv_area, newdp[i]);
 		}
+		pgraft_kv_shed_history_locked(store);
 		LWLockRelease(store->lock);
 		ereport(WARNING,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -2345,6 +3556,9 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 						nops)));
 		return PGRAFT_KV_NO_MEMORY;
 	}
+
+	/* A key that is put may be one that a later delete covers. */
+	pgraft_kv_reserve_events_locked(store, nevents + 2 * (int64_t) nputs);
 
 	revision = store->revision + 1;
 	for (i = 0; i < nops; i++)
@@ -2395,7 +3609,7 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	}
 
 	if (changed)
-		store->revision = revision;
+		pgraft_kv_set_revision_locked(store, revision);
 
 	/* Shrinking is optional, so its failure does not matter. */
 	if (shrink)
@@ -2409,6 +3623,8 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	result->nresponses = nops;
 
 	LWLockRelease(store->lock);
+	if (changed)
+		ConditionVariableBroadcast(&store->revision_cv);
 
 	pfree(newdp);
 

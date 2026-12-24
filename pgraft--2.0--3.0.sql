@@ -419,10 +419,10 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_revision(boolean) TO PUBLIC;
 -- max_keys limits the number of rows (0: no limit), keys_only leaves value
 -- NULL, and start_after skips the keys up to and including the one given,
 -- to read the next page.  at_revision is the store revision to read at (0:
--- the current one); any other than the current one is an error.  On every
--- row, count is the number of keys in the range from start_after on,
--- whatever max_keys says, more says whether max_keys left some of them out,
--- and revision is the store revision of the read.
+-- the current one), which may be a past one that the history reaches back
+-- to.  On every row, count is the number of keys in the range from
+-- start_after on, whatever max_keys says, more says whether max_keys left
+-- some of them out, and revision is the store revision of the read.
 CREATE OR REPLACE FUNCTION pgraft.kv_range(
     start_key text,
     end_key text,
@@ -512,6 +512,116 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, big
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) TO PUBLIC;
+
+-- Watches.
+--
+-- The store keeps a history of its recent changes, the same on every node.
+-- A watch function returns the changes to a key, a range or a prefix that
+-- were made after after_revision, one row each, in revision order: pass the
+-- revision of a read, or the last one seen, and nothing is missed or
+-- repeated, on whichever node it runs.
+
+-- WATCH operation - the changes of one key.  type is "put" or "delete"; a
+-- delete has no value, and 0 for create_revision and version.  prev_value
+-- and prev_revision are the key's value and mod_revision before the change,
+-- NULL and 0 if it did not exist.  max_events limits the rows (0: no limit)
+-- but never splits a revision.  wait_ms is how long to wait for the first
+-- change if there is none yet (0: do not wait, -1: no limit).  With
+-- progress a last row of type "progress" gives the revision up to which
+-- everything has been returned.  It is an error (SQLSTATE PR001) if changes
+-- after after_revision are no longer kept.
+CREATE OR REPLACE FUNCTION pgraft.kv_watch(
+    watch_key text,
+    after_revision bigint,
+    max_events bigint DEFAULT 0,
+    wait_ms integer DEFAULT 0,
+    progress boolean DEFAULT false,
+    OUT revision bigint,
+    OUT type text,
+    OUT key text,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT prev_value text,
+    OUT prev_revision bigint)
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_watch_sql';
+
+-- The same for the keys from start_key up to, but not including, end_key
+CREATE OR REPLACE FUNCTION pgraft.kv_watch_range(
+    start_key text,
+    end_key text,
+    after_revision bigint,
+    max_events bigint DEFAULT 0,
+    wait_ms integer DEFAULT 0,
+    progress boolean DEFAULT false,
+    OUT revision bigint,
+    OUT type text,
+    OUT key text,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT prev_value text,
+    OUT prev_revision bigint)
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_watch_range_sql';
+
+-- The same for the keys that start with prefix
+CREATE OR REPLACE FUNCTION pgraft.kv_watch_prefix(
+    prefix text,
+    after_revision bigint,
+    max_events bigint DEFAULT 0,
+    wait_ms integer DEFAULT 0,
+    progress boolean DEFAULT false,
+    OUT revision bigint,
+    OUT type text,
+    OUT key text,
+    OUT value text,
+    OUT create_revision bigint,
+    OUT mod_revision bigint,
+    OUT version bigint,
+    OUT prev_value text,
+    OUT prev_revision bigint)
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_watch_prefix_sql';
+
+-- HISTORY operation - what this node's history holds: every change from
+-- oldest_revision on, up to the store revision.  Always one row.
+CREATE OR REPLACE FUNCTION pgraft.kv_history(
+    OUT oldest_revision bigint,
+    OUT revision bigint,
+    OUT num_events bigint,
+    OUT total_bytes bigint)
+RETURNS record
+LANGUAGE C
+AS 'pgraft', 'pgraft_kv_history_sql';
+
+-- COMPACT operation - drop the changes before revision from the history of
+-- every node, as one raft entry.  NULL (with a WARNING) if the outcome was
+-- not confirmed within pgraft.write_timeout.
+CREATE OR REPLACE FUNCTION pgraft.kv_compact(revision bigint)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_kv_compact_revision_sql';
+
+REVOKE ALL ON FUNCTION pgraft.kv_compact(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_watch(text, bigint, bigint, integer, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_history() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_watch(text, bigint, bigint, integer, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.kv_history() TO PUBLIC;
 
 -- ---------------------------------------------------------------------------
 -- Removed functions
