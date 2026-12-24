@@ -56,13 +56,13 @@ install -d -m 700 %{buildroot}%{_sharedstatedir}/%{sname}
 %dir %attr(700,postgres,postgres) %{_sharedstatedir}/%{sname}
 
 %changelog
-* Fri Dec 18 2026 pgElephant Team <team@pgelephant.org> - 3.0-1
+* Fri Dec 18 2026 pgElephant Team <team@pgelephant.com> - 3.0-1
 - pgraft 3.0, in development.
 
-* Fri Dec 18 2026 pgElephant Team <team@pgelephant.org> - 2.0-1
+* Fri Dec 18 2026 pgElephant Team <team@pgelephant.com> - 2.0-1
 - pgraft 2.0: every SQL object moves into the pgraft schema, raft state is
   persisted completely and safely, and the key/value store travels in raft
   snapshots.  See CHANGELOG.md.
 
-* Wed Oct 29 2025 pgElephant Team <team@pgelephant.org> - 1.0-1
+* Wed Oct 29 2025 pgElephant Team <team@pgelephant.com> - 1.0-1
 - pgraft 1.0.
