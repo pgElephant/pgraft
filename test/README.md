@@ -109,6 +109,11 @@ running server.
 | File | What it checks |
 |---|---|
 | `001_config_errors.pl` | each setting that raft must refuse, and a peer port that is in use: the log says why, PostgreSQL keeps running, and the node carries on once it is corrected |
+| `010_partition.pl` | an isolated leader and an isolated follower, links cut in one direction only, and a slow network |
+| `011_unknown_outcome.pl` | a leader without its majority stops saying it leads within an election timeout, also with a write outstanding; a write that may still be committed is not reported as failed, and one that was replaced is, at once |
+| `012_quorum_loss.pl` | one node of three left: no write is acknowledged, and the cluster goes on with the second node |
+| `013_peer_port.pl` | strangers on the peer port are turned away without disturbing raft |
+| `020_crash.pl` | crashes of the leader, of all nodes and of the background worker while writes arrive; a torn or damaged raft log file |
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.
