@@ -10,6 +10,10 @@ version.
 
 ### Fixed
 
+- A key/value entry that could not be saved to disk is saved when the
+  worker retries it. The retry skipped the entry as already applied, so
+  the store file stayed behind until the next write, and the client that
+  made the write waited until its timeout (#98).
 - A node that restarts keeps a membership change made since its last
   raft snapshot. If a key/value write had followed the change, the node
   came back with the membership of the snapshot, counted majorities by

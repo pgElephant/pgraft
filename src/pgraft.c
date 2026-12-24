@@ -498,9 +498,12 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
  * committed before the snapshot reached this node and before any entry
  * after it, and a snapshot is taken with exactly the entries up to its
  * index applied.
+ *
+ * is_retry says that an earlier attempt at the slot ended in
+ * PGRAFT_APPLY_RETRY.
  */
 static int
-pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
+pgraft_worker_apply_slot(pgraft_apply_entry_t *slot, bool is_retry)
 {
 	int			rc;
 
@@ -546,8 +549,12 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 			 * configuration change among them.  Applying entries in order
 			 * means everything at or below the store's applied index is done
 			 * with, so there is nothing to save either.
+			 *
+			 * A retry is different: the entry may be in shared memory already
+			 * and still have to be saved, which the apply function does.
 			 */
-			if ((int64_t) slot->raft_index <= pgraft_kv_get_last_applied_index())
+			if (!is_retry &&
+				(int64_t) slot->raft_index <= pgraft_kv_get_last_applied_index())
 			{
 				elog(DEBUG1, "pgraft: skipping raft entry " UINT64_FORMAT
 					 ", already reflected in the key/value store",
@@ -599,7 +606,7 @@ pgraft_worker_apply_committed(void)
 		MemoryContextSwitchTo(apply_ctx);
 		PG_TRY();
 		{
-			rc = pgraft_worker_apply_slot(&pending);
+			rc = pgraft_worker_apply_slot(&pending, attempts > 1);
 		}
 		PG_CATCH();
 		{

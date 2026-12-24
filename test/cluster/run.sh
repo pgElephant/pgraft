@@ -19,7 +19,9 @@
 #                        the membership the snapshot carries
 #   8. membership kept   a follower that restarts knows of a node added or
 #                        removed after its last snapshot
-#   9. peer auth         a node with the wrong cluster token is rejected
+#   9. failed save       a kv_put whose store file cannot be written is
+#                        saved and confirmed once it can be
+#  10. peer auth         a node with the wrong cluster token is rejected
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -432,7 +434,38 @@ leader=$(wait_leader 30 1 2 3) || fail "no leader agreed by nodes 1 2 3"
 mv "$WORKDIR/node4.log" "$WORKDIR/node4-restart.log"
 
 # ---------------------------------------------------------------------------
-log "9. peer authentication"
+log "9. store file that cannot be written"
+# A directory in the place of the temporary file makes every save fail, for
+# root too.
+blocker="$(datadir "$leader")/pgraft/kv_store.dat.tmp"
+logged=$(wc -l < "$WORKDIR/node$leader.log")
+# shellcheck disable=SC2329  # called through wait_for
+save_failed() {
+    tail -n +$((logged + 1)) "$WORKDIR/node$leader.log" \
+        | grep -q "could not apply raft entry"
+}
+wait_for 15 "the temporary store file to go" test ! -e "$blocker"
+if mkdir "$blocker"; then
+    q "$leader" "SELECT pgraft.kv_put('save_retry', 'yes')" \
+        > "$WORKDIR/save_retry.out" 2>&1 &
+    put_job=$!
+    wait_for 8 "the save to fail" save_failed \
+        && pass "the worker reports that the entry could not be applied" \
+        || fail "no failed save in the log of node$leader"
+    rmdir "$blocker"
+    wait "$put_job"
+    r=$(cat "$WORKDIR/save_retry.out")
+    [ "$r" = "t" ] && pass "kv_put returned true once the store could be saved" \
+                   || fail "kv_put with a failed save returned '$r'"
+    grep -q save_retry "$(datadir "$leader")/pgraft/kv_store.dat" \
+        && pass "the store file has the entry" \
+        || fail "the store file does not have the entry"
+else
+    fail "could not block the store file of node$leader"
+fi
+
+# ---------------------------------------------------------------------------
+log "10. peer authentication"
 # Peers with the lower raft ID dial the higher ones, so the impostor lists
 # itself first: as ID 1 it dials nodes 2 and 3 claiming to be node 1, with
 # the wrong token.

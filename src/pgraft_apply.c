@@ -487,11 +487,17 @@ pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 	{
 		elog(WARNING, "pgraft: rejecting raft entry " UINT64_FORMAT ": %s",
 			 raft_index, reject_reason);
+
+		/*
+		 * Report the rejection before saving: a retry after a failed save
+		 * only knows that the entry was dealt with, and marking the command
+		 * applied then does not override a failure.
+		 */
+		if (client_id)
+			pgraft_mark_command_rejected(client_id, reject_reason);
 		/* Move the persisted applied index past it, like any other entry. */
 		if (pgraft_kv_advance_applied_index((int64_t) raft_index) != PGRAFT_KV_OK)
 			result = PGRAFT_APPLY_RETRY;
-		else if (client_id)
-			pgraft_mark_command_rejected(client_id, reject_reason);
 	}
 	else if (result == PGRAFT_APPLY_OK && client_id)
 	{

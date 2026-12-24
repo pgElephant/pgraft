@@ -75,6 +75,7 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - catch-up from a snapshot
 - `remove_node` and `add_node` with a node rejoining as `existing`
 - rejection of a peer with the wrong `pgraft.initial_cluster_token`
+- a key/value write whose store file cannot be written at first
 
 It needs no running server. The comment at the top of the script lists
 its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.
