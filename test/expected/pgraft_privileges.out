@@ -2,14 +2,35 @@
 -- PUBLIC may read every view and call the read-only functions, and nothing
 -- that changes the cluster or the key/value store.
 --
-SELECT p.oid::regprocedure::text AS public_function
-  FROM pg_proc p
- WHERE p.pronamespace = 'pgraft'::regnamespace
-   AND has_function_privilege('public', p.oid, 'EXECUTE')
- ORDER BY 1 COLLATE "C";
-ERROR:  collations are not supported by type integer
-LINE 5:  ORDER BY 1 COLLATE "C";
-                    ^
+SELECT public_function
+  FROM (SELECT p.oid::regprocedure::text AS public_function
+          FROM pg_proc p
+         WHERE p.pronamespace = 'pgraft'::regnamespace
+           AND has_function_privilege('public', p.oid, 'EXECUTE')) AS functions
+ ORDER BY public_function COLLATE "C";
+           public_function           
+-------------------------------------
+ pgraft.get_applied_index()
+ pgraft.get_apply_queue_stats()
+ pgraft.get_cluster_status()
+ pgraft.get_command_status()
+ pgraft.get_leader()
+ pgraft.get_nodes()
+ pgraft.get_nodes_from_raft()
+ pgraft.get_queue_status()
+ pgraft.get_term()
+ pgraft.get_version()
+ pgraft.get_worker_state()
+ pgraft.is_leader()
+ pgraft.kv_exists(text)
+ pgraft.kv_get(text)
+ pgraft.kv_get_stats()
+ pgraft.kv_list_keys()
+ pgraft.log_get_entry(bigint)
+ pgraft.log_get_replication_status()
+ pgraft.log_get_stats()
+(19 rows)
+
 SELECT c.relname AS not_public_view
   FROM pg_class c
  WHERE c.relnamespace = 'pgraft'::regnamespace AND c.relkind = 'v'
