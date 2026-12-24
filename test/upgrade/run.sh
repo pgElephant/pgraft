@@ -83,15 +83,17 @@ expect() {
 }
 psql -d postgres -c "DROP ROLE IF EXISTS pgraft_upgrade_reader" \
      -c "CREATE ROLE pgraft_upgrade_reader"
+# objects_of DATABASE: its objects without the version of the extension.
+objects_of() { psql -d "$1" -At -f "$here/objects.sql" | grep -v '^extension|'; }
 # One database is updated from 2.0 and the other from 2.1.
 for db in pgraft_grants pgraft_grants21; do
     psql -d "$db" -c "ALTER EXTENSION pgraft UPDATE TO '2.0'"
-    psql -d "$db" -At -f "$here/objects.sql" > "$work/2.0.txt"
+    objects_of "$db" > "$work/2.0.txt"
     from=2.0
     if [ "$db" = pgraft_grants21 ]; then
         from=2.1
         psql -d "$db" -c "ALTER EXTENSION pgraft UPDATE TO '2.1'"
-        psql -d "$db" -At -f "$here/objects.sql" > "$work/2.1.txt"
+        objects_of "$db" > "$work/2.1.txt"
         if ! diff -u "$work/2.0.txt" "$work/2.1.txt"; then
             echo "the objects of 2.1 differ from those of 2.0"
             status=1
