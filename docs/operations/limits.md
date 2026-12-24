@@ -18,18 +18,38 @@ compatibility and only reports whether the worker has initialized raft.
 ## Membership and Node IDs
 
 - The initial members come from `pgraft.initial_cluster`. Each member's
-  raft ID is its **position** in that list: the first member is ID 1,
-  the second ID 2, and so on.
-- The list must be identical, in the same order, on every node.
-  Reordering it, or inserting a member anywhere but at the end, changes
-  the IDs of the members that follow, so that they no longer match the
-  raft state those nodes have stored or the membership the rest of the
-  cluster knows. Only ever append. A node whose own ID has changed this
-  way refuses to start and logs its old and new IDs; put the list back as
-  it was. Other members that the list places under a new ID are reported
-  with a warning, and the membership stored by the cluster is used for
-  them.
-- A cluster has at most **10** members.
+  raft ID is taken from its **name**: it is a number between 1073741824
+  and 2147483647 computed from the name alone, which
+  `pgraft.member_id('name')` returns. The order of the list does not
+  matter and need not be the same on every node.
+- A member written `name:id=URL` has the ID given, between 1 and
+  2147483647. A member must be written the same way, with the same ID,
+  on every node that lists it.
+- A member's ID never changes. A node refuses to start, with an error
+  that gives the ID its raft state belongs to and the ID the list now
+  gives it, if the two differ: after the node was renamed, or after its
+  explicit ID was changed or removed. The error says how to write the
+  member so that it keeps its ID. Other members that the list places
+  under another ID than the membership stored by the cluster are
+  reported with a warning, and the stored membership is used for them.
+- Two members whose names give the same ID are refused at startup, with
+  an error naming both; give one of them an explicit ID. With a handful
+  of members this is not expected to happen.
+- A cluster created by 2.0, which numbered its members by their position
+  in the list (1, 2, 3 and so on), **keeps those IDs** after the upgrade.
+  Nothing has to be renumbered or configured. Start each node once with
+  the new release and the list in the order it has always had: the node
+  recognizes its raft state, logs that the cluster numbered its members
+  by position, and stores the IDs of the listed members in
+  `pgraft_identity.json`. After that first start the order of the list
+  is free on that node too. A node started with a reordered list before
+  then refuses to start and says so; restore the order, or write every
+  member with its ID as `name:id`. A member added to such a cluster
+  later takes its ID from its name, or the one given for it explicitly,
+  like in any other cluster.
+- A cluster has at most **64** members, voters and learners together.
+  `pgraft.add_node()` and `pgraft.add_learner()` fail with an error once
+  it is full. The limit is fixed when pgraft is built.
 - To add a member to a running cluster, start it with
   `pgraft.initial_cluster_state = 'existing'`, run
   `pgraft.add_learner()` on the leader, and run
@@ -86,13 +106,16 @@ file.
   location, in `/tmp` or elsewhere.
 - The directory records the cluster and member its state belongs to, in
   `pgraft_identity.json`: a digest of `pgraft.initial_cluster_token` (not
-  the token itself), the member ID and the member name. A node refuses to
+  the token itself), the member ID, the member name, and how the cluster
+  numbers its members. A node refuses to
   start, with an error naming the owner, if the state belongs to another
   member or to a cluster with another token, or if the directory holds
   another member's raft files, as it does after being copied from
   another node. State written by an earlier release, which has no such
-  record, is accepted if it holds only this member's files, and the
-  record is added. A node whose copied state is refused must be added
+  record, is accepted if it holds only the files of the member this node
+  is by its position in `pgraft.initial_cluster`, by its name or by its
+  explicit ID, and the record is added. Do not edit or remove the record
+  of a cluster created by 2.0: it holds the members' IDs. A node whose copied state is refused must be added
   back as a new member, with an empty directory. If the cluster token is
   changed on purpose, on every node, remove `pgraft_identity.json` on
   each of them.

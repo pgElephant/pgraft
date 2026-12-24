@@ -298,14 +298,14 @@ pgraft.initial_cluster_token = 'tutorial-cluster'
 pgraft.data_dir = '/data/raft4'
 ```
 
-The new member is appended to the end of `pgraft.initial_cluster`, so
-its raft ID is 4 and the existing members keep theirs.
+The new member's raft ID is taken from its name, wherever it stands in
+`pgraft.initial_cluster`, and the existing members keep theirs.
 
 2. **Add it on the leader**, giving its raft ID, host and raft peer port
 (7004, not the PostgreSQL port 5436):
 ```sql
 -- Connect to the leader (check with SELECT pgraft.is_leader();)
-SELECT pgraft.add_node(4, '127.0.0.1', 7004);
+SELECT pgraft.add_node(pgraft.member_id('node4'), '127.0.0.1', 7004);
 ```
 
 3. **Start the new node and create the extension:**
@@ -315,7 +315,7 @@ psql -h 127.0.0.1 -p 5436 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;
 psql -h 127.0.0.1 -p 5436 -U postgres -c "SELECT * FROM pgraft.get_nodes();"
 ```
 
-4. **Keep the configuration consistent:** append
+4. **Keep the configuration consistent:** add
 `node4=http://127.0.0.1:7004` to `pgraft.initial_cluster` on nodes 1
 to 3 as well.
 
@@ -324,7 +324,7 @@ to 3 as well.
 ```sql
 -- Connect to the leader
 -- Remove the node
-SELECT pgraft.remove_node(4);
+SELECT pgraft.remove_node(pgraft.member_id('node4'));
 
 -- Verify
 SELECT * FROM pgraft.get_nodes();

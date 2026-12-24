@@ -200,8 +200,17 @@ typedef struct
 	pg_atomic_uint64 apply_retry_attempts;	/* failed attempts on it so far */
 }			pgraft_worker_state_t;
 
-/* Maximum cluster members tracked in shared memory */
-#define PGRAFT_MAX_NODES 16
+/*
+ * Maximum cluster members, voters and learners together.  The member list
+ * in shared memory has this many slots; PGRAFT_STATS_MAX_PEERS matches it.
+ */
+#define PGRAFT_MAX_NODES 64
+
+/*
+ * Member IDs derived from a member's name are at or above this, which keeps
+ * them clear of the small IDs given explicitly or carried over from 2.0.
+ */
+#define PGRAFT_DERIVED_ID_BASE ((uint32) 1 << 30)
 
 /* Core consensus types */
 typedef struct pgraft_node

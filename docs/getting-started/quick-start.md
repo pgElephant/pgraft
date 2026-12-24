@@ -57,9 +57,9 @@ pgraft.listen_peer_urls = 'http://10.0.0.3:7001'
 !!! important "Rules for these settings"
     - `shared_preload_libraries = 'pgraft'` is mandatory. pgraft does not
       work when loaded any other way.
-    - `pgraft.initial_cluster` must be **identical**, including the order
-      of the members, on every node. Each node's raft ID is its position
-      in this list (the first member is ID 1).
+    - `pgraft.initial_cluster` must list the same members on every
+      node; the order does not matter. Each node's raft ID is taken from
+      its name.
     - Every URL must start with `http://`. A URL without a scheme is
       rejected.
     - `pgraft.name` must match one of the names in `pgraft.initial_cluster`.

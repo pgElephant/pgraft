@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -266,55 +267,284 @@ func BenchmarkWALEntryEncoding(b *testing.B) {
 	}
 }
 
+// testMembers builds a member list as parsed from pgraft.initial_cluster:
+// "name" or "name:id", each at its own address.
+func testMembers(specs ...string) []clusterMember {
+	var members []clusterMember
+	for _, spec := range specs {
+		m := clusterMember{name: spec}
+		if i := strings.IndexByte(spec, ':'); i >= 0 {
+			m.name = spec[:i]
+			fmt.Sscan(spec[i+1:], &m.id)
+		}
+		m.addr = m.name + ".example:7001"
+		members = append(members, m)
+	}
+	return members
+}
+
+// memberIDs maps the names of resolved members to their IDs.
+func memberIDs(members []clusterMember) map[string]uint64 {
+	ids := make(map[string]uint64)
+	for _, m := range members {
+		ids[m.name] = m.id
+	}
+	return ids
+}
+
+// startIdentity resolves the identity as startup does, and writes the
+// record if there is one to write.
+func startIdentity(t *testing.T, dir, token, name string, members []clusterMember) ([]clusterMember, uint64, error) {
+	t.Helper()
+	resolved, id, record, err := resolveIdentity(dir, token, name, members)
+	if err != nil {
+		return nil, 0, err
+	}
+	if record != nil {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordIdentity(dir, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return resolved, id, nil
+}
+
+func TestDerivedMemberID(t *testing.T) {
+	// pgraft.member_id() must return the same values; the regression tests
+	// check these against it.
+	for name, want := range map[string]uint64{
+		"node1": 1755333169,
+		"node2": 2080752519,
+		"node3": 1319157203,
+		"pg-1":  1545206174,
+	} {
+		if got := derivedMemberID(name); got != want {
+			t.Errorf("%s: got %d, want %d", name, got, want)
+		}
+	}
+	for i := 0; i < 1000; i++ {
+		id := derivedMemberID(fmt.Sprintf("member-%d", i))
+		if id < derivedIDBase || id > maxMemberID {
+			t.Fatalf("member-%d: ID %d is out of range", i, id)
+		}
+	}
+}
+
+func TestIdentityDoesNotDependOnListOrder(t *testing.T) {
+	orders := [][]string{
+		{"a", "b", "c"},
+		{"c", "a", "b"},
+		{"b", "c", "a"},
+	}
+	want := map[string]uint64{
+		"a": derivedMemberID("a"),
+		"b": derivedMemberID("b"),
+		"c": derivedMemberID("c"),
+	}
+
+	var first []raft.Peer
+	for i, order := range orders {
+		// Each node has its own data directory and its own order.
+		name := order[0]
+		dir := filepath.Join(t.TempDir(), "raft")
+		resolved, id, err := startIdentity(t, dir, "tok", name, testMembers(order...))
+		if err != nil {
+			t.Fatalf("%v: %v", order, err)
+		}
+		if id != want[name] {
+			t.Errorf("%v: %s is member %d, want %d", order, name, id, want[name])
+		}
+		if got := memberIDs(resolved); !reflect.DeepEqual(got, want) {
+			t.Errorf("%v: got %v, want %v", order, got, want)
+		}
+
+		// Every node must bootstrap the same log.
+		peers := bootstrapPeers(resolved)
+		if i == 0 {
+			first = peers
+		} else if !reflect.DeepEqual(peers, first) {
+			t.Errorf("%v: bootstrap peers %v differ from %v", order, peers, first)
+		}
+
+		// A restart with yet another order changes nothing.
+		again, id2, record, err := resolveIdentity(dir, "tok", name, testMembers("c", "b", "a"))
+		if err != nil || id2 != id || record != nil {
+			t.Fatalf("%v: restart: id %d, record %v, %v", order, id2, record, err)
+		}
+		if got := memberIDs(again); !reflect.DeepEqual(got, want) {
+			t.Errorf("%v: restart: got %v, want %v", order, got, want)
+		}
+	}
+}
+
+func TestIdentityExplicitIDs(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "raft")
+	resolved, id, err := startIdentity(t, dir, "tok", "b", testMembers("a:7", "b:9", "c"))
+	if err != nil || id != 9 {
+		t.Fatalf("id %d, %v", id, err)
+	}
+	want := map[string]uint64{"a": 7, "b": 9, "c": derivedMemberID("c")}
+	if got := memberIDs(resolved); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	// The ID stays, in any order.
+	if _, id, err := startIdentity(t, dir, "tok", "b", testMembers("c", "b:9", "a:7")); err != nil || id != 9 {
+		t.Fatalf("reordered: id %d, %v", id, err)
+	}
+
+	for _, c := range []struct {
+		members []string
+		want    string
+	}{
+		{[]string{"a:7", "b:8", "c"}, "now gives it the member ID 8"},
+		{[]string{"a:7", "b", "c"}, "write it as b:9"},
+		{[]string{"a:9", "b:9", "c"}, "the same ID, 9"},
+		{[]string{"a", "b:9", "a"}, `lists the member "a" twice`},
+		{[]string{"a", "c"}, "is not in pgraft.initial_cluster"},
+	} {
+		_, _, err := startIdentity(t, dir, "tok", "b", testMembers(c.members...))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: got %v", c.members, err)
+		}
+	}
+}
+
 func TestIdentityRecordedAndChecked(t *testing.T) {
 	dir := t.TempDir()
+	members := testMembers("a", "b")
+	a := derivedMemberID("a")
 
-	// A directory that does not exist yet has nothing to check.
-	if id, err := checkIdentity(filepath.Join(dir, "none"), "tok", 1, "a"); err != nil || id != nil {
-		t.Fatalf("missing directory: %v, %v", id, err)
+	// A directory that does not exist yet has nothing to check, and
+	// resolving does not create it.
+	missing := filepath.Join(dir, "none")
+	if _, id, record, err := resolveIdentity(missing, "tok", "a", members); err != nil || id != a || record == nil {
+		t.Fatalf("missing directory: %d, %v, %v", id, record, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("missing directory was created: %v", err)
 	}
 
-	if id, err := checkIdentity(dir, "tok", 1, "a"); err != nil || id != nil {
-		t.Fatalf("empty directory: %v, %v", id, err)
+	if _, id, err := startIdentity(t, dir, "tok", "a", members); err != nil || id != a {
+		t.Fatalf("empty directory: %d, %v", id, err)
 	}
-	if err := recordIdentity(dir, "tok", 1, "a"); err != nil {
-		t.Fatal(err)
-	}
-	if id, err := checkIdentity(dir, "tok", 1, "a"); err != nil || id == nil || id.MemberID != 1 {
-		t.Fatalf("own identity: %v, %v", id, err)
+	recorded, _, err := readIdentity(dir)
+	if err != nil || recorded == nil || recorded.MemberID != a || recorded.Scheme != schemeName ||
+		recorded.Members != nil {
+		t.Fatalf("record: %+v, %v", recorded, err)
 	}
 
 	for _, c := range []struct {
 		token string
-		id    uint64
 		name  string
 		want  string
 	}{
-		{"other", 1, "a", "different pgraft.initial_cluster_token"},
-		{"tok", 2, "a", "now makes it member 2"},
-		{"tok", 2, "b", "belongs to member 1"},
+		{"other", "a", "different pgraft.initial_cluster_token"},
+		{"tok", "b", fmt.Sprintf("belongs to member %d", a)},
 	} {
-		_, err := checkIdentity(dir, c.token, c.id, c.name)
+		_, _, _, err := resolveIdentity(dir, c.token, c.name, members)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%+v: got %v", c, err)
 		}
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, identityFile), []byte(`{"cluster":"x","member_id":1,"name":"a","scheme":"new"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := resolveIdentity(dir, "tok", "a", members); err == nil ||
+		!strings.Contains(err.Error(), "does not know") {
+		t.Errorf("unknown scheme: got %v", err)
 	}
 }
 
 func TestIdentityRefusesAnotherMembersState(t *testing.T) {
 	dir := t.TempDir()
 
-	// Unstamped state of this member's own is accepted.
+	// State of member 1 with no record, as 2.0 leaves it.
 	mustOpen(t, dir).Close()
-	if _, err := checkIdentity(dir, "tok", 1, "a"); err != nil {
-		t.Fatalf("own unstamped state: %v", err)
-	}
 
-	// The same files seen by member 2, as after a copy or a reordered
-	// initial_cluster, are refused.
-	_, err := checkIdentity(dir, "tok", 2, "b")
+	// Seen by the node in position 2, as after a copy, it is refused.
+	_, _, _, err := resolveIdentity(dir, "tok", "b", testMembers("a", "b"))
 	if err == nil || !strings.Contains(err.Error(), "holds raft state of member 1") {
 		t.Fatalf("other member's state: %v", err)
+	}
+
+	// So is state of a second member next to the node's own.
+	other, err := NewPersistentStorage(2, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	_, _, _, err = resolveIdentity(dir, "tok", "a", testMembers("a", "b"))
+	if err == nil || !strings.Contains(err.Error(), "holds raft state of member 2") {
+		t.Fatalf("two members' state: %v", err)
+	}
+}
+
+// The upgrade path: a cluster created by 2.0 numbered its members by their
+// position in the list, and must keep those IDs.
+func TestIdentityKeepsPositionIDsOfAnOlderCluster(t *testing.T) {
+	want := map[string]uint64{"a": 1, "b": 2, "c": 3}
+
+	for _, withRecord := range []bool{false, true} {
+		dir := t.TempDir()
+
+		// Node "b" was member 2.  2.0 with the identity check left a record
+		// with no scheme; before that there are only the state files.
+		ps, err := NewPersistentStorage(2, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps.Close()
+		if withRecord {
+			old := fmt.Sprintf(`{"cluster":%q,"member_id":2,"name":"b"}`, clusterFingerprint("tok"))
+			if err := os.WriteFile(filepath.Join(dir, identityFile), []byte(old), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// A reordered list on the first start is refused: the positions
+		// are all there is to tell the other members' IDs by.
+		_, _, _, err = resolveIdentity(dir, "tok", "b", testMembers("b", "a", "c"))
+		if err == nil || !(strings.Contains(err.Error(), "position 1") ||
+			strings.Contains(err.Error(), "holds raft state of member 2")) {
+			t.Fatalf("record %v: reordered first start: %v", withRecord, err)
+		}
+
+		// With every ID spelled out the order is free even then.
+		resolved, id, _, err := resolveIdentity(dir, "tok", "b", testMembers("b:2", "a:1", "c:3"))
+		if err != nil || id != 2 || !reflect.DeepEqual(memberIDs(resolved), want) {
+			t.Fatalf("record %v: explicit first start: %d, %v, %v", withRecord, id, memberIDs(resolved), err)
+		}
+
+		// The first start in the old order keeps the IDs and stores them.
+		resolved, id, err = startIdentity(t, dir, "tok", "b", testMembers("a", "b", "c"))
+		if err != nil || id != 2 || !reflect.DeepEqual(memberIDs(resolved), want) {
+			t.Fatalf("record %v: first start: %d, %v, %v", withRecord, id, memberIDs(resolved), err)
+		}
+		recorded, _, err := readIdentity(dir)
+		if err != nil || recorded.Scheme != schemePosition || !reflect.DeepEqual(recorded.Members, want) {
+			t.Fatalf("record %v: stored %+v, %v", withRecord, recorded, err)
+		}
+
+		// From then on the order does not matter, and a member added to
+		// the list later is numbered by its name.
+		resolved, id, record, err := resolveIdentity(dir, "tok", "b", testMembers("d", "c", "b", "a"))
+		if err != nil || id != 2 || record != nil {
+			t.Fatalf("record %v: reordered restart: %d, %v, %v", withRecord, id, record, err)
+		}
+		got := memberIDs(resolved)
+		if got["a"] != 1 || got["c"] != 3 || got["d"] != derivedMemberID("d") {
+			t.Fatalf("record %v: reordered restart: %v", withRecord, got)
+		}
+
+		// An explicit ID that contradicts the state is refused by name.
+		_, _, _, err = resolveIdentity(dir, "tok", "b", testMembers("a", "b:5", "c"))
+		if err == nil || !strings.Contains(err.Error(), "write it as b:2") {
+			t.Fatalf("record %v: contradicting ID: %v", withRecord, err)
+		}
 	}
 }
 

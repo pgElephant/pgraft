@@ -58,6 +58,7 @@ typedef struct pgraft_go_cluster_member {
 	char   *name;
 	char   *peer_host;
 	int		peer_port;
+	int		member_id;
 } pgraft_go_cluster_member;
 
 typedef struct pgraft_go_config {
@@ -1087,9 +1088,8 @@ var (
 	clusterState   ClusterState
 	clusterStateMu sync.Mutex
 
-	// Initial cluster configuration (all members from initial_cluster setting)
-	// This is populated during initialization and never changes
-	// Initial cluster members stored as ordered array (max 10 nodes)
+	// The members that pgraft.initial_cluster lists, with their member IDs
+	// worked out.  Populated during initialization and never changed.
 	initialClusterMembers []clusterMember
 	initialClusterMutex   sync.RWMutex
 
@@ -1097,12 +1097,18 @@ var (
 	errorCount int64
 )
 
-// clusterMember represents a single member in the cluster (name + address)
-// Using struct for ordered storage (max 10 nodes)
+// clusterMember is one member listed in pgraft.initial_cluster.  As parsed,
+// id is the ID given in the name:id form, or 0; resolveIdentity() fills in
+// the ID of every member.
 type clusterMember struct {
 	name string
 	addr string
+	id   uint64
 }
+
+// maxClusterSize is the most members a cluster can have, voters and learners
+// together.  It matches PGRAFT_MAX_NODES on the C side.
+const maxClusterSize = C.PGRAFT_STATS_MAX_PEERS
 
 var (
 
@@ -1348,9 +1354,10 @@ func pgraft_go_get_nodes() *C.char {
 	conf := getConfState()
 	ids := sortedMembers(conf)
 	if len(ids) == 0 {
-		for i := range initial {
-			ids = append(ids, uint64(i+1))
+		for _, member := range initial {
+			ids = append(ids, member.id)
 		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	}
 	if len(ids) == 0 {
 		return C.CString("[]")
@@ -1412,12 +1419,7 @@ func pgraft_go_get_nodes() *C.char {
 	for i, id := range ids {
 		// Members from initial_cluster have the name given there; members
 		// added later are known by ID and address only.
-		name := ""
-		if id >= 1 && id <= uint64(len(initial)) {
-			name = initial[id-1].name
-		}
-
-		nodesList[i] = memberJSON{Address: nodes[id], ID: id, Name: name,
+		nodesList[i] = memberJSON{Address: nodes[id], ID: id, Name: memberName(initial, id, nodes[id]),
 			Role: confStateRole(conf, id)}
 		if pr, ok := progress[id]; ok && isLeader {
 			match := pr.Match
@@ -1438,6 +1440,36 @@ func pgraft_go_get_nodes() *C.char {
 	}
 
 	return C.CString(string(jsonData))
+}
+
+// memberName returns the name pgraft.initial_cluster gives the member with
+// this ID, or "".  A node that joined a cluster numbered by position does
+// not know the IDs of the members it lists, so the address is tried next.
+func memberName(initial []clusterMember, id uint64, addr string) string {
+	for _, member := range initial {
+		if member.id == id {
+			return member.name
+		}
+	}
+	if addr != "" {
+		for _, member := range initial {
+			if member.addr == addr {
+				return member.name
+			}
+		}
+	}
+	return ""
+}
+
+// memberAddress returns the address pgraft.initial_cluster gives the member
+// with this ID, or "".
+func memberAddress(initial []clusterMember, id uint64) string {
+	for _, member := range initial {
+		if member.id == id {
+			return member.addr
+		}
+	}
+	return ""
 }
 
 // cleanup_pgraft is called by the C side as the background worker exits.
@@ -1505,17 +1537,13 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		return -1
 	}
 
-	// Convert C array of cluster members to Go slice (ORDERED, no map!)
-	// Using a struct slice instead of map to preserve order deterministically
-	const maxClusterSize = 10
-
 	if memberCount > maxClusterSize {
-		logError("cluster size %d exceeds maximum allowed size of %d", memberCount, maxClusterSize)
+		logError("pgraft.initial_cluster lists %d members; a cluster can have at most %d",
+			memberCount, maxClusterSize)
 		return -1
 	}
 
-	// Use package-level clusterMember type for ordered storage
-	clusterMembers := make([]clusterMember, 0, maxClusterSize)
+	clusterMembers := make([]clusterMember, 0, memberCount)
 	membersSlice := (*[1 << 30]C.struct_pgraft_go_cluster_member)(unsafe.Pointer(config.cluster_members))[:memberCount:memberCount]
 
 	logInfo("==== PARSING CLUSTER MEMBERS: memberCount=%d (max: %d) ====", memberCount, maxClusterSize)
@@ -1525,31 +1553,20 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		peerPort := int(membersSlice[i].peer_port)
 		peerAddr := fmt.Sprintf("%s:%d", peerHost, peerPort)
 
-		clusterMembers = append(clusterMembers, clusterMember{name: memberName, addr: peerAddr})
-		logInfo("cluster member %d: %s -> %s (host=%s, port=%d)", i+1, memberName, peerAddr, peerHost, peerPort)
-	}
-
-	// Determine node ID from position in initial_cluster (CRITICAL for consistency!)
-	// Find this node's name in the ordered members list
-	if nodeID == 0 && nodeName != "" {
-		for i, member := range clusterMembers {
-			if member.name == nodeName {
-				nodeID = i + 1 // IDs start from 1
-				logInfo("DETERMINED node_id=%d from position of '%s' in initial_cluster", nodeID, nodeName)
-				break
-			}
+		explicitID := uint64(0)
+		if membersSlice[i].member_id > 0 {
+			explicitID = uint64(membersSlice[i].member_id)
 		}
 
-		if nodeID == 0 {
-			logError("CRITICAL: node name '%s' not found in initial_cluster members!", nodeName)
-			return -1
-		}
+		clusterMembers = append(clusterMembers, clusterMember{name: memberName, addr: peerAddr, id: explicitID})
+		logInfo("cluster member: %s -> %s (host=%s, port=%d)", memberName, peerAddr, peerHost, peerPort)
 	}
 
-	// Note: currentNodeID will be set later to the Raft ID for consistency
+	// The member IDs, this node's included, are worked out further down,
+	// once the data directory is known: see resolveIdentity().
 
-	logInfo("initializing node %d (name: %s, cluster: %s) at %s:%d",
-		nodeID, nodeName, clusterID, address, port)
+	logInfo("initializing node '%s' (cluster: %s) at %s:%d",
+		nodeName, clusterID, address, port)
 	logInfo("using etcd-style configuration: election_timeout=%dms, heartbeat_interval=%dms, snapshot_interval=%d, data_dir=%s",
 		electionTimeout, heartbeatInterval, snapshotInterval, dataDir)
 
@@ -1599,13 +1616,6 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	}
 
 	logInfo("==== LOADED %d cluster members from parsed configuration ====", len(clusterMembers))
-
-	// Store initial cluster members globally so they're accessible from all nodes
-	// Already an ordered array - just copy it
-	initialClusterMutex.Lock()
-	initialClusterMembers = clusterMembers // Already ordered array!
-	initialClusterMutex.Unlock()
-	logInfo("Stored %d initial cluster members globally (deterministic array order)", len(initialClusterMembers))
 
 	raftMutex.Lock()
 	defer raftMutex.Unlock()
@@ -1666,53 +1676,51 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	connections = make(map[uint64]*ManagedConnection)
 	logInfo("DEBUG - Communication channels initialized")
 
-	// Use node name from config (already extracted above)
+	// Work out the member IDs, and refuse raft state that belongs to another
+	// member or cluster before anything is created in the data directory.
+	clusterMembers, thisNodeRaftID, identity, err := resolveIdentity(dataDir, clusterID, nodeName, clusterMembers)
+	if err != nil {
+		logError("cannot start raft: %v", err)
+		return -1
+	}
+
+	initialClusterMutex.Lock()
+	initialClusterMembers = clusterMembers
+	initialClusterMutex.Unlock()
 
 	nodesMutex.Lock()
 	if nodes == nil {
 		nodes = make(map[uint64]string)
-		logInfo("initialized global nodes map")
 	}
-
-	// Register all cluster members in the nodes map using sequential IDs
-	// Match node name to find this node's Raft ID
-	// CRITICAL: Use clusterMembers array (ordered) - array iteration is always deterministic
-	var thisNodeRaftID uint64
-	foundThisNode := false
-
-	logInfo("populating nodes map from %d cluster members (using ORDERED array)", len(clusterMembers))
-	for i, member := range clusterMembers {
-		peerNodeID := uint64(i + 1) // IDs start from 1
-		nodes[peerNodeID] = member.addr
-		logInfo("added to nodes map: nodes[%d] = '%s' (member: %s)", peerNodeID, member.addr, member.name)
-
-		if member.name == nodeName {
-			thisNodeRaftID = peerNodeID
-			foundThisNode = true
-			logInfo("*** this node '%s' has Raft ID %d -> %s", member.name, peerNodeID, member.addr)
-		} else {
-			logInfo("cluster member %d: %s -> %s", peerNodeID, member.name, member.addr)
-		}
+	for _, member := range clusterMembers {
+		nodes[member.id] = member.addr
+		logInfo("member %d: %s -> %s", member.id, member.name, member.addr)
 	}
-	logInfo("nodes map population complete - map now has %d entries", len(nodes))
 	nodesMutex.Unlock()
 
-	if !foundThisNode {
-		logError("node name '%s' not found in initial_cluster configuration", nodeName)
-		return -1
-	}
-
-	// IMPORTANT: Use the Raft ID as the canonical node ID
-	// This ensures node_id, leader_id, and raft_id are all in the same ID space
+	// The raft ID is the node ID everywhere: node_id, leader_id and the IDs
+	// the SQL functions take are all in the same ID space.
 	currentNodeID = thisNodeRaftID
-	logInfo("using Raft ID %d for node '%s' (PostgreSQL node_id=%d, now using Raft ID)", thisNodeRaftID, nodeName, nodeID)
+	nodeID = int(thisNodeRaftID)
+	logInfo("this node, '%s', is member %d", nodeName, thisNodeRaftID)
 
-	// Refuse raft state that belongs to another member or cluster before
-	// anything is created in the data directory.
-	identity, err := checkIdentity(dataDir, clusterID, thisNodeRaftID, nodeName)
-	if err != nil {
-		logError("cannot start raft: %v", err)
-		return -1
+	// The record is written before any raft state: state with no record is
+	// taken to be from a release that numbered members by position.
+	if identity != nil {
+		if err := os.MkdirAll(dataDir, 0700); err != nil {
+			logError("cannot create the data directory %s: %v", dataDir, err)
+			return -1
+		}
+		if err := recordIdentity(dataDir, identity); err != nil {
+			logError("cannot record the node identity in %s: %v", dataDir, err)
+			return -1
+		}
+		if identity.byPosition() {
+			logInfo("this cluster numbered its members by their position in "+
+				"pgraft.initial_cluster; the %d members listed keep those IDs, which "+
+				"are now recorded in %s, and the order of the list no longer matters",
+				len(identity.Members), filepath.Join(dataDir, identityFile))
+		}
 	}
 
 	// NOW create persistent storage using the correct Raft ID
@@ -1723,13 +1731,6 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	}
 	raftStorage = persistentStorage
 	logInfo("Persistent storage initialized at %s with Raft ID %d", dataDir, thisNodeRaftID)
-
-	if identity == nil {
-		if err := recordIdentity(dataDir, clusterID, thisNodeRaftID, nodeName); err != nil {
-			logError("cannot record the node identity in %s: %v", dataDir, err)
-			return -1
-		}
-	}
 
 	// Check if this is a restart by looking at persistent state
 	hardState, confState, err := raftStorage.InitialState()
@@ -1911,13 +1912,12 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	joining := !isRestart && config.initial_cluster_state == 0
 
 	// A new cluster is bootstrapped with one configuration change per member
-	// of initial_cluster, in ID order so every member builds the same log,
-	// and each carrying the member's address like any later change does.
+	// of initial_cluster, in ID order so every member builds the same log
+	// whatever the order of its list, and each carrying the member's address
+	// like any later change does.
 	var peers []raft.Peer
 	if !isRestart && !joining {
-		for i, member := range clusterMembers {
-			peers = append(peers, raft.Peer{ID: uint64(i + 1), Context: []byte(member.addr)})
-		}
+		peers = bootstrapPeers(clusterMembers)
 	}
 
 	node, err := startRaftNode(raftConfig, isRestart || joining, peers)
@@ -1990,6 +1990,16 @@ func resumeIndex(st raft.Storage, snapIndex, applied uint64) (uint64, error) {
 		}
 	}
 	return applied, nil
+}
+
+// bootstrapPeers returns the members a new cluster starts with, in ID order.
+func bootstrapPeers(members []clusterMember) []raft.Peer {
+	peers := make([]raft.Peer, 0, len(members))
+	for _, member := range members {
+		peers = append(peers, raft.Peer{ID: member.id, Context: []byte(member.addr)})
+	}
+	sort.Slice(peers, func(i, j int) bool { return peers[i].ID < peers[j].ID })
+	return peers
 }
 
 // startRaftNode starts or restarts the raft node.  raft reports a
@@ -3537,8 +3547,8 @@ func adoptSnapshotMembership(prev, cur raftpb.ConfState) {
 		if _, ok := nodes[id]; ok {
 			continue
 		}
-		if id >= 1 && id <= uint64(len(initial)) {
-			nodes[id] = initial[id-1].addr
+		if addr := memberAddress(initial, id); addr != "" {
+			nodes[id] = addr
 			logInfo("node %d, a member since the snapshot, is at %s", id, nodes[id])
 		} else {
 			logWarning("the snapshot has member %d, whose address is not known; "+
@@ -3633,24 +3643,58 @@ func loadMembers() (map[uint64]string, error) {
 
 // Node identity.
 //
-// A node's raft state belongs to one member of one cluster.  The member ID
-// comes from the node's position in pgraft.initial_cluster, and the files in
-// the data directory are named after it, so a node whose ID has changed - the
-// list was reordered, or a member was removed from the middle of it - or a
-// node whose data directory was copied from another one (pg_basebackup copies
-// a data directory inside PGDATA) would quietly find no state of its own and
-// start afresh, voting again in terms it has already voted in.
+// A node's raft state belongs to one member of one cluster, and the files in
+// the data directory are named after the member's ID.  The ID comes from the
+// member's name, or from the name:id form of pgraft.initial_cluster, so the
+// order of that list does not matter.  Clusters created by 2.0 numbered their
+// members by position in the list instead, and that numbering is in their
+// raft logs for good, so such a cluster keeps it: see resolveIdentity().
 //
-// To refuse that, the data directory records which cluster and member its
-// state belongs to, and startup checks the record against the configuration.
-// State written before the record existed is accepted, provided it holds no
-// other member's files, and stamped.
+// The data directory records which cluster and member its state belongs to,
+// and startup checks the record against the configuration.  Without the
+// check a node whose ID has changed, or whose data directory was copied from
+// another one (pg_basebackup copies a data directory inside PGDATA), would
+// quietly find no state of its own and start afresh, voting again in terms
+// it has already voted in.
 const identityFile = "pgraft_identity.json"
+
+// How the members that pgraft.initial_cluster gives no explicit ID are
+// numbered.  A record written before the schemes existed has none, and its
+// cluster numbered members by position.
+const (
+	schemeName     = "name"
+	schemePosition = "position"
+)
 
 type nodeIdentity struct {
 	Cluster  string `json:"cluster"`
 	MemberID uint64 `json:"member_id"`
 	Name     string `json:"name"`
+	Scheme   string `json:"scheme,omitempty"`
+	// Members holds the IDs of a cluster numbered by position, taken from
+	// the list once and kept, so that the list can be reordered afterwards.
+	Members map[string]uint64 `json:"members,omitempty"`
+}
+
+// byPosition reports whether the record belongs to a cluster whose members
+// were numbered by their position in pgraft.initial_cluster.
+func (r *nodeIdentity) byPosition() bool {
+	return r.Scheme == "" || r.Scheme == schemePosition
+}
+
+// Member IDs derived from a name are at or above derivedIDBase, which keeps
+// them clear of the small IDs given explicitly or carried over from 2.0.
+// maxMemberID is the largest ID the SQL interface can name.
+const (
+	derivedIDBase = uint64(1) << 30
+	maxMemberID   = uint64(math.MaxInt32)
+)
+
+// derivedMemberID returns the ID a member takes from its name.  The SQL
+// function pgraft.member_id() computes the same value.
+func derivedMemberID(name string) uint64 {
+	sum := sha256.Sum256([]byte("pgraft member\x00" + name))
+	return derivedIDBase | uint64(binary.BigEndian.Uint32(sum[:4]))&(derivedIDBase-1)
 }
 
 // clusterFingerprint identifies the cluster token without storing it: the
@@ -3698,74 +3742,237 @@ func checkDataDirPath(dataDir string) error {
 	return nil
 }
 
-// checkIdentity refuses a data directory whose raft state belongs to another
-// member or another cluster.  It returns the recorded identity, or nil if
-// none has been recorded yet.
-func checkIdentity(dataDir, token string, id uint64, name string) (*nodeIdentity, error) {
+// readIdentity returns the identity recorded in the data directory and the
+// owners of the raft state files found there.  The record is nil if there is
+// none, which is also the case when the directory does not exist yet.
+func readIdentity(dataDir string) (*nodeIdentity, map[uint64]string, error) {
 	entries, err := os.ReadDir(dataDir)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	var recorded *nodeIdentity
+	owners := make(map[uint64]string)
+	for _, e := range entries {
+		if owner, ok := stateFileOwner(e.Name()); ok {
+			if _, seen := owners[owner]; !seen {
+				owners[owner] = filepath.Join(dataDir, e.Name())
+			}
+		}
+	}
+
 	path := filepath.Join(dataDir, identityFile)
 	data, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		recorded = &nodeIdentity{}
-		if err := json.Unmarshal(data, recorded); err != nil || recorded.MemberID == 0 {
-			return nil, fmt.Errorf("%s is damaged; it records which member the raft state "+
-				"in %s belongs to", path, dataDir)
-		}
-	case !os.IsNotExist(err):
-		return nil, err
+	if os.IsNotExist(err) {
+		return nil, owners, nil
 	}
-
-	if recorded != nil {
-		if recorded.Cluster != clusterFingerprint(token) {
-			return nil, fmt.Errorf("the raft state in %s belongs to a cluster with a "+
-				"different pgraft.initial_cluster_token; if the token was changed on "+
-				"purpose on every node, remove %s", dataDir, path)
-		}
-		if recorded.Name == name && recorded.MemberID != id {
-			return nil, fmt.Errorf("this node, %q, was member %d when its raft state in "+
-				"%s was written, but its position in pgraft.initial_cluster now makes "+
-				"it member %d; member IDs come from the order of "+
-				"pgraft.initial_cluster, which must be the same on every node and may "+
-				"only be appended to", name, recorded.MemberID, dataDir, id)
-		}
-		if recorded.Name != name || recorded.MemberID != id {
-			return nil, fmt.Errorf("the raft state in %s belongs to member %d (%q), not "+
-				"to this node, %q (member %d); it was probably copied from another "+
-				"node, for example with the PostgreSQL data directory, so remove it "+
-				"and add this node back as a new member",
-				dataDir, recorded.MemberID, recorded.Name, name, id)
-		}
+	if err != nil {
+		return nil, nil, err
 	}
-
-	for _, e := range entries {
-		owner, ok := stateFileOwner(e.Name())
-		if !ok || owner == id {
-			continue
-		}
-		return nil, fmt.Errorf("%s holds raft state of member %d, but this node, %q, "+
-			"is member %d; the directory was copied from another node, or "+
-			"pgraft.initial_cluster was reordered, which changes member IDs",
-			filepath.Join(dataDir, e.Name()), owner, name, id)
+	recorded := &nodeIdentity{}
+	if err := json.Unmarshal(data, recorded); err != nil || recorded.MemberID == 0 {
+		return nil, nil, fmt.Errorf("%s is damaged; it records which member the raft state "+
+			"in %s belongs to", path, dataDir)
 	}
-	return recorded, nil
+	if !recorded.byPosition() && recorded.Scheme != schemeName {
+		return nil, nil, fmt.Errorf("%s names the member ID scheme %q, which this release "+
+			"does not know", path, recorded.Scheme)
+	}
+	return recorded, owners, nil
 }
 
-// recordIdentity writes the identity record into the data directory.
-func recordIdentity(dataDir, token string, id uint64, name string) error {
-	data, err := json.Marshal(nodeIdentity{
+// resolveIdentity works out the ID of this node and of every member that
+// pgraft.initial_cluster lists, and refuses a data directory whose raft state
+// belongs to another member or another cluster.  It returns the members with
+// their IDs filled in, this node's ID, and the record to write, which is nil
+// when the one in the data directory is current.
+//
+// A member written name:id has that ID.  Any other member has the ID derived
+// from its name, except in a cluster created by 2.0, which numbered members
+// by position.  Such a cluster is recognized by its data directory: an
+// identity record with no scheme, or raft state with no record that belongs
+// to the member this node is by position.  Its members keep their IDs.  The
+// first start with this release takes them from the list, which must still be
+// in the order it had, and stores them in the record; from then on the order
+// is free, and a member added to the list later is numbered by its name.
+func resolveIdentity(dataDir, token, name string, members []clusterMember) ([]clusterMember, uint64, *nodeIdentity, error) {
+	self := -1
+	seen := make(map[string]bool)
+	for i, m := range members {
+		if seen[m.name] {
+			return nil, 0, nil, fmt.Errorf("pgraft.initial_cluster lists the member %q twice", m.name)
+		}
+		seen[m.name] = true
+		if m.id > maxMemberID {
+			return nil, 0, nil, fmt.Errorf("pgraft.initial_cluster gives %q the member ID %d, "+
+				"which is above the maximum of %d", m.name, m.id, maxMemberID)
+		}
+		if m.name == name {
+			self = i
+		}
+	}
+	if self < 0 {
+		return nil, 0, nil, fmt.Errorf("this node's name, %q (pgraft.name), is not in "+
+			"pgraft.initial_cluster", name)
+	}
+
+	recorded, owners, err := readIdentity(dataDir)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+
+	explicit := members[self].id
+	position := uint64(self + 1)
+	derived := derivedMemberID(name)
+	configured := explicit
+	if configured == 0 {
+		configured = derived
+	}
+
+	var (
+		id         uint64
+		byPosition bool
+		frozen     map[string]uint64
+	)
+	switch {
+	case recorded != nil:
+		if recorded.Cluster != clusterFingerprint(token) {
+			return nil, 0, nil, fmt.Errorf("the raft state in %s belongs to a cluster with a "+
+				"different pgraft.initial_cluster_token; if the token was changed on "+
+				"purpose on every node, remove %s", dataDir, filepath.Join(dataDir, identityFile))
+		}
+		if recorded.Name != name {
+			return nil, 0, nil, fmt.Errorf("the raft state in %s belongs to member %d (%q), not "+
+				"to this node, %q; it was probably copied from another node, for "+
+				"example with the PostgreSQL data directory, so remove it and add "+
+				"this node back as a new member",
+				dataDir, recorded.MemberID, recorded.Name, name)
+		}
+		id = recorded.MemberID
+		byPosition = recorded.byPosition()
+		frozen = recorded.Members
+		switch {
+		case explicit != 0 && explicit != id:
+			return nil, 0, nil, fmt.Errorf("this node, %q, was member %d when its raft state in "+
+				"%s was written, but pgraft.initial_cluster now gives it the member "+
+				"ID %d; a member's ID cannot change, so write it as %s:%d",
+				name, id, dataDir, explicit, name, id)
+		case explicit == 0 && !byPosition && id != derived:
+			return nil, 0, nil, fmt.Errorf("this node, %q, was member %d when its raft state in "+
+				"%s was written, but pgraft.initial_cluster no longer gives it that "+
+				"ID, and the ID derived from its name is %d; a member's ID cannot "+
+				"change, so write it as %s:%d",
+				name, id, dataDir, derived, name, id)
+		}
+
+	case len(owners) > 0:
+		// State with no record was written by a release that numbered
+		// members by position, or the record was lost.
+		switch {
+		case explicit != 0:
+			id = explicit
+			byPosition = true
+		case owners[position] != "":
+			id = position
+			byPosition = true
+		case owners[derived] != "":
+			id = derived
+		default:
+			var owner uint64
+			for o := range owners {
+				if owner == 0 || o < owner {
+					owner = o
+				}
+			}
+			return nil, 0, nil, fmt.Errorf("%s holds raft state of member %d, but this node, "+
+				"%q, is member %d by its name and would be member %d by its position "+
+				"in pgraft.initial_cluster; the directory was copied from another "+
+				"node, or the list was reordered before the first start with this "+
+				"release; if this node is member %d, write it as %s:%d",
+				owners[owner], owner, name, derived, position, owner, name, owner)
+		}
+
+	default:
+		id = configured
+	}
+
+	// Raft state of any other member must not be here.
+	for owner, path := range owners {
+		if owner != id {
+			return nil, 0, nil, fmt.Errorf("%s holds raft state of member %d, but this node, "+
+				"%q, is member %d; the directory was copied from another node, or "+
+				"this node's member ID was changed in pgraft.initial_cluster",
+				path, owner, name, id)
+		}
+	}
+
+	// The first start of a cluster numbered by position takes the other
+	// members' IDs from their positions.  This node's own position shows
+	// whether the list still has the order those IDs came from.
+	if byPosition && frozen == nil && id != position {
+		for i, m := range members {
+			if i != self && m.id == 0 {
+				return nil, 0, nil, fmt.Errorf("this node, %q, is member %d by its raft state "+
+					"in %s, but it is in position %d of pgraft.initial_cluster; this "+
+					"cluster numbered its members by their position in the list, so "+
+					"for the first start with this release restore the order the "+
+					"list had, or give every member its ID in the form name:id; the "+
+					"order is free afterwards", name, id, dataDir, position)
+			}
+		}
+	}
+
+	resolved := make([]clusterMember, len(members))
+	names := make(map[uint64]string, len(members))
+	for i, m := range members {
+		switch {
+		case i == self:
+			m.id = id
+		case m.id != 0:
+		case !byPosition:
+			m.id = derivedMemberID(m.name)
+		case frozen == nil:
+			m.id = uint64(i + 1)
+		case frozen[m.name] != 0:
+			m.id = frozen[m.name]
+		default:
+			m.id = derivedMemberID(m.name)
+		}
+		if other, ok := names[m.id]; ok {
+			return nil, 0, nil, fmt.Errorf("pgraft.initial_cluster gives the members %q and %q "+
+				"the same ID, %d; give one of them another ID in the form name:id, "+
+				"the same on every node", other, m.name, m.id)
+		}
+		names[m.id] = m.name
+		resolved[i] = m
+	}
+
+	// A record is written when there is none, and when one from before the
+	// schemes existed has yet to store the members' IDs.
+	if recorded != nil && (!byPosition || frozen != nil) {
+		return resolved, id, nil, nil
+	}
+	record := &nodeIdentity{
 		Cluster:  clusterFingerprint(token),
 		MemberID: id,
 		Name:     name,
-	})
+		Scheme:   schemeName,
+	}
+	if byPosition {
+		record.Scheme = schemePosition
+		record.Members = make(map[string]uint64, len(resolved))
+		for _, m := range resolved {
+			record.Members[m.name] = m.id
+		}
+	}
+	return resolved, id, record, nil
+}
+
+// recordIdentity writes the identity record into the data directory.
+func recordIdentity(dataDir string, record *nodeIdentity) error {
+	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
@@ -3780,22 +3987,18 @@ func recordIdentity(dataDir, token string, id uint64, name string) error {
 	return syncDir(dataDir)
 }
 
-// checkMemberAddresses compares the member IDs that pgraft.initial_cluster
-// gives with the membership stored by earlier configuration changes, and
-// reports a member that the two place under different IDs.  The stored
-// membership is what this node uses, so a difference is not fatal here; it
-// means that the list was reordered, and the members whose own IDs changed
-// refuse to start.
+// checkMemberAddresses compares the member IDs worked out for
+// pgraft.initial_cluster with the membership stored by earlier configuration
+// changes, and reports a member that the two place under different IDs.  The
+// stored membership is what this node uses, so a difference is not fatal
+// here; the member itself refuses to start if its own ID has changed.
 func checkMemberAddresses(members []clusterMember, saved map[uint64]string) {
-	for i, member := range members {
-		want := uint64(i + 1)
+	for _, member := range members {
 		for id, addr := range saved {
-			if addr == member.addr && id != want {
+			if addr == member.addr && id != member.id {
 				logWarning("pgraft.initial_cluster makes %q (%s) member %d, but the "+
-					"stored membership has it as member %d; member IDs come from the "+
-					"order of pgraft.initial_cluster, which must be the same on every "+
-					"node and may only be appended to",
-					member.name, member.addr, want, id)
+					"stored membership has it as member %d; write it as %s:%d",
+					member.name, member.addr, member.id, id, member.name, id)
 			}
 		}
 	}
@@ -3847,8 +4050,8 @@ func otherMemberAddresses(self uint64, members []clusterMember) map[string]strin
 	}
 	nodesMutex.RUnlock()
 
-	for i, member := range members {
-		if uint64(i+1) == self {
+	for _, member := range members {
+		if member.id == self {
 			if own == "" {
 				own = member.addr
 			}

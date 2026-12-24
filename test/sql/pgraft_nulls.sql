@@ -35,4 +35,18 @@ SELECT pgraft.kv_put(NULL, 'v') IS NULL AS kv_put_key,
 
 -- A node ID out of range is refused before anything else is looked at.
 SELECT pgraft.transfer_leadership(0);
-SELECT pgraft.transfer_leadership(1001);
+SELECT pgraft.transfer_leadership(-1);
+SELECT pgraft.remove_node(0);
+SELECT pgraft.promote_learner(0);
+SELECT pgraft.add_node(0, '127.0.0.1', 7001);
+
+-- The member ID derived from a name does not depend on anything else, and
+-- is always in the upper half of the range, clear of explicit IDs.
+SELECT pgraft.member_id(NULL) IS NULL AS member_id;
+SELECT pgraft.member_id('node1') AS node1,
+       pgraft.member_id('node2') AS node2,
+       pgraft.member_id('pg-1') AS pg_1;
+SELECT bool_and(pgraft.member_id('m' || i) >= 1073741824) AS derived_range,
+       count(DISTINCT pgraft.member_id('m' || i)) AS distinct_ids
+  FROM generate_series(1, 64) AS i;
+SELECT pgraft.member_id('');

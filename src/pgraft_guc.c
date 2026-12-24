@@ -167,7 +167,8 @@ pgraft_register_guc_variables(void)
 
 	DefineCustomStringVariable("pgraft.initial_cluster",
 							   "Initial cluster configuration for bootstrapping (same as etcd initial-cluster)",
-							   "Comma-separated list in format 'member1=http://peer1:2380,member2=http://peer2:2380'",
+							   "Comma-separated list in format 'member1=http://peer1:2380,member2=http://peer2:2380'; "
+							   "a member may be written 'name:id=url' to give it an explicit member ID",
 							   &pgraft_guc_initial_cluster,
 							  "default=http://localhost:2380",
 							   PGC_POSTMASTER,
@@ -568,6 +569,9 @@ pgraft_validate_configuration(void)
 			name_part = member_str;
 			url_part = equals_pos + 1;
 			
+			/* Take an explicit member ID off the name; reports a bad one */
+			(void) pgraft_split_member_id(name_part);
+
 			/* Validate name */
 			if (strlen(name_part) == 0)
 			{
@@ -837,6 +841,49 @@ pgraft_parse_url_list(const char *url_str, pgraft_url_list_t *url_list)
 }
 
 /*
+ * Split an explicit member ID off a member name of pgraft.initial_cluster.
+ *
+ * A member is written "name=url" or "name:id=url".  The name is cut at the
+ * colon in place, and the ID returned; 0 means that none was given, and the
+ * ID is then derived from the name.  Only a suffix made of digits alone is
+ * an ID, so a name may contain a colon elsewhere.
+ */
+int32
+pgraft_split_member_id(char *name)
+{
+	char	   *colon = strrchr(name, ':');
+	char	   *end;
+	char	   *p;
+	long		id;
+
+	if (colon == NULL || colon[1] == '\0')
+		return 0;
+
+	/* Trailing whitespace is not part of the ID */
+	end = colon + strlen(colon);
+	while (end > colon + 1 && isspace((unsigned char) end[-1]))
+		end--;
+	for (p = colon + 1; p < end; p++)
+	{
+		if (!isdigit((unsigned char) *p))
+			return 0;
+	}
+	if (p == colon + 1)
+		return 0;
+
+	errno = 0;
+	id = strtol(colon + 1, NULL, 10);
+	if (errno != 0 || id < 1 || id > PG_INT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid member ID in initial_cluster: %s", name),
+				 errdetail("A member ID must be between 1 and %d.", PG_INT32_MAX)));
+
+	*colon = '\0';
+	return (int32) id;
+}
+
+/*
  * Parse initial_cluster string into cluster members
  */
 void
@@ -926,6 +973,7 @@ pgraft_parse_initial_cluster(const char *cluster_str, pgraft_cluster_member_t **
 			url_part++;
 		
 		/* Store member */
+		(*members)[i].id = pgraft_split_member_id(name_part);
 		(*members)[i].name = pstrdup(name_part);
 		(*members)[i].peer_url = pstrdup(url_part);
 		

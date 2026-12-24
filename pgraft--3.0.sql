@@ -45,6 +45,14 @@ LANGUAGE C
 STRICT
 AS 'pgraft', 'pgraft_remove_node';
 
+-- The member ID that a member with this name has when pgraft.initial_cluster
+-- gives it no explicit one; pass it to add_node() or add_learner().
+CREATE OR REPLACE FUNCTION pgraft.member_id(name text)
+RETURNS integer
+LANGUAGE C
+STRICT IMMUTABLE PARALLEL SAFE
+AS 'pgraft', 'pgraft_member_id';
+
 -- Hand leadership to another voting member before maintenance on the
 -- leader.  Run on the leader; returns the new leader's ID.  Without an
 -- argument the follower with the most up to date log takes over.
@@ -625,6 +633,7 @@ REVOKE ALL ON FUNCTION pgraft.get_nodes_from_raft() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.is_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_worker_state() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_version() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.member_id(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_term() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_queue_status() FROM PUBLIC;
@@ -645,6 +654,7 @@ GRANT EXECUTE ON FUNCTION pgraft.get_nodes_from_raft() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.is_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_worker_state() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_version() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.member_id(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_term() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_queue_status() TO PUBLIC;

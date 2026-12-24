@@ -22,6 +22,8 @@
 #include "storage/spin.h"
 #include "storage/latch.h"
 #include "utils/timestamp.h"
+#include "common/cryptohash.h"
+#include "common/sha2.h"
 
 #include "../include/pgraft.h"
 #include "../include/pgraft_sql.h"
@@ -37,6 +39,7 @@ PG_FUNCTION_INFO_V1(pgraft_init);
 PG_FUNCTION_INFO_V1(pgraft_init_guc);
 PG_FUNCTION_INFO_V1(pgraft_add_node);
 PG_FUNCTION_INFO_V1(pgraft_remove_node);
+PG_FUNCTION_INFO_V1(pgraft_member_id);
 PG_FUNCTION_INFO_V1(pgraft_transfer_leadership);
 PG_FUNCTION_INFO_V1(pgraft_add_learner);
 PG_FUNCTION_INFO_V1(pgraft_promote_learner);
@@ -113,7 +116,7 @@ pgraft_init_from_gucs(void)
 	config.initial_cluster_state = (strcmp(pgraft_guc_initial_cluster_state, "new") == 0) ? 1 : 0;
 	config.force_new_cluster = pgraft_guc_force_new_cluster ? 1 : 0;
 	
-	/* Set node_id to 1 as default - the Go layer will assign proper Raft IDs based on pgraft_guc_initial_cluster order */
+	/* A placeholder: the Go layer works out the member ID, see resolveIdentity(). */
 	config.node_id = 1;
 	
 	/* Parse pgraft_guc_initial_cluster into structured array */
@@ -135,6 +138,7 @@ pgraft_init_from_gucs(void)
 	for (i = 0; i < cluster_member_count; i++)
 	{
 		go_members[i].name = cluster_members[i].name;
+		go_members[i].member_id = cluster_members[i].id;
 		
 		/* Parse peer URL into host and port */
 		if (!pgraft_parse_url(cluster_members[i].peer_url, &go_members[i].peer_host, &go_members[i].peer_port))
@@ -393,10 +397,10 @@ pgraft_add_member(FunctionCallInfo fcinfo, COMMAND_TYPE type)
 	address = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	port = PG_GETARG_INT32(2);
 
-	if (node_id < 1 || node_id > 1000)
+	if (node_id < 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+				 errmsg("pgraft: invalid node_id %d, must be at least 1", node_id)));
 	if (address[0] == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -409,6 +413,32 @@ pgraft_add_member(FunctionCallInfo fcinfo, COMMAND_TYPE type)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("pgraft: invalid port %d, must be between 1024 and 65535", port)));
+
+	/*
+	 * The member list in shared memory, and so everything that reports the
+	 * members, has room for PGRAFT_MAX_NODES.  A member that is already
+	 * there is let through, so that a retried call still gets its answer.
+	 */
+	{
+		pgraft_cluster_t *cluster = palloc(sizeof(pgraft_cluster_t));
+		bool		known = false;
+		int			i;
+
+		if (pgraft_core_get_cluster_state(cluster) == 0)
+		{
+			for (i = 0; i < cluster->num_nodes && i < PGRAFT_MAX_NODES; i++)
+			{
+				if (cluster->nodes[i].id == node_id)
+					known = true;
+			}
+			if (!known && cluster->num_nodes >= PGRAFT_MAX_NODES)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("pgraft: cannot add node %d, the cluster already has the maximum of %d members",
+								node_id, PGRAFT_MAX_NODES)));
+		}
+		pfree(cluster);
+	}
 
 	outcome = pgraft_run_membership_change(type, node_id, address, port);
 	pfree(address);
@@ -449,10 +479,10 @@ pgraft_promote_learner(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 
 	node_id = PG_GETARG_INT32(0);
-	if (node_id < 1 || node_id > 1000)
+	if (node_id < 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+				 errmsg("pgraft: invalid node_id %d, must be at least 1", node_id)));
 
 	outcome = pgraft_run_membership_change(COMMAND_PROMOTE_LEARNER, node_id, NULL, 0);
 
@@ -474,16 +504,57 @@ pgraft_remove_node(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 
 	node_id = PG_GETARG_INT32(0);
-	if (node_id < 1 || node_id > 1000)
+	if (node_id < 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+				 errmsg("pgraft: invalid node_id %d, must be at least 1", node_id)));
 
 	outcome = pgraft_run_membership_change(COMMAND_REMOVE_NODE, node_id, NULL, 0);
 
 	if (outcome == MEMBERSHIP_UNKNOWN)
 		PG_RETURN_NULL();
 	PG_RETURN_BOOL(outcome == MEMBERSHIP_APPLIED);
+}
+
+/*
+ * The member ID that a member takes from its name when pgraft.initial_cluster
+ * gives it no explicit one.  This must compute what derivedMemberID() in the
+ * Go layer does: the first four bytes of a SHA-256 over a fixed prefix and
+ * the name, with the top bits forced into the range kept for derived IDs.
+ */
+Datum
+pgraft_member_id(PG_FUNCTION_ARGS)
+{
+	static const char prefix[] = "pgraft member";	/* hashed with its NUL */
+	text	   *name;
+	pg_cryptohash_ctx *ctx;
+	uint8		digest[PG_SHA256_DIGEST_LENGTH];
+	uint32		hash;
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
+	name = PG_GETARG_TEXT_PP(0);
+	if (VARSIZE_ANY_EXHDR(name) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: member name cannot be empty")));
+
+	ctx = pg_cryptohash_create(PG_SHA256);
+	if (ctx == NULL ||
+		pg_cryptohash_init(ctx) < 0 ||
+		pg_cryptohash_update(ctx, (const uint8 *) prefix, sizeof(prefix)) < 0 ||
+		pg_cryptohash_update(ctx, (const uint8 *) VARDATA_ANY(name),
+							 VARSIZE_ANY_EXHDR(name)) < 0 ||
+		pg_cryptohash_final(ctx, digest, sizeof(digest)) < 0)
+		elog(ERROR, "pgraft: could not compute the member ID");
+	pg_cryptohash_free(ctx);
+
+	hash = ((uint32) digest[0] << 24) | ((uint32) digest[1] << 16) |
+		((uint32) digest[2] << 8) | (uint32) digest[3];
+
+	PG_RETURN_INT32((int32) (PGRAFT_DERIVED_ID_BASE |
+							 (hash & (PGRAFT_DERIVED_ID_BASE - 1))));
 }
 
 /*
@@ -517,10 +588,10 @@ pgraft_transfer_leadership(PG_FUNCTION_ARGS)
 			PG_RETURN_NULL();
 
 		node_id = PG_GETARG_INT32(0);
-		if (node_id < 1 || node_id > 1000)
+		if (node_id < 1)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+					 errmsg("pgraft: invalid node_id %d, must be at least 1", node_id)));
 	}
 
 	if (!pgraft_core_is_leader())

@@ -16,6 +16,7 @@ Datum		pgraft_init(PG_FUNCTION_ARGS);
 Datum		pgraft_init_guc(PG_FUNCTION_ARGS);
 Datum		pgraft_add_node(PG_FUNCTION_ARGS);
 Datum		pgraft_remove_node(PG_FUNCTION_ARGS);
+Datum		pgraft_member_id(PG_FUNCTION_ARGS);
 Datum		pgraft_transfer_leadership(PG_FUNCTION_ARGS);
 Datum		pgraft_add_learner(PG_FUNCTION_ARGS);
 Datum		pgraft_promote_learner(PG_FUNCTION_ARGS);

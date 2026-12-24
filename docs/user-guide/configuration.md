@@ -51,15 +51,25 @@ These parameters are used by pgraft and, except for
     unique within the cluster.
 
 `pgraft.initial_cluster`
-:   Comma-separated list of `name=URL` pairs, one per member, for example
+:   Comma-separated list of `name=URL` or `name:id=URL` pairs, one per
+    member, for example
     `node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001`.
     Each URL must start with `http://` or `https://` and include a port;
     the URL gives the host and port of that member's raft peer listener.
     The scheme does not turn TLS on or off: see
     [TLS for the Peer Transport](#tls-for-the-peer-transport).
-    The list must be identical, in the same order, on every node: each
-    member's raft ID is its position in the list (the first member is
-    ID 1). At most 10 members are supported.
+    Every node must list the same members, with the same names and
+    URLs; the order does not matter. A member's raft ID is taken from
+    its name, and `pgraft.member_id('node1')` shows it. To choose the ID
+    yourself write the member as `name:id=URL`, for example
+    `node1:1=http://10.0.0.1:7001`, with an ID between 1 and 2147483647,
+    the same on every node. A name that ends in a colon and digits is
+    always read this way. A member's ID cannot be changed once the
+    member has started: a node whose list gives it another ID than its
+    raft state has refuses to start. A cluster created by 2.0 keeps the
+    IDs its members had, which came from their position in the list; see
+    [Membership and Node IDs](../operations/limits.md#membership-and-node-ids).
+    At most 64 members are supported.
 
 `pgraft.initial_cluster_state`
 :   `new` when the node is one of the members that bootstrap a new
@@ -388,9 +398,13 @@ fails to start, with a message in the server log, if:
   PostgreSQL data directory;
 - `pgraft.initial_cluster_token`, `pgraft.listen_peer_urls` or
   `pgraft.initial_cluster` is empty;
-- a member of `pgraft.initial_cluster` is not of the form `name=URL`,
-  has an empty name, or has a URL that does not start with `http://` or
-  `https://`;
+- a member of `pgraft.initial_cluster` is not of the form `name=URL` or
+  `name:id=URL`, has an empty name, has an ID outside 1 to 2147483647,
+  or has a URL that does not start with `http://` or `https://`;
+- `pgraft.initial_cluster` lists a name twice, gives two members the
+  same ID, lists more than 64 members, or does not list `pgraft.name`;
+- `pgraft.initial_cluster` gives this node another member ID than the
+  raft state in `pgraft.data_dir` belongs to;
 - `pgraft.initial_cluster_state` is neither `new` nor `existing`;
 - `pgraft.listen_peer_urls` is an `https://` URL and TLS is not
   configured;

@@ -53,6 +53,12 @@
 #                        behind a snapshot, both on a reload; a server with a
 #                        removed setting in its configuration does not start,
 #                        and a reserved one is warned about
+#  17. member IDs       a cluster whose members were numbered by position,
+#                        as 2.0 did, keeps those IDs and then works with the
+#                        list in any order; a node whose list gives it
+#                        another ID than its raft state refuses to start;
+#                        and a new cluster whose lists differ only in order
+#                        forms one cluster, with IDs taken from the names
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.  The TLS step needs the openssl command.
@@ -109,10 +115,18 @@ wait_for() {
     return 1
 }
 
+# The steps before the last take node N to be member N, and some of them
+# place an impostor under another member's ID by listing it first.  So the
+# lists spell out each member's ID as its position, in the name:id form.
+# With MEMBER_IDS=name the list has names alone, as the last step needs.
+MEMBER_IDS=position
 initial_cluster() {
-    local n out=""
+    local n i=0 id out=""
     for n in "$@"; do
-        out="${out:+$out,}node$n=http://127.0.0.1:$(peerport "$n")"
+        i=$((i + 1))
+        id=":$i"
+        [ "$MEMBER_IDS" = position ] || id=""
+        out="${out:+$out,}node$n$id=http://127.0.0.1:$(peerport "$n")"
     done
     echo "$out"
 }
@@ -290,6 +304,31 @@ not_leader() { ! is_leader "$1"; }
 # shellcheck disable=SC2329  # called through wait_for
 promoted() { [ "$(q "$1" "SELECT pgraft.promote_learner($2)" 2>/dev/null)" = "t" ]; }
 members_are() { [ "$(q "$1" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)")" = "$2" ]; }
+
+# member_id NODE: the member ID node NODE takes from its name.
+member_id() { q 1 "SELECT pgraft.member_id('node$1')"; }
+# own_id NODE: the member ID the node runs under.
+own_id() { q "$1" "SELECT node_id FROM pgraft.get_cluster_status()"; }
+# named_members NODE: the members NODE knows, as "name=id" in name order.
+named_members() {
+    q "$1" "SELECT string_agg((e->>'name') || '=' || (e->>'id'), ',' ORDER BY e->>'name')
+              FROM json_array_elements(pgraft.get_nodes_from_raft()::json) e"
+}
+# shellcheck disable=SC2329  # called through wait_for
+named_members_are() { [ "$(named_members "$1")" = "$2" ]; }
+# shellcheck disable=SC2329  # called through wait_for
+own_id_is() { [ "$(own_id "$1")" = "$2" ]; }
+
+# named_leader: print the leader's ID if nodes 1 to 3 report the same one.
+named_leader() {
+    local n l first=""
+    for n in 1 2 3; do
+        l=$(leader_of "$n") || return 1
+        [ -n "$l" ] && [ "$l" -gt 0 ] || return 1
+        if [ -z "$first" ]; then first=$l; elif [ "$l" != "$first" ]; then return 1; fi
+    done
+    echo "$first"
+}
 
 others() {
     local n
@@ -1390,6 +1429,188 @@ if q 4 "SELECT 1" >/dev/null 2>&1; then
 else
     fail "the server does not start once the removed settings are gone"
 fi
+
+# ---------------------------------------------------------------------------
+log "17. member IDs"
+# Nodes 1 to 3 are members 1 to 3.  Without the identity record their data
+# directories are what 2.0 leaves behind: raft state named after a member
+# ID that came from the position in the list, and nothing that says so.
+MEMBER_IDS=name
+for n in 1 2 3; do
+    stop_node "$n"
+    rm -f "$(raftdir "$n")/pgraft_identity.json"
+done
+
+# The first start must find the list in the order the IDs came from.
+mark[3]=$(log_lines 3)
+configure 3 new "$TOKEN" 2 3 1
+start_node 3
+wait_for 30 "node3 to refuse the reordered list" logged_since 3 "${mark[3]}" \
+        "cannot start raft: .*holds raft state of member 3" \
+    && pass "the first start with a reordered list is refused, naming the member" \
+    || fail "node3 did not refuse a reordered list on its first start"
+stop_node 3
+
+for n in 1 2 3; do
+    mark[n]=$(log_lines "$n")
+    configure "$n" new "$TOKEN" 1 2 3
+    start_node "$n"
+done
+if leader=$(wait_leader 60 1 2 3); then
+    pass "the members keep their position IDs; node$leader is the leader"
+else
+    fail "no leader with the position IDs kept"
+    leader=1
+fi
+kept=0
+for n in 1 2 3; do
+    logged_since "$n" "${mark[n]}" "numbered its members by their position" &&
+        grep -q '"scheme":"position"' "$(raftdir "$n")/pgraft_identity.json" &&
+        [ "$(own_id "$n")" = "$n" ] && kept=$((kept + 1))
+done
+[ "$kept" = 3 ] && pass "all three nodes recorded the position IDs" \
+                || fail "$kept of 3 nodes recorded the position IDs"
+r=$(q "$leader" "SELECT pgraft.kv_put('ids_kept', 'yes')")
+[ "$r" = "t" ] && pass "kv_put on the leader returned true" \
+               || fail "kv_put on the leader returned '$r'"
+
+# From here on the order of the list is free, and differs on every node.
+for n in 1 2 3; do
+    stop_node "$n"
+done
+configure 1 new "$TOKEN" 3 1 2
+configure 2 new "$TOKEN" 2 3 1
+configure 3 new "$TOKEN" 3 2 1
+for n in 1 2 3; do
+    start_node "$n"
+done
+if leader=$(wait_leader 60 1 2 3); then
+    pass "the cluster forms again with the lists reordered; node$leader is the leader"
+else
+    fail "no leader with the lists reordered"
+    leader=1
+fi
+for n in 1 2 3; do
+    wait_for 15 "ids_kept on node$n" kv_is "$n" ids_kept yes \
+        && [ "$(own_id "$n")" = "$n" ] \
+        && pass "node$n is still member $n and reads the value" \
+        || fail "node$n is member '$(own_id "$n")' or does not read the value"
+done
+wait_for 15 "the member names on the leader" \
+        named_members_are "$leader" "node1=1,node2=2,node3=3" \
+    && pass "the members have their names and IDs" \
+    || fail "the leader reports the members as '$(named_members "$leader")'"
+
+# A list that gives a node another ID than its raft state has is refused.
+victim=$(others "$leader" | awk '{print $1}')
+stop_node "$victim"
+mark[victim]=$(log_lines "$victim")
+echo "pgraft.initial_cluster = 'node$victim:7=http://127.0.0.1:$(peerport "$victim")'" \
+    >> "$(datadir "$victim")/postgresql.conf"
+start_node "$victim"
+wait_for 30 "node$victim to refuse the changed ID" logged_since "$victim" "${mark[victim]}" \
+        "cannot start raft: .*was member $victim .*member ID 7.*node$victim:$victim" \
+    && pass "a changed member ID is refused, naming the old and the new ID" \
+    || fail "node$victim did not refuse a changed member ID"
+members_are "$leader" 3 && pass "membership unchanged" || fail "membership changed"
+stop_node "$victim"
+r=$(q "$leader" "SELECT pgraft.kv_put('ids_refused', 'yes')")
+[ "$r" = "t" ] && pass "kv_put with the node away returned true" \
+               || fail "kv_put with the node away returned '$r'"
+configure "$victim" new "$TOKEN" 1 2 3
+start_node "$victim"
+wait_for 30 "ids_refused on node$victim" kv_is "$victim" ids_refused yes \
+    && pass "node$victim returns with its own ID and catches up" \
+    || fail "node$victim did not catch up"
+
+# A new cluster: three fresh nodes whose lists differ only in order.  Each
+# takes its ID from its name, so they agree without any ID being written.
+for n in 1 2 3; do
+    stop_node "$n"
+    create_node "$n"
+done
+configure 1 new "$TOKEN" 1 2 3
+configure 2 new "$TOKEN" 3 1 2
+configure 3 new "$TOKEN" 2 3 1
+for n in 1 2 3; do
+    start_node "$n"
+done
+for n in 1 2 3; do
+    q "$n" "CREATE EXTENSION pgraft" >/dev/null
+done
+if wait_for 60 "a leader agreed by the three nodes" named_leader; then
+    lid=$(named_leader)
+    leader=""
+    for n in 1 2 3; do
+        [ "$(member_id "$n")" = "$lid" ] && leader=$n
+    done
+else
+    lid=""
+    leader=""
+fi
+if [ -n "$leader" ] && is_leader "$leader"; then
+    pass "lists that differ only in order form one cluster; node$leader is the leader"
+else
+    fail "no agreed leader among nodes with differently ordered lists (leader ID '$lid')"
+    leader=1
+fi
+want=""
+for n in 1 2 3; do
+    id=$(member_id "$n")
+    want="${want:+$want,}node$n=$id"
+    wait_for 15 "node$n to report its ID" own_id_is "$n" "$id" \
+        && [ "$id" -ge 1073741824 ] \
+        && pass "node$n has the ID taken from its name" \
+        || fail "node$n is member '$(own_id "$n")', not '$id'"
+done
+for n in 1 2 3; do
+    wait_for 15 "the member names on node$n" named_members_are "$n" "$want" \
+        && pass "node$n reports the three members by name and ID" \
+        || fail "node$n reports the members as '$(named_members "$n")'"
+done
+r=$(q "$leader" "SELECT pgraft.kv_put('named', 'yes')")
+[ "$r" = "t" ] && pass "kv_put on the leader returned true" \
+               || fail "kv_put on the leader returned '$r'"
+for n in 1 2 3; do
+    wait_for 15 "named on node$n" kv_is "$n" named yes \
+        && pass "node$n reads the value" || fail "node$n does not read the value"
+done
+wait_for 15 "the leader to see two active peers" peers_are "$leader" 2 "active" \
+    && pass "the leader reports both peers in pgraft.peer_stats" \
+    || fail "the leader does not report two active peers"
+
+# The functions that take a member ID take these IDs too.
+target=$(others "$leader" | awk '{print $1}')
+tid=$(member_id "$target")
+r=$(q "$leader" "SELECT pgraft.transfer_leadership($tid)")
+[ "$r" = "$tid" ] && pass "transfer_leadership to node$target returned its ID" \
+                  || fail "transfer_leadership($tid) returned '$r'"
+wait_for 30 "node$target to lead" is_leader "$target" \
+    && pass "node$target is the leader" || fail "node$target did not become the leader"
+leader=$target
+
+# A member joins under the ID taken from its name, first as a learner.
+create_node 4
+configure 4 existing "$TOKEN" 4 3 2 1
+id4=$(member_id 4)
+r=$(q "$leader" "SELECT pgraft.add_learner($id4, '127.0.0.1', $(peerport 4))")
+[ "$r" = "t" ] && pass "add_learner with the ID of node4 returned true" \
+               || fail "add_learner($id4) returned '$r'"
+start_node 4
+q 4 "CREATE EXTENSION pgraft" >/dev/null
+wait_for 60 "named on node4" kv_is 4 named yes \
+    && [ "$(own_id 4)" = "$id4" ] \
+    && pass "node4 joins under the ID taken from its name" \
+    || fail "node4 did not join as member $id4 (it is '$(own_id 4)')"
+wait_for 60 "node4 to be promoted" promoted "$leader" "$id4" \
+    && pass "promote_learner with the ID of node4 returned true" \
+    || fail "promote_learner($id4) did not succeed"
+wait_for 15 "node4 to be a voter" role_is "$leader" "$id4" voter \
+    && pass "node4 is a voter" || fail "node4 is not a voter"
+r=$(q "$leader" "SELECT pgraft.remove_node($id4)")
+[ "$r" = "t" ] && pass "remove_node with the ID of node4 returned true" \
+               || fail "remove_node($id4) returned '$r'"
+stop_node 4
 
 # ---------------------------------------------------------------------------
 log "shutting down"

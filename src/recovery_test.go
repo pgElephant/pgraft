@@ -285,9 +285,9 @@ func TestOtherMemberAddresses(t *testing.T) {
 	}()
 
 	members := []clusterMember{
-		{name: "node1", addr: "10.0.0.1:7001"},
-		{name: "node2", addr: "10.0.0.2:7001"},
-		{name: "node3", addr: "10.0.0.3:7001"},
+		{name: "node1", addr: "10.0.0.1:7001", id: 1},
+		{name: "node2", addr: "10.0.0.2:7001", id: 2},
+		{name: "node3", addr: "10.0.0.3:7001", id: 3},
 	}
 	got := otherMemberAddresses(1, members)
 	want := map[string]string{

@@ -80,6 +80,19 @@ maintained on the `V2_STABLE` branch.
   `pgraft.cluster_overview`, `pgraft.nodes` and
   `pgraft.member_list_legacy`, so views of your own that depend on them
   have to be dropped first (#81).
+- A member's raft ID is taken from its name instead of its position in
+  `pgraft.initial_cluster`, so the order of the list no longer matters
+  and may differ between nodes. A member written `name:id=URL` has the
+  ID given. `pgraft.member_id(name)` returns the ID a name gives, to
+  pass to `pgraft.add_node()` or `pgraft.add_learner()`. A cluster
+  created by 2.0 keeps the position IDs its members have: each node
+  recognizes its raft state at its first start with 3.0, which needs
+  the list in its old order once, and stores the members' IDs in
+  `pgraft_identity.json`. A node whose list gives it another ID than
+  its raft state belongs to refuses to start and names both IDs, and so
+  does a list that gives two members the same ID. The SQL functions
+  accept any ID from 1 to 2147483647 instead of 1 to 1000, and a cluster
+  may have 64 members instead of 10 (#78).
 
 ### Changed
 
@@ -157,8 +170,8 @@ maintained on the `V2_STABLE` branch.
   the address `pgraft.initial_cluster` gives it on that node (#95).
 - A node refuses to start when the raft state in `pgraft.data_dir`
   belongs to another member or another cluster, as it does after the
-  directory is copied from another node or after `pgraft.initial_cluster`
-  is reordered. The data directory records its owner in
+  directory is copied from another node or after the member's name or ID
+  is changed. The data directory records its owner in
   `pgraft_identity.json`; state from an earlier release is accepted and
   stamped (#88, #78).
 - A member that `pgraft.initial_cluster` places under a different ID than

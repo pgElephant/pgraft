@@ -45,7 +45,10 @@ pgraft.initial_cluster_token = 'production-cluster'   # Must match the cluster
 pgraft.data_dir = '/var/lib/pgraft'                   # Must be empty
 ```
 
-The new node's raft ID is its position in that list, 4 here.
+The new node's raft ID is taken from its name. `pgraft.member_id()`
+returns it, on any node; the order of the list does not matter. To use
+an ID of your own choice instead, write the new member as `node4:4=...`
+in the list, on every node that lists it, and pass that ID below.
 
 **2. Add the node on the leader as a learner:**
 
@@ -56,7 +59,7 @@ SELECT pgraft.is_leader();
 
 -- Raft ID, host and raft peer port of the new node
 -- (the peer port, not the PostgreSQL port)
-SELECT pgraft.add_learner(4, '192.168.1.14', 7001);
+SELECT pgraft.add_learner(pgraft.member_id('node4'), '192.168.1.14', 7001);
 -- Should return: t
 ```
 
@@ -92,7 +95,7 @@ followed by the log.
 ```sql
 SELECT node_id, role, match_index FROM pgraft.get_nodes();
 
-SELECT pgraft.promote_learner(4);
+SELECT pgraft.promote_learner(pgraft.member_id('node4'));
 -- Should return: t
 ```
 
@@ -111,11 +114,11 @@ for host in 192.168.1.11 192.168.1.12 192.168.1.13 192.168.1.14; do
 done
 ```
 
-**6. Keep the configuration consistent.** On the existing nodes, append
-the new member to the end of `pgraft.initial_cluster` so that the list
-is the same everywhere. Appending changes no existing member's ID. Never
-reorder the list or insert a member in the middle: that changes the IDs
-of the members after it.
+**6. Keep the configuration consistent.** On the existing nodes, add
+the new member to `pgraft.initial_cluster` so that every node lists the
+same members. Its place in the list does not matter, and adding it
+changes no member's ID. The change is read at the next restart; the
+running cluster already knows the new member from the membership change.
 
 ### Important Notes
 
@@ -152,9 +155,13 @@ SELECT * FROM pgraft.get_nodes();
 SELECT pgraft.is_leader();
 
 -- Remove the node
-SELECT pgraft.remove_node(4);
+SELECT pgraft.remove_node(pgraft.member_id('node4'));
 -- Should return: t
 ```
+
+In a cluster created by 2.0, or for a member written `name:id` in
+`pgraft.initial_cluster`, `pgraft.member_id()` does not give the member's
+ID. Take the ID from `pgraft.get_nodes()` instead.
 
 **3. Shutdown the removed node:**
 
@@ -283,7 +290,7 @@ SELECT pgraft.transfer_leadership();
 -- Returns the ID of the new leader, for example: 2
 
 -- Or to a member of your choice
-SELECT pgraft.transfer_leadership(3);
+SELECT pgraft.transfer_leadership(pgraft.member_id('node3'));
 ```
 
 The function returns once the new leader has taken over, which normally
@@ -363,14 +370,14 @@ pg_ctl start -D $PGDATA
 #    (see "Adding a Node" above)
 
 # 2. From the leader, add node 4 as a learner, then start it
-psql -c "SELECT pgraft.add_learner(4, '192.168.1.14', 7001);"
+psql -c "SELECT pgraft.add_learner(pgraft.member_id('node4'), '192.168.1.14', 7001);"
 
 # 3. Promote node 4 once it has caught up; repeat while this returns f
-psql -c "SELECT pgraft.promote_learner(4);"
+psql -c "SELECT pgraft.promote_learner(pgraft.member_id('node4'));"
 
 # 4. Add node 5 as a learner, start it, and promote it the same way
-psql -c "SELECT pgraft.add_learner(5, '192.168.1.15', 7001);"
-psql -c "SELECT pgraft.promote_learner(5);"
+psql -c "SELECT pgraft.add_learner(pgraft.member_id('node5'), '192.168.1.15', 7001);"
+psql -c "SELECT pgraft.promote_learner(pgraft.member_id('node5'));"
 
 # 5. Verify all 5 nodes
 psql -c "SELECT * FROM pgraft.get_nodes();"
@@ -387,13 +394,13 @@ psql -c "SELECT * FROM pgraft.get_nodes();"
 
 ```bash
 # 1. From leader, remove node 5
-psql -c "SELECT pgraft.remove_node(5);"
+psql -c "SELECT pgraft.remove_node(pgraft.member_id('node5'));"
 
 # 2. Shutdown node 5
 ssh node5 "pg_ctl stop -D $PGDATA"
 
 # 3. Remove node 4
-psql -c "SELECT pgraft.remove_node(4);"
+psql -c "SELECT pgraft.remove_node(pgraft.member_id('node4'));"
 
 # 4. Shutdown node 4
 ssh node4 "pg_ctl stop -D $PGDATA"

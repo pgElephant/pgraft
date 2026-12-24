@@ -27,7 +27,8 @@ You only need to run **ONE command on the leader**. The Raft consensus protocol 
 ┌──────────────────────────────────────────────────────────────┐
 │                                                              │
 │  1. User runs ONE command on leader                          │
-│     Leader$ SELECT pgraft.add_node(4, '192.168.1.14', 7004);│
+│     Leader$ SELECT pgraft.add_node(                          │
+│         pgraft.member_id('node4'), '192.168.1.14', 7004);    │
 │                                                              │
 └────────────────────┬─────────────────────────────────────────┘
                      │
@@ -105,7 +106,7 @@ Membership on ALL nodes: {1, 2, 3}
 
 ```sql
 -- Run on Node 1 (leader) ONLY
-SELECT pgraft.add_node(4, '192.168.1.14', 7004);
+SELECT pgraft.add_node(pgraft.member_id('node4'), '192.168.1.14', 7004);
 
 -- Result
  pgraft_add_node 
@@ -182,7 +183,7 @@ SELECT pgraft.get_leader();
 psql -h node1 -p 5432
 
 -- Step 3: Add the new node
-SELECT pgraft.add_node(4, '192.168.1.14', 7004);
+SELECT pgraft.add_node(pgraft.member_id('node4'), '192.168.1.14', 7004);
 -- Returns: t
 
 -- DONE! That's all!
@@ -239,9 +240,9 @@ systemctl restart postgresql@node3
 
 ```sql
 -- DON'T DO THIS:
-node1$ SELECT pgraft.add_node(4, ...);  -- OK (on leader)
-node2$ SELECT pgraft.add_node(4, ...);  -- WRONG! Don't do this!
-node3$ SELECT pgraft.add_node(4, ...);  -- WRONG! Don't do this!
+node1$ SELECT pgraft.add_node(pgraft.member_id('node4'), ...);  -- OK (on leader)
+node2$ SELECT pgraft.add_node(pgraft.member_id('node4'), ...);  -- WRONG! Don't do this!
+node3$ SELECT pgraft.add_node(pgraft.member_id('node4'), ...);  -- WRONG! Don't do this!
 ```
 
 ---
@@ -408,7 +409,7 @@ func pgraft_go_add_peer(nodeID, address, port) {
 ### Automatic Replication (pgraft)
 
 **Steps Required**:
-1. `SELECT pgraft.add_node(4, '192.168.1.14', 7004);`
+1. `SELECT pgraft.add_node(pgraft.member_id('node4'), '192.168.1.14', 7004);`
 
 **That's it!**
 
@@ -463,7 +464,7 @@ Risk: HIGH (cluster downtime, split-brain possible)
 psql -h 192.168.1.11 -p 5432
 
 -- 2. Add node
-SELECT pgraft.add_node(6, '192.168.1.16', 7006);
+SELECT pgraft.add_node(pgraft.member_id('node6'), '192.168.1.16', 7006);
 
 -- Done!
 

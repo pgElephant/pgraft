@@ -53,7 +53,7 @@ SELECT pgraft.get_worker_state();
 ### Symptom
 
 ```sql
-SELECT pgraft.add_node(2, '127.0.0.1', 7002);
+SELECT pgraft.add_node(pgraft.member_id('node2'), '127.0.0.1', 7002);
 -- Error: "Cannot add node - this node is not the leader"
 ```
 
@@ -71,7 +71,7 @@ SELECT pgraft.get_leader();  -- Returns leader node ID
 2. Connect to the leader node and run the command there:
 ```bash
 # If node 1 is leader, connect to its PostgreSQL port
-psql -h 127.0.0.1 -p 5432 -c "SELECT pgraft.add_node(2, '127.0.0.1', 7002);"
+psql -h 127.0.0.1 -p 5432 -c "SELECT pgraft.add_node(pgraft.member_id('node2'), '127.0.0.1', 7002);"
 ```
 
 ---
@@ -120,7 +120,7 @@ telnet 127.0.0.1 7002
 ```sql
 -- On each node, check configuration
 SHOW pgraft.name;                  -- Must be unique and appear in initial_cluster
-SHOW pgraft.initial_cluster;       -- Must be identical, in the same order, on all nodes
+SHOW pgraft.initial_cluster;       -- Must list the same members on all nodes
 SHOW pgraft.initial_cluster_token; -- Must be the same on all nodes
 SHOW pgraft.listen_peer_urls;      -- This node's raft address (not the PostgreSQL port)
 ```

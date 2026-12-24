@@ -38,6 +38,7 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.get_term()` | `PUBLIC` |
 | `pgraft.get_worker_state()` | `PUBLIC` |
 | `pgraft.get_version()` | `PUBLIC` |
+| `pgraft.member_id(text)` | `PUBLIC` |
 | `pgraft.get_queue_status()` | `PUBLIC` |
 | `pgraft.get_command_status()` | `PUBLIC` |
 | `pgraft.get_apply_queue_stats()` | `PUBLIC` |
@@ -141,11 +142,11 @@ are not added this way; they come from `pgraft.initial_cluster`.
 
 ```sql
 -- Must be called on the leader
-SELECT pgraft.add_node(4, '192.168.1.104', 7001);
+SELECT pgraft.add_node(pgraft.member_id('node4'), '192.168.1.104', 7001);
 ```
 
 **Parameters:**
-- `node_id` - The new member's raft ID: its position in its own `pgraft.initial_cluster`
+- `node_id` - The new member's raft ID, between 1 and 2147483647: `pgraft.member_id()` of its name, or the ID given for it in the `name:id` form of `pgraft.initial_cluster`
 - `address` - Host of the new member's raft peer listener
 - `port` - The new member's raft peer port (not its PostgreSQL port)
 
@@ -170,6 +171,24 @@ holds any of the log. Prefer `pgraft.add_learner()` followed by
 
 ---
 
+### `pgraft.member_id(name text)`
+The raft ID that a member with this name has when
+`pgraft.initial_cluster` gives it no explicit one.
+
+```sql
+SELECT pgraft.member_id('node4');
+```
+
+**Returns:** `integer` - between 1073741824 and 2147483647. It depends
+on the name alone, so it is the same on every node and needs no running
+cluster. It is not the ID of a member that is written `name:id` in
+`pgraft.initial_cluster`, nor of a member of a cluster created by 2.0,
+which keeps the ID it had; `pgraft.get_nodes()` shows the IDs in use.
+
+Any role may call it.
+
+---
+
 ### `pgraft.add_learner(node_id integer, address text, port integer)`
 Add a non-voting member to a cluster that is already running. A learner
 receives the raft log and applies it, but it does not vote, cannot become
@@ -179,7 +198,7 @@ availability.
 
 ```sql
 -- Must be called on the leader
-SELECT pgraft.add_learner(4, '192.168.1.104', 7001);
+SELECT pgraft.add_learner(pgraft.member_id('node4'), '192.168.1.104', 7001);
 ```
 
 **Parameters:** as for `add_node`.
@@ -198,7 +217,7 @@ Turn a learner into a voter.
 
 ```sql
 -- Must be called on the leader
-SELECT pgraft.promote_learner(4);
+SELECT pgraft.promote_learner(pgraft.member_id('node4'));
 ```
 
 **Returns:** `boolean` - `true` once the change has been applied; `false`,
@@ -220,7 +239,7 @@ Leader only, like `add_node`.
 Remove a node from the Raft cluster, voter or learner.
 
 ```sql
-SELECT pgraft.remove_node(3);
+SELECT pgraft.remove_node(pgraft.member_id('node3'));
 ```
 
 **Returns:** `boolean` - as for `add_node`. Removing a node that is not a
@@ -237,7 +256,7 @@ timeout, for example before maintenance on the leader.
 
 ```sql
 -- Must be called on the leader
-SELECT pgraft.transfer_leadership(2);   -- to node 2
+SELECT pgraft.transfer_leadership(pgraft.member_id('node2'));   -- to node 2
 SELECT pgraft.transfer_leadership();    -- to the most up to date follower
 ```
 
@@ -1000,7 +1019,7 @@ SELECT * FROM pgraft.log_get_stats();
 DO $$
 BEGIN
     IF pgraft.is_leader() THEN
-        PERFORM pgraft.add_node(4, '192.168.1.104', 7001);
+        PERFORM pgraft.add_node(pgraft.member_id('node4'), '192.168.1.104', 7001);
         RAISE NOTICE 'Node added successfully';
     ELSE
         RAISE EXCEPTION 'Must run on leader node';

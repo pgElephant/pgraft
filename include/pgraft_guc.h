@@ -10,6 +10,7 @@
 typedef struct {
 	char	   *name;
 	char	   *peer_url;
+	int32		id;				/* from the name:id form, or 0 */
 } pgraft_cluster_member_t;
 
 /* URL list structure for comma-separated URLs */
@@ -113,6 +114,7 @@ void		pgraft_warn_reserved_settings(void);
 /* Configuration parsing functions */
 void		pgraft_parse_configuration(pgraft_parsed_config_t *config);
 void		pgraft_parse_initial_cluster(const char *cluster_str, pgraft_cluster_member_t **members, int *count);
+int32		pgraft_split_member_id(char *name);
 void		pgraft_parse_url_list(const char *url_str, pgraft_url_list_t *url_list);
 bool		pgraft_parse_url(const char *url_str, char **host, int *port);
 void		pgraft_free_parsed_config(pgraft_parsed_config_t *config);

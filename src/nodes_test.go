@@ -61,7 +61,7 @@ func TestNodeListJSON(t *testing.T) {
 	}
 
 	check("[]")
-	initialClusterMembers = []clusterMember{{name: "one<&\n"}, {name: "two"}}
+	initialClusterMembers = []clusterMember{{name: "one<&\n", id: 1}, {name: "two", id: 2}}
 	nodes = map[uint64]string{1: "one.example:2380", 2: "two.example:2380", 7: "seven.example:2380"}
 	check(`[{"active":null,"address":"one.example:2380","id":1,"match":null,"name":"one\u003c\u0026\n","role":"voter"},` +
 		`{"active":null,"address":"two.example:2380","id":2,"match":null,"name":"two","role":"voter"}]`)
@@ -104,6 +104,7 @@ func BenchmarkNodeListPoll(b *testing.B) {
 			for i := 0; i < n; i++ {
 				id := uint64(i + 1)
 				initialClusterMembers[i].name = fmt.Sprintf("node-%d", id)
+				initialClusterMembers[i].id = id
 				nodes[id] = fmt.Sprintf("node-%d.example:2380", id)
 				voters[i] = id
 			}
@@ -137,12 +138,14 @@ func TestAdoptSnapshotMembership(t *testing.T) {
 	connections = map[uint64]*ManagedConnection{3: {}, 6: {}}
 	peerLastHeard = map[uint64]time.Time{3: time.Now(), 6: time.Now()}
 
+	// The list is not in ID order: an address is found by member ID, not
+	// by position.
 	initialClusterMembers = []clusterMember{
-		{name: "a", addr: "127.0.0.1:7001"},
-		{name: "b", addr: "127.0.0.1:7002"},
-		{name: "c", addr: "127.0.0.1:7003"},
-		{name: "d", addr: "127.0.0.1:7004"},
-		{name: "e", addr: "127.0.0.1:7005"},
+		{name: "e", addr: "127.0.0.1:7005", id: 5},
+		{name: "a", addr: "127.0.0.1:7001", id: 1},
+		{name: "d", addr: "127.0.0.1:7004", id: 4},
+		{name: "c", addr: "127.0.0.1:7003", id: 3},
+		{name: "b", addr: "127.0.0.1:7002", id: 2},
 	}
 	nodes = map[uint64]string{
 		1: "127.0.0.1:7001",

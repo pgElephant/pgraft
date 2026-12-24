@@ -102,6 +102,17 @@ AS 'pgraft', 'pgraft_promote_learner';
 REVOKE ALL ON FUNCTION pgraft.add_learner(integer, text, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.promote_learner(integer) FROM PUBLIC;
 
+-- The member ID that a member with this name has when pgraft.initial_cluster
+-- gives it no explicit one; pass it to add_node() or add_learner().
+CREATE OR REPLACE FUNCTION pgraft.member_id(name text)
+RETURNS integer
+LANGUAGE C
+STRICT IMMUTABLE PARALLEL SAFE
+AS 'pgraft', 'pgraft_member_id';
+
+REVOKE ALL ON FUNCTION pgraft.member_id(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.member_id(text) TO PUBLIC;
+
 -- pgraft.get_nodes() gains the role and match_index columns.  A function's
 -- result columns cannot be changed in place, so it is dropped and created
 -- again, together with the views that read it.

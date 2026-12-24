@@ -149,7 +149,7 @@ pgraft.heartbeat_interval = 100    # milliseconds
 > [!IMPORTANT]
 > - `pgraft.name` must be unique and match a member name in `pgraft.initial_cluster`.
 > - `pgraft.initial_cluster` and `pgraft.initial_cluster_token` must be **identical** on all nodes.
-> - Node IDs are assigned automatically from each member's position in `initial_cluster`.
+> - Node IDs are taken from the member names, so the order of `initial_cluster` does not matter; `name:id=URL` gives a member an explicit ID.
 > - `shared_preload_libraries = 'pgraft'` is mandatory: raft runs only in the
 >   background worker, and pgraft refuses to load any other way. Changing it
 >   requires a PostgreSQL restart.
@@ -245,8 +245,8 @@ to a running cluster, start it with `pgraft.initial_cluster_state =
 followed by itself), then run on the leader:
 
 ```sql
-SELECT pgraft.add_node(4, '10.0.1.14', 7001);   -- raft ID, host, raft peer port; leader only
-SELECT pgraft.remove_node(4);                     -- leader only
+SELECT pgraft.add_node(pgraft.member_id('node4'), '10.0.1.14', 7001);   -- raft ID, host, raft peer port; leader only
+SELECT pgraft.remove_node(pgraft.member_id('node4'));                     -- leader only
 ```
 
 Both wait until the membership change is committed. Make one change at a time.

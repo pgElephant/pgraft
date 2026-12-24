@@ -253,7 +253,7 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 
 ### 1. Membership and Network Settings
 - `pgraft.name`: This member's name
-- `pgraft.initial_cluster`: All members as `name=http://host:port`; a member's raft ID is its position in this list
+- `pgraft.initial_cluster`: All members as `name=http://host:port`; a member's raft ID is taken from its name
 - `pgraft.listen_peer_urls`: Host and port the raft peer listener binds to
 - `pgraft.initial_cluster_token`: Shared token that peers use to authenticate each other
 

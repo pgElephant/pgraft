@@ -116,6 +116,12 @@ the learner checks, and checks:
 - settings: `pgraft.log_level` and `pgraft.max_log_entries` taking
   effect on a reload, a server that does not start with a removed
   setting in its configuration, and the warning for a reserved one
+- member IDs: a cluster numbered by position, as 2.0 left it, keeps its
+  IDs and then runs with the list in a different order on every node; a
+  node whose list gives it another ID is refused; and three fresh nodes
+  whose lists differ only in order form one cluster with IDs taken from
+  their names, which `transfer_leadership`, `add_learner`,
+  `promote_learner` and `remove_node` accept
 
 It needs no running server, and the `openssl` command for the TLS
 certificates. The comment at the top of the script lists

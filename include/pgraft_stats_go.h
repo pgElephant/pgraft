@@ -15,7 +15,7 @@
 #define PGRAFT_STATS_GO_H
 
 /* Peers reported at most; matches PGRAFT_MAX_NODES. */
-#define PGRAFT_STATS_MAX_PEERS 16
+#define PGRAFT_STATS_MAX_PEERS 64
 
 /* Replication state of a peer, as raft's progress tracker names it. */
 #define PGRAFT_PEER_STATE_PROBE		0

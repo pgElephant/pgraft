@@ -8,6 +8,7 @@ typedef struct pgraft_go_cluster_member {
 	char   *name;          /* Member name (e.g., "primary1") */
 	char   *peer_host;     /* Peer host/IP (e.g., "127.0.0.1") */
 	int		peer_port;     /* Peer port (e.g., 2380) */
+	int		member_id;     /* ID from the name:id form, or 0 */
 } pgraft_go_cluster_member_t;
 
 /* Configuration structure for Go init (etcd-style) */
