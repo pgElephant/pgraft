@@ -25,6 +25,9 @@
 #  11. lost majority     a leader whose followers hang while a write waits
 #                        stops saying that it leads, and the write is
 #                        reported as unknown, not as failed
+#  12. startup errors    a member without "=" or without a URL scheme, and a
+#                        peer port that is in use, keep raft from starting,
+#                        and the log shows the member or the address
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -535,6 +538,33 @@ if [ "$(wc -w <<<"$workers")" -eq 2 ]; then
 else
     fail "could not find the background workers of the followers"
 fi
+
+# ---------------------------------------------------------------------------
+log "12. startup errors"
+# refused MESSAGE SETTING: start node 4 with SETTING; its log must have MESSAGE
+# and raft must not run.
+refused() {
+    echo "$2" >> "$(datadir 4)/postgresql.conf"
+    : > "$WORKDIR/node4.log"
+    start_node 4
+    wait_for 30 "the message \"$1\"" grep -F -q "$1" "$WORKDIR/node4.log" \
+        && pass "the log says: $1" || fail "the log does not say: $1"
+    [ "$(q 4 "SELECT 1")" = "1" ] && pass "PostgreSQL runs" || fail "PostgreSQL does not run"
+    grep -q "worker status set to RUNNING" "$WORKDIR/node4.log" \
+        && fail "raft runs all the same" || pass "raft does not run"
+    stop_node 4
+}
+create_node 4
+configure 4 new "$TOKEN" 4
+refused 'invalid member "node4" in pgraft.initial_cluster' \
+    "pgraft.initial_cluster = 'node4'"
+refused "invalid member \"node4=127.0.0.1:$(peerport 4)\" in pgraft.initial_cluster" \
+    "pgraft.initial_cluster = 'node4=127.0.0.1:$(peerport 4)'"
+# The peer port of a node that runs.
+echo "pgraft.initial_cluster = 'node4=http://127.0.0.1:$(peerport 1)'" \
+    >> "$(datadir 4)/postgresql.conf"
+refused "could not listen for peers on 127.0.0.1:$(peerport 1)" \
+    "pgraft.listen_peer_urls = 'http://127.0.0.1:$(peerport 1)'"
 
 # ---------------------------------------------------------------------------
 log "shutting down"

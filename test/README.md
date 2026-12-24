@@ -82,6 +82,8 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 - a key/value write whose store file cannot be written at first
 - a write that waits when the leader loses its majority: the leader stops
   reporting itself as leader, and the write is reported as unknown
+- the errors for a member that is not written correctly, and for a peer
+  port that is in use
 
 It needs no running server. The comment at the top of the script lists
 its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.

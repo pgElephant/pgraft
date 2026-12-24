@@ -135,11 +135,8 @@ pgraft_init_from_gucs(void)
 		/* Parse peer URL into host and port */
 		if (!pgraft_parse_url(cluster_members[i].peer_url, &go_members[i].peer_host, &go_members[i].peer_port))
 		{
-			elog(ERROR, "pgraft: failed to parse peer URL for member '%s': %s", 
+			elog(ERROR, "pgraft: failed to parse peer URL for member '%s' in pgraft.initial_cluster: %s (expected http://host:port or https://host:port)",
 				 cluster_members[i].name, cluster_members[i].peer_url);
-			pfree(go_members);
-			pfree(cluster_members);
-			return -1;
 		}
 		
 		elog(INFO, "pgraft_init: cluster member %d: %s -> %s:%d", 
@@ -285,7 +282,17 @@ pgraft_init_from_gucs(void)
 	result = pgraft_go_start_network_server(config.port);
 	if (result != 0)
 	{
-		elog(WARNING, "pgraft: failed to start network server");
+		/*
+		 * Without the listener this node would run without hearing from the
+		 * members that connect to it.  Give up, so that the worker shows as
+		 * stopped; the postmaster starts it again after a while, which tries
+		 * the port again.
+		 */
+		ereport(ERROR,
+				(errmsg("pgraft: could not listen for peers on %s:%d",
+						config.listen_peer_host, config.listen_peer_port),
+				 errdetail("The message before this one gives the reason."),
+				 errhint("Check pgraft.listen_peer_urls, and whether another program uses the port.")));
 	}
 	
     return 0;

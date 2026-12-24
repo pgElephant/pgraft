@@ -71,7 +71,11 @@ These parameters are used by pgraft and must be set on every node.
 `pgraft.listen_peer_urls`
 :   The URL whose host and port the raft peer listener binds to, for
     example `http://10.0.0.1:7001`. Required. Use a single URL. The port
-    carries raft traffic only and is not the PostgreSQL port.
+    carries raft traffic only and is not the PostgreSQL port. If the
+    address cannot be listened on, for example because another program
+    uses the port, raft does not start and the server log says so.
+    PostgreSQL restarts the background worker after a minute, which tries
+    again.
 
 `pgraft.data_dir`
 :   Directory for this node's raft state (the raft log and snapshots) and
