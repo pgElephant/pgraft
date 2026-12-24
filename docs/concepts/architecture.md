@@ -242,7 +242,8 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 ### 2. Throughput
 - Single leader handles all writes
 - Followers can serve read-only queries
-- Log replication limited by network bandwidth
+- About ten writes per second: the leader's background worker carries out one
+  every 100 ms
 
 ### 3. Scalability
 - Optimal with 3-5 nodes

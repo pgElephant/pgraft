@@ -139,6 +139,9 @@ messages to find the cause.
   example when the leader lost the majority while the write waited. Look
   up the client ID from the timeout warning in `pgraft.command_status`
   before deciding whether to retry.
+- A cluster carries out about **ten writes per second**, one after the
+  other. The store is meant for configuration and coordination, not for
+  application data.
 - Reads (`pgraft.kv_get()`, `pgraft.kv_exists()`,
   `pgraft.kv_list_keys()`) return the state applied on the node you ask.
   On a follower that can lag behind the leader, so reads may be stale.

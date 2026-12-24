@@ -126,14 +126,16 @@ All committed data survives node crashes and restarts. HardState, log entries, a
 ### Latency
 
 - **Leader election**: ~1 second (configurable)
-- **Write latency**: ~1 RTT to majority + disk fsync
+- **Write latency**: up to 100 ms until the background worker takes the
+  write, then ~1 RTT to majority + disk fsync
 - **Read latency**: Local (no consensus required)
 
 ### Throughput
 
-- **Bottleneck**: Leader's disk write speed
-- **Optimization**: Batch multiple entries per disk write
-- **Typical**: Thousands of writes per second
+- **Bottleneck**: The leader's background worker, which carries out one
+  write every 100 ms
+- **Typical**: About ten writes per second for the whole cluster
+- **Reads**: Not limited by this; each node answers from its own memory
 
 ### Resource Usage
 
