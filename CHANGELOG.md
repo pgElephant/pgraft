@@ -29,6 +29,13 @@ maintained on the `V2_STABLE` branch.
   not announced that it can apply them. Keys and values may be any bytes; the SQL functions show
   those that are not text as `\x` and hexadecimal digits. etcd's native
   gRPC protocol, and with it `etcdctl`, is not supported (#94).
+- pgraft can be the consensus store of an unmodified Patroni, through
+  Patroni's `etcd3` backend. The new page "Using pgraft with Patroni" has
+  the deployment layout, the configuration of both sides, what happens when
+  the store loses its majority, and how the timing settings fit together. A
+  test suite runs a pinned Patroni release on a three-node store: bootstrap,
+  failover, switchover, a partitioned primary, crashes of store nodes, loss
+  of the store's majority and restarts of every Patroni node (#91).
 - Leases on the key/value store. `pgraft.lease_grant(ttl)` grants one,
   `pgraft.lease_keepalive(lease_id)` starts its time to live again and
   `pgraft.lease_revoke(lease_id)` ends it. `pgraft.kv_put(key, value,

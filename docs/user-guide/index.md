@@ -14,6 +14,7 @@ This section contains detailed documentation for operating pgraft clusters, from
 - [SQL Functions](sql-functions.md){ .md-button } — Comprehensive reference for all SQL functions provided by pgraft
 - [etcd API](etcd-api.md){ .md-button } — The endpoints of etcd's JSON API that the client port serves, and how they differ from etcd
 - [Cluster Operations](cluster-operations.md){ .md-button } — Learn how to add/remove nodes, handle elections, and perform maintenance
+- [Using pgraft with Patroni](patroni.md){ .md-button } — Run Patroni on a pgraft store in place of etcd
 
 ## Quick Links
 
@@ -76,4 +77,5 @@ SELECT
 - **Configuring pgraft**: See [Configuration Reference](configuration.md)
 - **Need SQL reference**: Check [SQL Functions](sql-functions.md)
 - **Managing clusters**: Read [Cluster Operations](cluster-operations.md)
+- **Failover of PostgreSQL itself**: [Using pgraft with Patroni](patroni.md)
 

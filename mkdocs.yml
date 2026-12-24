@@ -158,6 +158,7 @@ nav:
     - SQL Functions: user-guide/sql-functions.md
     - etcd API: user-guide/etcd-api.md
     - Cluster Operations: user-guide/cluster-operations.md
+    - Using pgraft with Patroni: user-guide/patroni.md
     - Cluster Script (Docker): user-guide/pgraft-cluster-script.md
   - Core Concepts:
     - concepts/index.md

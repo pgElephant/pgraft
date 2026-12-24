@@ -252,9 +252,16 @@ running server.
 | `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
-`test/etcd/patroni_calls.py` with `python3`. To use others, for example a
-Python in a virtual environment with Patroni, give `ETCD=` and `PYTHON=` as
-arguments of `make`, not as environment variables.
+`test/etcd/patroni_calls.py` with `python3`. To use others, for example the
+Python of a virtual environment that `test/patroni/install.sh` made, give
+`ETCD=` and `PYTHON=` as arguments of `make`, not as environment variables:
+PostgreSQL's makefiles set `PYTHON` too. The Patroni job in CI has both, and
+fails if a part is skipped.
+
+```bash
+make tapcheck PROVE_TESTS=test/t/042_etcd_compat.pl \
+    ETCD=/path/to/etcd PYTHON=/path/to/venv/bin/python
+```
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.
@@ -278,6 +285,60 @@ etcd. `PgraftProxy` is a TCP proxy between the peers that cuts,
 delays and heals each direction of each link. It needs no privileges, but
 does not work with TLS.
 
+## Patroni tests
+
+`test/patroni/run.sh` runs an unmodified Patroni, the release pinned in
+`test/patroni/requirements.txt`, on a pgraft cluster through its `etcd3`
+backend. Three servers with pgraft are the store, with TLS and a password on
+the client port, where Patroni may use only the keys of its namespace. Patroni
+manages three more servers, which do not load
+pgraft.
+
+| Scenario | What it checks |
+|---|---|
+| `bootstrap` | three empty data directories become one cluster from one `initdb`; `patronictl` reads the store |
+| `failover` | the primary is killed: one promotion, and the old primary returns as a replica |
+| `switchover` | `patronictl switchover` to the synchronous standby |
+| `store_restarts` | each store node, and the store's raft leader, crashes and returns: the primary refuses no write and stays on its timeline |
+| `stale_store_node` | a store node that was down during a switchover returns while Patroni looks for another one: the new primary does not notice |
+| `store_majority` | two store nodes are lost: no server accepts writes and Patroni keeps running; the cluster recovers with them |
+| `patroni_restarts` | each Patroni node is restarted in turn |
+| `partition` | the primary is cut off from the store and the replicas: it demotes itself before another server takes a write, and returns as a replica |
+
+A client on every node writes to that node's server all the time, whatever
+its role. The timeline and the time of each acknowledged write show whether
+two servers ever accepted writes at once. With strict synchronous replication,
+which all scenarios but `partition` use, no acknowledged write may be missing
+afterwards. The replicas must stream from the primary's timeline and have
+the same rows.
+
+`partition` has a cluster of its own with asynchronous replication, so that
+the isolated primary could go on acknowledging writes. The connections to the
+store and to the addresses the nodes advertise then go through `proxy.py`,
+which loses what is sent over a link that is cut, and needs no privileges.
+
+It needs `openssl`, Python 3.11 or later with the `venv` module, and access
+to a package index. `install.sh` installs Patroni and what it needs, at the
+versions and with the checksums in the two requirements files. The comment at the top of the script
+lists its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT`, `EXTRA_CONF`, `PYTHON`,
+`VENV`, `DCS` and `ETCD`. Names of scenarios as arguments run only those, after
+a bootstrap.
+
+```bash
+PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/patroni/run.sh
+test/patroni/run.sh failover partition
+```
+
+To tell a fault of pgraft from something Patroni does anyway, run the same
+scenarios on a real etcd:
+
+```bash
+DCS=etcd ETCD=/path/to/etcd test/patroni/run.sh store_restarts
+```
+
+On failure the script prints what every node says about the cluster and
+leaves the logs in `WORKDIR`.
+
 ## Where to add a test
 
 - Logic inside the Go layer that needs no server: the Go unit tests.
@@ -289,6 +350,7 @@ does not work with TLS.
 - `test/cluster/run.sh` keeps the steps it has, which build on each other and
   cover TLS, timing changes and upgraded clusters. Add to it only what
   belongs to one of them.
+- What concerns Patroni: a scenario in `test/patroni/scenarios.py`.
 
 ## Docker helper tests
 

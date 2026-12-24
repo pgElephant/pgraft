@@ -232,16 +232,22 @@ psql -c "SELECT pgraft.kv_put('partition-test', 'minority');"  # Fails: not the 
 
 ## Comparison with Other Systems
 
-| System | Split-Brain Protection | Method |
-|--------|----------------------|---------|
-| **pgraft** | **100%** | Raft consensus |
-| PostgreSQL streaming replication | No | Manual failover |
-| MySQL replication | No | Manual failover |
-| Patroni/Stolon | Partial | Requires external consensus (etcd/Zookeeper) |
-| PostgreSQL with Pacemaker | Partial | STONITH fencing |
+These systems do different things, so ask of each what it keeps from
+splitting:
 
-!!! success "pgraft Advantage"
-    pgraft provides split-brain protection **natively** without requiring external consensus systems or STONITH devices.
+| System | Protects against two primaries | How |
+|--------|----------------------|---------|
+| **pgraft** | Of its own cluster: one raft leader and one key/value store. It does not promote or demote PostgreSQL servers by itself | Raft consensus |
+| PostgreSQL streaming replication | No | Failover is up to the operator |
+| MySQL replication | No | Failover is up to the operator |
+| Patroni | Yes, given a consensus store: the primary holds a lock that runs out, and demotes itself when it cannot renew it. A watchdog covers a host that hangs | etcd, Consul, ZooKeeper, Kubernetes, **or pgraft** through Patroni's `etcd3` backend |
+| Stolon | Yes, given a consensus store | External store; not tested with pgraft |
+| PostgreSQL with Pacemaker | Yes, with fencing | Quorum and STONITH |
+
+pgraft and Patroni complement each other. pgraft decides, by majority, who
+holds a lock; Patroni runs PostgreSQL according to it. Together they need no
+etcd cluster beside PostgreSQL. See
+[Using pgraft with Patroni](../user-guide/patroni.md).
 
 ## Best Practices
 

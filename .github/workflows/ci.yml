@@ -1,5 +1,5 @@
-# Lint, the Go tests, the regression, upgrade, cluster and TAP tests on every
-# supported PostgreSQL, a macOS build, and one DEB and one RPM package built
+# Lint, the Go tests, the regression, upgrade, cluster, TAP and Patroni tests on
+# every supported PostgreSQL, a macOS build, and one DEB and one RPM package built
 # and tested the way Release builds them all.
 
 name: CI
@@ -158,6 +158,94 @@ jobs:
         with:
           name: tap-logs-${{ matrix.postgresql }}
           path: test/tmp_check/log
+          if-no-files-found: ignore
+
+  # An unmodified Patroni, pinned in test/patroni/requirements.txt, with a
+  # pgraft cluster as its consensus store, and a real etcd to compare with.
+  patroni:
+    name: Patroni (PostgreSQL ${{ matrix.postgresql }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        postgresql: ['15', '16', '17', '18']
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgresql }}/bin/pg_config
+      ETCD_VERSION: 3.5.37
+      ETCD_SHA256: 0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Install PostgreSQL ${{ matrix.postgresql }}
+        run: |
+          sudo apt-get install -q -y --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -q -y --no-install-recommends \
+            libipc-run-perl \
+            libjson-c-dev \
+            python3-venv \
+            postgresql-${{ matrix.postgresql }} \
+            postgresql-server-dev-${{ matrix.postgresql }}
+
+      - name: Build
+        run: make -j "$(nproc)"
+
+      - name: Install
+        run: sudo make install PG_CONFIG="$PG_CONFIG"
+
+      - name: Install etcd
+        run: |
+          name=etcd-v$ETCD_VERSION-linux-amd64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o etcd.tar.gz \
+            "https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/$name.tar.gz"
+          echo "$ETCD_SHA256  etcd.tar.gz" | sha256sum --check --strict
+          mkdir etcd
+          tar -xzf etcd.tar.gz -C etcd --strip-components=1 "$name/etcd"
+          etcd/etcd --version
+
+      - name: Install Patroni
+        id: patroni
+        run: PYTHON=/usr/bin/python3 test/patroni/install.sh "$RUNNER_TEMP/patroni-venv"
+
+      # The test skips what it finds no etcd or Patroni for.  Here both are
+      # installed, so a skip is a failure.
+      - name: Compare with etcd, and every call of Patroni's client
+        run: |
+          set -o pipefail
+          # PYTHON is an argument because PostgreSQL's makefiles set it too,
+          # which overrides the environment.
+          make tapcheck PROVE_FLAGS=-v PROVE_TESTS=test/t/042_etcd_compat.pl \
+            ETCD="$RUNNER_TEMP/etcd/etcd" PYTHON="$RUNNER_TEMP/patroni-venv/bin/python" \
+            | tee "$RUNNER_TEMP/compat.out"
+          if grep -i '# skip' "$RUNNER_TEMP/compat.out"; then
+            echo "::error::parts of the test were skipped"
+            exit 1
+          fi
+
+      - name: Patroni tests
+        if: ${{ !cancelled() && steps.patroni.outcome == 'success' }}
+        env:
+          WORKDIR: ${{ runner.temp }}/patroni
+          VENV: ${{ runner.temp }}/patroni-venv
+        run: test/patroni/run.sh
+
+      - name: Logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: patroni-logs-${{ matrix.postgresql }}
+          path: |
+            ${{ runner.temp }}/patroni/*.log
+            test/tmp_check/log
           if-no-files-found: ignore
 
   macos:
