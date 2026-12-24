@@ -261,7 +261,9 @@ Every node keeps the recent changes of the key/value store, for
     [Notifications](sql-functions.md#notifications). It starts one more
     background worker, which needs a slot of `max_worker_processes` and
     stays connected to that database, so the database cannot be dropped
-    meanwhile. When empty, nothing is announced. It acts on the node it is
+    meanwhile. Every role that may connect to it can listen, and learns
+    when the store changes, but no key and no value. When empty, nothing is
+    announced. It acts on the node it is
     set on, and a change needs a restart.
 
 The history does not count towards `pgraft.quota_backend_bytes`, so it can

@@ -21,6 +21,11 @@
 #include "utils/typcache.h"
 #include "utils/tuplestore.h"
 #include "utils/guc.h"
+#include "utils/acl.h"
+#include "utils/lsyscache.h"
+#include "utils/syscache.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
 #include "miscadmin.h"
 #include "storage/spin.h"
 #include "storage/latch.h"
@@ -1206,12 +1211,38 @@ pgraft_project_command_status(pgraft_command_status_row *row,
 }
 
 /*
+ * May the current user see the keys of the store?  That is, may it execute
+ * kv_get(text) of the extension that the called function belongs to.
+ */
+static bool
+pgraft_may_read_keys(FunctionCallInfo fcinfo)
+{
+	Oid			argtype = TEXTOID;
+	Oid			kv_get;
+
+	kv_get = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid,
+							 CStringGetDatum("kv_get"),
+							 PointerGetDatum(buildoidvector(&argtype, 1)),
+							 ObjectIdGetDatum(get_func_namespace(fcinfo->flinfo->fn_oid)));
+	if (!OidIsValid(kv_get))
+		return false;
+
+#if PG_VERSION_NUM >= 160000
+	return object_aclcheck(ProcedureRelationId, kv_get, GetUserId(),
+						   ACL_EXECUTE) == ACLCHECK_OK;
+#else
+	return pg_proc_aclcheck(kv_get, GetUserId(), ACL_EXECUTE) == ACLCHECK_OK;
+#endif
+}
+
+/*
  * pgraft.get_command_status()
  *
  * One row per command still waiting in the worker's queue and per command
  * the worker has recently processed (the status buffer keeps the last
  * MAX_COMMANDS).  A backend whose kv_put or kv_delete timed out can find its
- * command here by client_id.  Values and log data are not shown.
+ * command here by client_id.  Values are not shown, and keys only to a user
+ * who may read them.
  */
 Datum
 pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
@@ -1222,6 +1253,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 	MemoryContext oldcontext;
 	pgraft_worker_state_t *state;
 	pgraft_command_status_row *rows;
+	bool		show_keys = pgraft_may_read_keys(fcinfo);
 	int			nrows = 0;
 	int			i;
 
@@ -1285,7 +1317,7 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 		else
 			nulls[4] = true;
 
-		if (is_kv && cmd->kv_key[0] != '\0')
+		if (is_kv && show_keys && cmd->kv_key[0] != '\0')
 			values[5] = CStringGetTextDatum(cmd->kv_key);
 		else
 			nulls[5] = true;

@@ -295,16 +295,15 @@ iptables -A INPUT -p tcp --dport 7001 -j DROP
 
 ### Access Control
 
-Read-only pgraft functions and the etcd-compatible views are granted
-to `PUBLIC`; functions that change cluster or key/value state are
-revoked from `PUBLIC`. Roles other than the extension owner also need
-`USAGE` on the `pgraft` schema. Grant write functions only to the roles
-that need them, rather than making application users superusers:
+Functions and views that show the state of the cluster are granted to
+`PUBLIC`. Reading keys and values, and changing the cluster or the store,
+needs a grant. Grant these functions only to the roles that need them,
+rather than making application users superusers:
 
 ```sql
-GRANT USAGE ON SCHEMA pgraft TO app_writer;
 GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 GRANT EXECUTE ON FUNCTION pgraft.kv_delete(text) TO app_writer;
+GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO app_writer;
 ```
 
 See [Privileges](../user-guide/sql-functions.md#privileges) for the

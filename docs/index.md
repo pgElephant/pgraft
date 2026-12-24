@@ -38,7 +38,7 @@ boundary between pgraft and PostgreSQL replication.
 - **Persistent Storage**: HardState, log entries, and snapshots survive crashes and restarts
 - **Production-Ready Quality**: 0 compilation errors/warnings, 100% PostgreSQL C standards compliant, and comprehensive test coverage
 - **Observability**: Built-in monitoring functions and views, and detailed logging to the server log
-- **Access Control**: Read-only functions and views are available to all roles; functions that change state are revoked from PUBLIC and can be granted to chosen roles
+- **Access Control**: Functions and views that show the state of the cluster are available to all roles; reading keys and values, and changing anything, needs a grant
 - **Comprehensive Documentation**: Complete documentation with examples, tutorials, and operational guides
 
 ## Quick Example

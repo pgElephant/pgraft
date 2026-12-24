@@ -12,88 +12,123 @@ lives in the `pgraft` schema, which is owned by the role that ran
 `CREATE EXTENSION`.
 
 **Schema.** `USAGE` on the `pgraft` schema is granted to `PUBLIC`, so every
-role can use the views and the functions granted to `PUBLIC` below. To
-keep pgraft to some roles, take it away and grant it to those:
+role can use the views and the functions granted to `PUBLIC` below. They
+show the state of the cluster, but no key and no value. To keep pgraft to some roles, take it away and grant it to those:
 
 ```sql
 REVOKE USAGE ON SCHEMA pgraft FROM PUBLIC;
 GRANT USAGE ON SCHEMA pgraft TO monitoring_role;
 ```
 
-**Functions.** pgraft revokes `EXECUTE` on every function from `PUBLIC`
-and grants it back only on the read-only ones. Superusers can call
-everything. To let another role call a restricted function, grant it
-explicitly, for example:
+**Functions.** pgraft revokes `EXECUTE` on every function from `PUBLIC` and
+grants it back on those that show the state of the cluster. Superusers can
+call everything; other roles need a grant for the rest.
+
+Open to every role:
+
+- `pgraft.get_cluster_status()`
+- `pgraft.get_nodes()`
+- `pgraft.get_nodes_from_raft()`
+- `pgraft.is_leader()`
+- `pgraft.get_leader()`
+- `pgraft.get_term()`
+- `pgraft.get_worker_state()`
+- `pgraft.get_version()`
+- `pgraft.member_id(text)`
+- `pgraft.get_queue_status()`
+- `pgraft.get_command_status()`
+- `pgraft.get_apply_queue_stats()`
+- `pgraft.get_stats()`
+- `pgraft.get_peer_stats()`
+- `pgraft.get_applied_index()`
+- `pgraft.kv_get_stats()`
+- `pgraft.kv_revision()`
+- `pgraft.kv_revision(boolean)`
+- `pgraft.kv_history()`
+- `pgraft.lease_list()`
+
+`pgraft.kv_get_stats()`, `pgraft.kv_history()` and `pgraft.kv_revision()`
+count the entries, bytes and changes of the whole store, and
+`pgraft.lease_list()` counts the keys of each lease. They name no key.
+
+Reading keys and values, for superusers and roles with a grant:
+
+- `pgraft.kv_get(text)`
+- `pgraft.kv_get(text, boolean)`
+- `pgraft.kv_exists(text)`
+- `pgraft.kv_exists(text, boolean)`
+- `pgraft.kv_list_keys()`
+- `pgraft.kv_list_keys(boolean)`
+- `pgraft.kv_get_entry(text)`
+- `pgraft.kv_get_entry(text, boolean)`
+- `pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean)`
+- `pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean)`
+- `pgraft.kv_count_range(text, text, bigint, boolean)`
+- `pgraft.kv_count_prefix(text, bigint, boolean)`
+- `pgraft.kv_watch(text, bigint, bigint, integer, boolean)`
+- `pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean)`
+- `pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean)`
+- `pgraft.lease_time_to_live(bigint)`
+
+Changing the cluster or the store, for superusers and roles with a grant:
+
+- `pgraft.init()`
+- `pgraft.add_node(integer, text, integer)`
+- `pgraft.remove_node(integer)`
+- `pgraft.transfer_leadership(integer)`
+- `pgraft.transfer_leadership()`
+- `pgraft.add_learner(integer, text, integer)`
+- `pgraft.promote_learner(integer)`
+- `pgraft.kv_put(text, text)`
+- `pgraft.kv_put(text, text, bigint)`
+- `pgraft.kv_delete(text)`
+- `pgraft.kv_put_if(text, text, bigint)`
+- `pgraft.kv_delete_if(text, bigint)`
+- `pgraft.kv_txn(jsonb)`
+- `pgraft.kv_delete_prefix(text)`
+- `pgraft.kv_put_local(text, text)`
+- `pgraft.kv_delete_local(text)`
+- `pgraft.kv_compact()`
+- `pgraft.kv_compact(bigint)`
+- `pgraft.kv_reset()`
+- `pgraft.lease_grant(bigint, bigint)`
+- `pgraft.lease_keepalive(bigint)`
+- `pgraft.lease_revoke(bigint)`
+- `pgraft.stats_reset()`
+
+A role that reads the whole store and changes nothing needs:
 
 ```sql
-GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
+GRANT EXECUTE ON FUNCTION
+    pgraft.kv_get(text),
+    pgraft.kv_get(text, boolean),
+    pgraft.kv_exists(text),
+    pgraft.kv_exists(text, boolean),
+    pgraft.kv_list_keys(),
+    pgraft.kv_list_keys(boolean),
+    pgraft.kv_get_entry(text),
+    pgraft.kv_get_entry(text, boolean),
+    pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean),
+    pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean),
+    pgraft.kv_count_range(text, text, bigint, boolean),
+    pgraft.kv_count_prefix(text, bigint, boolean),
+    pgraft.kv_watch(text, bigint, bigint, integer, boolean),
+    pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean),
+    pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean),
+    pgraft.lease_time_to_live(bigint)
+TO app_reader;
 ```
 
-| Function | Who can execute |
-|----------|-----------------|
-| `pgraft.get_cluster_status()` | `PUBLIC` |
-| `pgraft.get_nodes()` | `PUBLIC` |
-| `pgraft.get_nodes_from_raft()` | `PUBLIC` |
-| `pgraft.is_leader()` | `PUBLIC` |
-| `pgraft.get_leader()` | `PUBLIC` |
-| `pgraft.get_term()` | `PUBLIC` |
-| `pgraft.get_worker_state()` | `PUBLIC` |
-| `pgraft.get_version()` | `PUBLIC` |
-| `pgraft.member_id(text)` | `PUBLIC` |
-| `pgraft.get_queue_status()` | `PUBLIC` |
-| `pgraft.get_command_status()` | `PUBLIC` |
-| `pgraft.get_apply_queue_stats()` | `PUBLIC` |
-| `pgraft.get_stats()` | `PUBLIC` |
-| `pgraft.get_peer_stats()` | `PUBLIC` |
-| `pgraft.get_applied_index()` | `PUBLIC` |
-| `pgraft.kv_get(text)` | `PUBLIC` |
-| `pgraft.kv_exists(text)` | `PUBLIC` |
-| `pgraft.kv_list_keys()` | `PUBLIC` |
-| `pgraft.kv_get_stats()` | `PUBLIC` |
-| `pgraft.kv_get_entry(text)` | `PUBLIC` |
-| `pgraft.kv_revision()` | `PUBLIC` |
-| `pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean)` | `PUBLIC` |
-| `pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean)` | `PUBLIC` |
-| `pgraft.kv_count_range(text, text, bigint, boolean)` | `PUBLIC` |
-| `pgraft.kv_count_prefix(text, bigint, boolean)` | `PUBLIC` |
-| `pgraft.kv_get(text, boolean)` | `PUBLIC` |
-| `pgraft.kv_exists(text, boolean)` | `PUBLIC` |
-| `pgraft.kv_list_keys(boolean)` | `PUBLIC` |
-| `pgraft.kv_get_entry(text, boolean)` | `PUBLIC` |
-| `pgraft.kv_revision(boolean)` | `PUBLIC` |
-| `pgraft.kv_watch(text, bigint, bigint, integer, boolean)` | `PUBLIC` |
-| `pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean)` | `PUBLIC` |
-| `pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean)` | `PUBLIC` |
-| `pgraft.kv_history()` | `PUBLIC` |
-| `pgraft.lease_list()` | `PUBLIC` |
-| `pgraft.init()` | superuser, or granted roles |
-| `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
-| `pgraft.remove_node(integer)` | superuser, or granted roles |
-| `pgraft.transfer_leadership(integer)` | superuser, or granted roles |
-| `pgraft.transfer_leadership()` | superuser, or granted roles |
-| `pgraft.add_learner(integer, text, integer)` | superuser, or granted roles |
-| `pgraft.promote_learner(integer)` | superuser, or granted roles |
-| `pgraft.kv_put(text, text)` | superuser, or granted roles |
-| `pgraft.kv_put(text, text, bigint)` | superuser, or granted roles |
-| `pgraft.kv_delete(text)` | superuser, or granted roles |
-| `pgraft.kv_put_if(text, text, bigint)` | superuser, or granted roles |
-| `pgraft.kv_delete_if(text, bigint)` | superuser, or granted roles |
-| `pgraft.kv_txn(jsonb)` | superuser, or granted roles |
-| `pgraft.kv_delete_prefix(text)` | superuser, or granted roles |
-| `pgraft.kv_put_local(text, text)` | superuser, or granted roles |
-| `pgraft.kv_delete_local(text)` | superuser, or granted roles |
-| `pgraft.kv_compact()` | superuser, or granted roles |
-| `pgraft.kv_compact(bigint)` | superuser, or granted roles |
-| `pgraft.kv_reset()` | superuser, or granted roles |
-| `pgraft.lease_grant(bigint, bigint)` | superuser, or granted roles |
-| `pgraft.lease_keepalive(bigint)` | superuser, or granted roles |
-| `pgraft.lease_revoke(bigint)` | superuser, or granted roles |
-| `pgraft.lease_time_to_live(bigint)` | superuser, or granted roles |
-| `pgraft.stats_reset()` | superuser, or granted roles |
+Grant only some of them for less, but there is no privilege on single keys:
+each of these functions reaches the whole store. `pgraft.kv_txn()` is among
+the functions that change the store, and its `range` operations and
+comparisons can read it too.
 
-**Views.** `SELECT` is granted to `PUBLIC` on every view. The views
-only call functions that `PUBLIC` can already execute, so this exposes
-nothing more. pgraft creates no tables.
+**Views.** `SELECT` is granted to `PUBLIC` on every view. A view runs its
+functions with the privileges of the role that queries it. The only one with
+keys is `pgraft.command_status`: it lists every command, but `key` is `NULL`
+for a role that may not execute `pgraft.kv_get(text)`. pgraft creates no
+tables.
 
 ---
 
@@ -1081,15 +1116,18 @@ channel `pgraft_kv` in that database for each revision:
 ```sql
 LISTEN pgraft_kv;
 -- Asynchronous notification "pgraft_kv" with payload
--- "{"revision": 32, "changes": 1, "type": "put", "key": "members/n3"}"
+-- "{"revision": 32, "changes": 1}"
 ```
 
 | Member     | Description |
 |------------|-------------|
 | `revision` | Store revision of the write |
 | `changes`  | Number of keys it changed |
-| `type`     | `put` or `delete`; only if `changes` is 1 |
-| `key`      | The key; only if `changes` is 1 |
+
+Any role that may connect to that database can `LISTEN`, because PostgreSQL
+has no privilege for it. The payload therefore does not name the key: a
+listener learns only that the store has changed, and needs a grant on a
+watch function to see what.
 
 A payload with `revision` alone means that changes may have gone
 unannounced, for instance because the worker has just started. PostgreSQL
@@ -1422,7 +1460,7 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
 | node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied; `NULL` before that if none was named) |
-| key           | text    | Key, for key/value commands; for a transaction, the first key it names |
+| key           | text    | Key, for key/value commands; for a transaction, the first key it names. `NULL` for a role that may not execute `pgraft.kv_get(text)` |
 | client_id     | text    | Id of the call, named in the warning when a function that waits for its command returns `NULL` |
 | error_message | text    | Why the command failed |
 

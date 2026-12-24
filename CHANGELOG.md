@@ -184,6 +184,21 @@ maintained on the `V2_STABLE` branch.
 
 ### Changed
 
+- Reading keys and values needs a grant. In 2.0 every role that could
+  connect to the database could read the whole store. `pgraft.kv_get()`,
+  `pgraft.kv_exists()` and `pgraft.kv_list_keys()` are no longer granted to
+  `PUBLIC`, on a new installation and after the update, and neither are the
+  functions new in 3.0 that show entries, ranges, prefixes, counts of keys,
+  watches or the keys of a lease. `pgraft.command_status` stays open, but
+  shows the key only to a role that may execute `pgraft.kv_get(text)`.
+  Functions and views that show the state of the cluster stay open to every
+  role. After the upgrade, grant what a role needs, for example
+  `GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO app_reader`; the SQL
+  reference has the statement for a role that reads everything. Grants made
+  to a role by name on 2.0 stay in force. PostgreSQL then counts those on
+  the three 2.0 functions as part of the extension, so `pg_dump` leaves
+  them out: make them again after restoring a dump into a new database
+  (#105).
 - `pgraft.data_dir` has no default and must be set to an absolute path
   outside the PostgreSQL data directory. The default was `default.etcd`,
   a relative path that resolves inside the data directory, where

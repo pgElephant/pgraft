@@ -1,6 +1,7 @@
 --
--- PUBLIC may read every view and call the read-only functions, and nothing
--- that changes the cluster or the key/value store.
+-- PUBLIC may read every view and call the functions that show the state of the
+-- cluster.  Nothing that shows a key or a value, and nothing that changes the
+-- cluster or the key/value store, is open to it.
 --
 SELECT public_function
   FROM (SELECT p.oid::regprocedure::text AS public_function
@@ -8,8 +9,8 @@ SELECT public_function
          WHERE p.pronamespace = 'pgraft'::regnamespace
            AND has_function_privilege('public', p.oid, 'EXECUTE')) AS functions
  ORDER BY public_function COLLATE "C";
-                        public_function                         
-----------------------------------------------------------------
+        public_function         
+--------------------------------
  pgraft.get_applied_index()
  pgraft.get_apply_queue_stats()
  pgraft.get_cluster_status()
@@ -24,30 +25,15 @@ SELECT public_function
  pgraft.get_version()
  pgraft.get_worker_state()
  pgraft.is_leader()
- pgraft.kv_count_prefix(text,bigint,boolean)
- pgraft.kv_count_range(text,text,bigint,boolean)
- pgraft.kv_exists(text)
- pgraft.kv_exists(text,boolean)
- pgraft.kv_get(text)
- pgraft.kv_get(text,boolean)
- pgraft.kv_get_entry(text)
- pgraft.kv_get_entry(text,boolean)
- pgraft.kv_get_prefix(text,bigint,boolean,text,bigint,boolean)
  pgraft.kv_get_stats()
  pgraft.kv_history()
- pgraft.kv_list_keys()
- pgraft.kv_list_keys(boolean)
- pgraft.kv_range(text,text,bigint,boolean,text,bigint,boolean)
  pgraft.kv_revision()
  pgraft.kv_revision(boolean)
- pgraft.kv_watch(text,bigint,bigint,integer,boolean)
- pgraft.kv_watch_prefix(text,bigint,bigint,integer,boolean)
- pgraft.kv_watch_range(text,text,bigint,bigint,integer,boolean)
  pgraft.lease_list()
  pgraft.member_id(text)
-(35 rows)
+(20 rows)
 
--- The consistent reads are as public as the plain ones.
+-- Of the consistent reads PUBLIC has only the one of the revision.
 SELECT count(*) AS consistent_reads,
        bool_and(has_function_privilege('public', p.oid, 'EXECUTE')) AS public
   FROM pg_proc p
@@ -55,8 +41,19 @@ SELECT count(*) AS consistent_reads,
    AND 'consistent' = ANY (p.proargnames);
  consistent_reads | public 
 ------------------+--------
-                9 | t
+                9 | f
 (1 row)
+
+-- All variants of a function have the same privileges.
+SELECT p.proname AS differs
+  FROM pg_proc p
+ WHERE p.pronamespace = 'pgraft'::regnamespace
+ GROUP BY p.proname
+HAVING count(DISTINCT has_function_privilege('public', p.oid, 'EXECUTE')) > 1
+ ORDER BY 1;
+ differs 
+---------
+(0 rows)
 
 SELECT c.relname AS not_public_view
   FROM pg_class c
@@ -67,21 +64,90 @@ SELECT c.relname AS not_public_view
 -----------------
 (0 rows)
 
+-- A key that only roles with a grant may see.
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.is_leader();
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT pgraft.is_leader() THEN
+        RAISE EXCEPTION 'the node did not become leader';
+    END IF;
+END
+$$;
+SELECT pgraft.kv_put('regress_secret', 'regress_value') AS put;
+ put 
+-----
+ t
+(1 row)
+
 CREATE ROLE regress_pgraft_reader;
 SET ROLE regress_pgraft_reader;
--- Every view can be read by an ordinary role.
+-- Every view can be read by an ordinary role, and none shows the key.
 DO $$
 DECLARE
     v text;
+    n bigint;
 BEGIN
     FOR v IN SELECT c.relname FROM pg_class c
               WHERE c.relnamespace = 'pgraft'::regnamespace AND c.relkind = 'v'
               ORDER BY 1
     LOOP
-        EXECUTE format('SELECT count(*) FROM pgraft.%I', v);
+        EXECUTE format('SELECT count(*) FROM pgraft.%I AS x WHERE x::text ~ ''regress_(secret|value)''', v)
+           INTO n;
+        IF n > 0 THEN
+            RAISE EXCEPTION 'view % shows a key or a value', v;
+        END IF;
     END LOOP;
 END
 $$;
+-- The commands are listed without their keys.
+SELECT count(*) > 0 AS commands, count(key) AS keys
+  FROM pgraft.command_status WHERE command_type = 'kv_put';
+ commands | keys 
+----------+------
+ t        |    0
+(1 row)
+
+SELECT count(*) > 0 AS commands, count(key) AS keys
+  FROM pgraft.get_command_status() WHERE command_type = 'kv_put';
+ commands | keys 
+----------+------
+ t        |    0
+(1 row)
+
+-- Reads of the key/value store are refused.
+SELECT pgraft.kv_get('regress_secret');
+ERROR:  permission denied for function kv_get
+SELECT pgraft.kv_get('regress_secret', true);
+ERROR:  permission denied for function kv_get
+SELECT pgraft.kv_exists('regress_secret');
+ERROR:  permission denied for function kv_exists
+SELECT pgraft.kv_exists('regress_secret', true);
+ERROR:  permission denied for function kv_exists
+SELECT pgraft.kv_list_keys();
+ERROR:  permission denied for function kv_list_keys
+SELECT pgraft.kv_list_keys(true);
+ERROR:  permission denied for function kv_list_keys
+SELECT * FROM pgraft.kv_get_entry('regress_secret');
+ERROR:  permission denied for function kv_get_entry
+SELECT * FROM pgraft.kv_get_entry('regress_secret', true);
+ERROR:  permission denied for function kv_get_entry
+SELECT * FROM pgraft.kv_range('regress_secret', 'regress_secreu');
+ERROR:  permission denied for function kv_range
+SELECT * FROM pgraft.kv_get_prefix('regress_secret');
+ERROR:  permission denied for function kv_get_prefix
+SELECT * FROM pgraft.kv_count_range('regress_secret', 'regress_secreu');
+ERROR:  permission denied for function kv_count_range
+SELECT * FROM pgraft.kv_count_prefix('regress_secret');
+ERROR:  permission denied for function kv_count_prefix
+SELECT * FROM pgraft.kv_watch('regress_secret', 0);
+ERROR:  permission denied for function kv_watch
+SELECT * FROM pgraft.kv_watch_range('regress_secret', 'regress_secreu', 0);
+ERROR:  permission denied for function kv_watch_range
+SELECT * FROM pgraft.kv_watch_prefix('regress_secret', 0);
+ERROR:  permission denied for function kv_watch_prefix
 -- Writes and membership changes are refused.
 SELECT pgraft.kv_put('k', 'v');
 ERROR:  permission denied for function kv_put
@@ -124,4 +190,39 @@ ERROR:  permission denied for function promote_learner
 SELECT pgraft.stats_reset();
 ERROR:  permission denied for function stats_reset
 RESET ROLE;
-DROP ROLE regress_pgraft_reader;
+-- What a grant to a role opens, to that role only.
+GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO regress_pgraft_reader;
+CREATE ROLE regress_pgraft_other;
+SET ROLE regress_pgraft_reader;
+SELECT pgraft.kv_get('regress_secret') AS value;
+     value     
+---------------
+ regress_value
+(1 row)
+
+SELECT count(*) > 0 AS shown FROM pgraft.command_status WHERE key = 'regress_secret';
+ shown 
+-------
+ t
+(1 row)
+
+SELECT pgraft.kv_list_keys();
+ERROR:  permission denied for function kv_list_keys
+SET ROLE regress_pgraft_other;
+SELECT pgraft.kv_get('regress_secret') AS value;
+ERROR:  permission denied for function kv_get
+SELECT count(key) AS keys FROM pgraft.command_status;
+ keys 
+------
+    0
+(1 row)
+
+RESET ROLE;
+SELECT pgraft.kv_delete('regress_secret') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+REVOKE EXECUTE ON FUNCTION pgraft.kv_get(text) FROM regress_pgraft_reader;
+DROP ROLE regress_pgraft_reader, regress_pgraft_other;

@@ -73,7 +73,8 @@ checks:
 - the objects `CREATE EXTENSION` creates, all in the `pgraft` schema
 - that every function taking arguments is `STRICT` and returns NULL for
   NULL input
-- privileges: what `PUBLIC` may call and read, and what it may not
+- privileges: what `PUBLIC` may call and read, that no view shows a key
+  to a role without a grant, and what a grant opens
 - that every view can be selected
 - that `pgraft.write_timeout` can be set by any role
 - that the removed settings are gone and a `pgraft.*` name that is not
@@ -120,8 +121,10 @@ Differences end up in `test/regression.diffs`.
 `test/upgrade/run.sh` installs 1.0 the way its package did, with its own
 control file. It then installs the current control file, runs
 `ALTER EXTENSION pgraft UPDATE`, and requires the result to match a fresh
-install object for object, `pg_dump` output included. It runs against the
-same server as the regression tests and briefly replaces `pgraft.control`
+install object for object, `pg_dump` output included. In another database
+it stops at 2.0, grants a role access to the store, and requires that grant
+to survive the update and those of `PUBLIC` to go. It runs against the same
+server as the regression tests and briefly replaces `pgraft.control`
 in the extension directory. Set `SUDO=sudo` if that directory is not
 writable.
 

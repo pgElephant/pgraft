@@ -19,7 +19,6 @@
 #include "funcapi.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqsignal.h"
-#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -27,7 +26,6 @@
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
-#include "utils/json.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 
@@ -283,7 +281,8 @@ pgraft_kv_compact_revision_sql(PG_FUNCTION_ARGS)
  * other watcher.  It sends one notification for each revision.  A
  * notification only says that there is something to read: it can be lost
  * while a session is not connected, and a session that wakes up reads the
- * changes themselves with a watch function.
+ * changes themselves with a watch function.  It does not name the key,
+ * because every role that can connect to the database can listen.
  */
 
 /* How many events, from the i-th on, have the same revision as that one */
@@ -321,29 +320,11 @@ send_notifications(const pgraft_kv_event_result_t *result, int64_t revision)
 
 	while (i < result->nevents)
 	{
-		const pgraft_kv_event_item_t *event = &result->events[i];
 		int64_t		n = count_revision_events(result, i);
 
 		resetStringInfo(&payload);
-		appendStringInfo(&payload, "{\"revision\": " INT64_FORMAT ", \"changes\": " INT64_FORMAT,
-						 event->revision, n);
-
-		/*
-		 * Name the key if there is only one, which keeps the payload far
-		 * below NOTIFY's limit.  A key written in a database with another
-		 * encoding may not be valid text in this one.
-		 */
-		if (n == 1)
-		{
-			appendStringInfo(&payload, ", \"type\": \"%s\"",
-							 event->type == PGRAFT_KV_PUT ? "put" : "delete");
-			if (pg_verifymbstr(event->kv.key, (int) event->kv.key_len, true))
-			{
-				appendStringInfoString(&payload, ", \"key\": ");
-				escape_json(&payload, event->kv.key);
-			}
-		}
-		appendStringInfoChar(&payload, '}');
+		appendStringInfo(&payload, "{\"revision\": " INT64_FORMAT ", \"changes\": " INT64_FORMAT "}",
+						 result->events[i].revision, n);
 		Async_Notify(PGRAFT_NOTIFY_CHANNEL, payload.data);
 		i += n;
 	}

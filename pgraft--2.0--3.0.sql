@@ -349,7 +349,6 @@ REVOKE ALL ON FUNCTION pgraft.kv_delete_if(text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_txn(jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get_entry(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_revision() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_revision() TO PUBLIC;
 
 -- Consistent reads.
@@ -402,10 +401,6 @@ REVOKE ALL ON FUNCTION pgraft.kv_exists(text, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_list_keys(boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get_entry(text, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_revision(boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get(text, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys(boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_revision(boolean) TO PUBLIC;
 
 -- Range operations.
@@ -508,10 +503,6 @@ REVOKE ALL ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint
 REVOKE ALL ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) TO PUBLIC;
 
 -- Watches.
 --
@@ -618,9 +609,6 @@ REVOKE ALL ON FUNCTION pgraft.kv_watch(text, bigint, bigint, integer, boolean) F
 REVOKE ALL ON FUNCTION pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_history() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_watch(text, bigint, bigint, integer, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_history() TO PUBLIC;
 
 -- ============================================================================
@@ -739,3 +727,11 @@ AS 'pgraft', 'pgraft_get_queue_status';
 
 REVOKE ALL ON FUNCTION pgraft.get_queue_status() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_queue_status() TO PUBLIC;
+
+-- ---------------------------------------------------------------------------
+-- Reading keys and values needs a grant.  2.0 granted these to PUBLIC; grants
+-- to roles by name stay as they are.
+-- ---------------------------------------------------------------------------
+REVOKE ALL ON FUNCTION pgraft.kv_get(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_exists(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.kv_list_keys() FROM PUBLIC;

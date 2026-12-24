@@ -211,11 +211,10 @@ pgraft.snapshot_count = 5000
 
 ### Access Control
 
-- Read-only pgraft functions and the etcd-compatible views are granted
-  to `PUBLIC`; functions that change cluster or key/value state are
-  revoked from `PUBLIC` and can be granted to chosen roles (see
+- Functions and views that show the state of the cluster are granted to
+  `PUBLIC`; reading keys and values, and changing the cluster or the
+  store, needs a grant (see
   [Privileges](../user-guide/sql-functions.md#privileges))
-- Other roles also need `USAGE` on the `pgraft` schema
 - Don't grant superuser to application users
 - Use connection limits and pg_hba.conf appropriately
 

@@ -2555,7 +2555,7 @@ q "$leader" "SELECT pgraft.kv_txn('{\"success\": [
     {\"op\": \"put\", \"key\": \"watch/notify\", \"value\": \"y\"},
     {\"op\": \"put\", \"key\": \"watch/notify2\", \"value\": \"y\"}]}')" >/dev/null
 wait "$listener"
-grep -qF "{\"revision\": $((rev + 1)), \"changes\": 1, \"type\": \"put\", \"key\": \"watch/notify\"}" \
+grep -qF "{\"revision\": $((rev + 1)), \"changes\": 1}" \
         "$WORKDIR/watch_notify.out" \
     && grep -qF "{\"revision\": $((rev + 2)), \"changes\": 2}" "$WORKDIR/watch_notify.out" \
     && pass "node$follower notified a listener of both writes" \

@@ -163,8 +163,9 @@ AS 'pgraft', 'pgraft_get_queue_status';
 -- Commands waiting in the worker's queue (queued = true) and the commands it
 -- processed most recently, with their outcome.  status is one of pending,
 -- processing, proposed (handed to raft), applied (committed and applied on
--- this node) or failed.  key is set for key/value commands, node_id for
--- membership changes and leadership transfers.
+-- this node) or failed.  key is set for key/value commands, if the caller
+-- may execute pgraft.kv_get(text), and node_id for membership changes and
+-- leadership transfers.
 CREATE OR REPLACE FUNCTION pgraft.get_command_status()
 RETURNS TABLE(
     command_id bigint,
@@ -866,8 +867,9 @@ ORDER BY m."memberID"::int;
 -- PostgreSQL grants EXECUTE on a new function to PUBLIC by default, which left
 -- every one of these callable by any logged-in role: cluster membership could
 -- be rewritten with pgraft.remove_node(), and the key/value store rewritten at
--- will.  Revoke the lot, then grant back only the read-only
--- introspection functions.
+-- will.  Revoke the lot, then grant back only the functions that show the
+-- state of the cluster.  Those that show keys or values are left to
+-- superusers and to the roles an administrator grants them to.
 -- ---------------------------------------------------------------------------
 
 REVOKE ALL ON FUNCTION pgraft.init() FROM PUBLIC;
@@ -943,25 +945,10 @@ GRANT EXECUTE ON FUNCTION pgraft.get_queue_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_command_status() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_apply_queue_stats() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_applied_index() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_get_stats() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_revision() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_range(text, text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_prefix(text, bigint, boolean, text, bigint, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_range(text, text, bigint, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_count_prefix(text, bigint, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.lease_list() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get(text, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_exists(text, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_list_keys(boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_get_entry(text, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_revision(boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_watch(text, bigint, bigint, integer, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_watch_range(text, text, bigint, bigint, integer, boolean) TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.kv_history() TO PUBLIC;
 
 -- The schema itself must be usable for any of the grants below to matter.
