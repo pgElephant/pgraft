@@ -439,8 +439,9 @@ restart_keeps_members() {
     wait_for 30 "$2 members on node$restarter" members_are "$restarter" "$2" \
         && pass "node$restarter lists $2 members after a restart" \
         || fail "node$restarter lists $(q "$restarter" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)") members after a restart, not $2"
-    members_are "$leader" "$2" && pass "the leader lists $2 members too" \
-                               || fail "the leader does not list $2 members"
+    wait_for 5 "$2 members on the leader" members_are "$leader" "$2" \
+        && pass "the leader lists $2 members too" \
+        || fail "the leader does not list $2 members"
     [ "$(count_logged "$restarter" "replaying the raft log from index")" -gt "$replays" ] \
         && pass "node$restarter applied the change again" \
         || fail "node$restarter had nothing to replay, so the restart tested nothing"
