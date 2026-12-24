@@ -7,6 +7,7 @@
 #include "fmgr.h"
 #include "utils/builtins.h"
 #include "utils/palloc.h"
+#include "utils/timestamp.h"
 #include "lib/ilist.h"
 #include "nodes/pg_list.h"
 #include "../include/pgraft_core.h"
@@ -610,6 +611,8 @@ pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
 	else
 		entry->data[0] = '\0';
 	entry->applied = false;
+	/* gettimeofday() underneath: safe on a Go thread */
+	entry->enqueued_at = (int64) GetCurrentTimestamp();
 
 	/*
 	 * Publish the slot contents before publishing the new write position, so

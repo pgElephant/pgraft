@@ -151,7 +151,9 @@ pgraft provides SQL functions for monitoring:
 
 pgraft does not expose a metrics endpoint. To feed an external system
 such as Prometheus, poll the SQL functions and views above, for example
-with a SQL exporter.
+with a SQL exporter. `pgraft.stats` holds cumulative counters and
+`pgraft.peer_stats` the lag of every follower; see
+[Monitoring](monitoring.md#cumulative-statistics).
 
 **PostgreSQL Logs:**
 ```bash

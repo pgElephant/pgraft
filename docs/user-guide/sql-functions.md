@@ -41,6 +41,8 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.get_queue_status()` | `PUBLIC` |
 | `pgraft.get_command_status()` | `PUBLIC` |
 | `pgraft.get_apply_queue_stats()` | `PUBLIC` |
+| `pgraft.get_stats()` | `PUBLIC` |
+| `pgraft.get_peer_stats()` | `PUBLIC` |
 | `pgraft.get_applied_index()` | `PUBLIC` |
 | `pgraft.log_get_entry(bigint)` | `PUBLIC` |
 | `pgraft.log_get_stats()` | `PUBLIC` |
@@ -68,6 +70,7 @@ GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
 | `pgraft.kv_compact()` | superuser, or granted roles |
 | `pgraft.kv_reset()` | superuser, or granted roles |
 | `pgraft.record_applied_index(bigint)` | superuser, or granted roles |
+| `pgraft.stats_reset()` | superuser, or granted roles |
 
 **Views.** `SELECT` is granted to `PUBLIC` on every view. The views
 only call functions that `PUBLIC` can already execute, so this exposes
@@ -738,6 +741,51 @@ succeeds.
 
 ---
 
+### `pgraft.get_stats()`
+Cumulative counters for this node since the last `pgraft.stats_reset()`,
+or since the server started. Also available as the view `pgraft.stats`.
+[Monitoring](../operations/monitoring.md#cumulative-statistics) describes
+every column and has example queries.
+
+```sql
+SELECT proposals, entries_committed, entries_applied, elections FROM pgraft.stats;
+```
+
+**Returns:** one row with `proposals`, `proposals_failed`,
+`entries_committed`, `entries_applied`, `leader_changes`, `elections`,
+`snapshots_sent`, `snapshots_received`, `peer_send_failures`,
+`commits_timed`, `commit_time`, `apply_time` and `stats_reset`. The two
+times are totals in milliseconds. The counters are brought up to date
+about twice a second.
+
+---
+
+### `pgraft.get_peer_stats()`
+The other members as the leader sees them. Also available as the view
+`pgraft.peer_stats`. It returns no rows on a node that is not the leader.
+
+```sql
+SELECT node_id, state, lag_entries, last_contact_ms FROM pgraft.peer_stats;
+```
+
+**Returns:** one row per other member with `node_id`, `state` (`probe`,
+`replicate` or `snapshot`), `match_index`, `next_index`, `lag_entries`,
+`last_contact_ms`, `active` and `is_learner`.
+
+---
+
+### `pgraft.stats_reset()`
+Sets the counters of `pgraft.stats` to zero on this node and records the
+time in its `stats_reset` column.
+
+```sql
+SELECT pgraft.stats_reset();
+```
+
+**Returns:** `void`
+
+---
+
 ## Views
 
 Every view lives in the `pgraft` schema and is readable by `PUBLIC`; see
@@ -793,6 +841,8 @@ a single row rather than a function call.
 | `pgraft.kv_store_status` | key/value store health, derived from `pgraft.kv_get_stats()` |
 | `pgraft.command_status` | `pgraft.get_command_status()`: queued commands and the outcome of recent ones |
 | `pgraft.apply_queue_status` | `pgraft.get_apply_queue_stats()`: health of the path that applies committed entries |
+| `pgraft.stats` | `pgraft.get_stats()`: cumulative counters for proposals, commits, applied entries, elections, snapshots and send failures, with commit and apply time totals |
+| `pgraft.peer_stats` | `pgraft.get_peer_stats()`: on the leader, the progress, lag and last contact of every other member |
 
 ```sql
 -- Is this node healthy and following a leader?

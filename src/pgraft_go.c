@@ -21,6 +21,7 @@
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_state.h"
 #include "../include/pgraft_guc.h"
+#include "../include/pgraft_stats.h"
 
 /* Platform-specific library extension */
 #ifdef __APPLE__
@@ -64,6 +65,8 @@ static pgraft_go_replicate_log_entry_func pgraft_go_replicate_log_entry_ptr = NU
 /* Resolved lazily on first tick; cleared by pgraft_go_reset_symbols(). */
 typedef int (*pgraft_go_tick_func) (void);
 static pgraft_go_tick_func pgraft_go_tick_ptr = NULL;
+typedef int (*pgraft_go_get_stats_func) (pgraft_go_stats *stats);
+static pgraft_go_get_stats_func pgraft_go_get_stats_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -99,6 +102,7 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_update_cluster_state_ptr = NULL;
 	pgraft_go_replicate_log_entry_ptr = NULL;
 	pgraft_go_tick_ptr = NULL;
+	pgraft_go_get_stats_ptr = NULL;
 }
 
 /*
@@ -807,6 +811,27 @@ pgraft_go_tick(void)
 	}
 
 	return pgraft_go_tick_ptr();
+}
+
+/*
+ * Fetch the Go layer's statistics.  Returns 0 on success and -1 if the
+ * library is not loaded, raft is not running, or the library predates the
+ * statistics.  Resolved on first use, like pgraft_go_tick().
+ */
+int
+pgraft_go_get_stats(pgraft_go_stats *stats)
+{
+	if (!pgraft_go_is_loaded())
+		return -1;
+
+	if (pgraft_go_get_stats_ptr == NULL)
+	{
+		pgraft_go_get_stats_ptr = (pgraft_go_get_stats_func) dlsym(go_lib_handle, "pgraft_go_get_stats");
+		if (pgraft_go_get_stats_ptr == NULL)
+			return -1;
+	}
+
+	return pgraft_go_get_stats_ptr(stats);
 }
 
 int

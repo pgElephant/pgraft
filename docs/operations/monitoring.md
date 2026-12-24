@@ -114,6 +114,103 @@ SELECT * FROM pgraft.log_get_replication_status();
 
 Shows replication progress for each follower.
 
+## Cumulative Statistics
+
+The functions above show the state of a node at one moment. The views
+`pgraft.stats` and `pgraft.peer_stats` add counters that only grow, so a
+monitoring system can turn them into rates, and the progress of every
+member as the leader sees it. Both are readable by `PUBLIC`.
+
+The counters belong to the node they are read on. They start at zero when
+the server starts and when `pgraft.stats_reset()` is called, and they
+survive a restart of the background worker. The worker brings them up to
+date about twice a second, so a count can be up to half a second behind.
+
+### `pgraft.stats`
+
+One row.
+
+| Column | Meaning |
+|--------|---------|
+| `proposals` | Entries and membership changes this node handed to raft |
+| `proposals_failed` | Of those, the ones raft did not accept, for example because there was no leader |
+| `entries_committed` | Log entries this node learned were committed, of every kind |
+| `entries_applied` | Committed entries the worker applied to the key/value store |
+| `leader_changes` | Times this node learned of a leader other than the one it knew |
+| `elections` | Elections this node started |
+| `snapshots_sent` | Snapshots this node sent to a member that was too far behind for the log |
+| `snapshots_received` | Snapshots this node installed |
+| `peer_send_failures` | Raft messages that could not be sent to a peer |
+| `commits_timed` | Entries whose commit this node timed, which it does only as leader |
+| `commit_time` | Total time, in milliseconds, from the leader writing each of those entries to its log until a majority had it |
+| `apply_time` | Total time, in milliseconds, the `entries_applied` entries waited between being committed and being applied |
+| `stats_reset` | When the counters were last set to zero |
+
+`commit_time` and `apply_time` are totals. Divide them by `commits_timed`
+and `entries_applied` for an average, or take the difference between two
+readings for the average over that interval.
+
+```sql
+-- Average commit and apply time since the last reset, in milliseconds
+SELECT round((commit_time / nullif(commits_timed, 0))::numeric, 3) AS avg_commit_ms,
+       round((apply_time / nullif(entries_applied, 0))::numeric, 3) AS avg_apply_ms
+  FROM pgraft.stats;
+
+-- Is the cluster stable?  Both should stay where they are.
+SELECT leader_changes, elections, stats_reset FROM pgraft.stats;
+
+-- Is this node having trouble reaching its peers?
+SELECT peer_send_failures, proposals_failed FROM pgraft.stats;
+
+-- Entries committed but not yet applied on this node
+SELECT s.entries_committed, s.entries_applied, q.queue_depth
+  FROM pgraft.stats s, pgraft.apply_queue_status q;
+```
+
+`entries_committed` counts every committed entry, including membership
+changes and the empty entry a new leader writes, while `entries_applied`
+counts only the entries that carry a key/value operation. The two are
+therefore not expected to be equal.
+
+### `pgraft.peer_stats`
+
+One row for every other member, on the leader. Only the leader tracks the
+progress of the other members, so the view is empty on every other node.
+
+| Column | Meaning |
+|--------|---------|
+| `node_id` | The member |
+| `state` | `replicate` in normal operation, `probe` while the leader is finding out what the member has, `snapshot` while it is being sent a snapshot |
+| `match_index` | Last log entry known to be on the member |
+| `next_index` | Next log entry the leader will send it |
+| `lag_entries` | Entries in the leader's log that the member does not have yet |
+| `last_contact_ms` | Milliseconds since a raft message last arrived from the member; `NULL` if none has arrived since this node started |
+| `active` | Whether a message arrived within the last election timeout |
+| `is_learner` | Whether the member is a non-voting learner |
+
+```sql
+-- Replication lag of every follower, run on the leader
+SELECT node_id, state, lag_entries, last_contact_ms
+  FROM pgraft.peer_stats
+ ORDER BY lag_entries DESC;
+
+-- Members the leader has lost contact with or that have fallen behind
+SELECT node_id, state, lag_entries, last_contact_ms
+  FROM pgraft.peer_stats
+ WHERE NOT active OR state <> 'replicate' OR lag_entries > 1000;
+```
+
+### Resetting
+
+```sql
+SELECT pgraft.stats_reset();
+```
+
+This sets the counters of `pgraft.stats` to zero on the node it is called
+on and records the time in `stats_reset`. It does not change
+`pgraft.peer_stats`, which holds no counters. Only a superuser, or a role
+that has been granted `EXECUTE` on the function, can call it.
+
 ## Performance Metrics
 
 ### Key Metrics to Monitor
@@ -124,6 +221,9 @@ Shows replication progress for each follower.
 | Leader stability | `SELECT pgraft.get_leader();` | Stable | Frequent changes |
 | Worker state | `SELECT pgraft.get_worker_state();` | RUNNING | Not RUNNING |
 | Log lag | `SELECT * FROM pgraft.log_get_stats();` | commit_index ≈ last_index | Large difference |
+| Elections | `SELECT elections, leader_changes FROM pgraft.stats;` | Not increasing | Increasing |
+| Follower lag | `SELECT max(lag_entries) FROM pgraft.peer_stats;` (leader) | Near 0 | Growing |
+| Send failures | `SELECT peer_send_failures FROM pgraft.stats;` | Not increasing | Increasing |
 
 ### Monitoring Script
 
@@ -158,7 +258,9 @@ endpoint, and `pgraft.listen_metrics_urls` and `pgraft.metrics` are
 accepted but ignored. To monitor pgraft from Prometheus or a similar
 system, have a SQL exporter poll the functions and views on this page,
 for example `pgraft.is_leader()`, `pgraft.get_term()`,
-`pgraft.get_leader()` and `pgraft.log_get_stats()`.
+`pgraft.get_leader()`, `pgraft.stats` and `pgraft.peer_stats`. The
+counters in `pgraft.stats` only grow between resets, so they can be
+exported as Prometheus counters as they are.
 
 ## Log Files
 
@@ -228,8 +330,8 @@ SELECT pgraft.get_worker_state() != 'RUNNING';
 
 **Frequent Leader Changes:**
 ```sql
--- Monitor pgraft.get_term()
--- Alert if changes > 3 times per minute
+SELECT leader_changes FROM pgraft.stats;
+-- Alert if it grows by more than 3 in a minute
 ```
 
 ### Warning Alerts

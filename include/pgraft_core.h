@@ -98,6 +98,7 @@ typedef struct
 	char		data[4096];			/* Entry data */
 	size_t		data_len;			/* Data length */
 	bool		applied;			/* Whether applied to PostgreSQL */
+	int64		enqueued_at;		/* when queued, for the apply time statistic */
 }			pgraft_apply_entry_t;
 
 /* Background worker state structure */

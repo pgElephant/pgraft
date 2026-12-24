@@ -20,6 +20,7 @@ package main
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include "pgraft_stats_go.h"
 
 // Callback into the pgraft C extension to enqueue a committed Raft entry for
 // application by the background worker. Defined in pgraft_go_callbacks.c and
@@ -1190,6 +1191,7 @@ func pgraft_go_propose(data *C.char, dataLen C.size_t) C.int {
 	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
 	err := raftNode.Propose(ctx, goData)
 	cancel()
+	countProposal(err)
 	if err != nil {
 		logError("failed to propose to raft: %v", err)
 		return -1
@@ -1654,6 +1656,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	// Check if this is a restart by looking at persistent state
 	hardState, confState, err := raftStorage.InitialState()
 	isRestart := err == nil && (!raft.IsEmptyHardState(hardState) || len(confState.Voters) > 0)
+	readyStats.start(hardState)
 
 	// Seed the tracked configuration from whatever storage recovered.
 	setConfState(confState)
@@ -2514,6 +2517,7 @@ func processReady(rd raft.Ready) {
 		logInfo("ERROR - raftStorage is nil, cannot process Ready")
 		return
 	}
+	readyStats.observe(rd, raftConfig.ID, time.Now())
 
 	// etcd/raft persistence order (see etcd raftexample):
 	//   1. persist snapshot to storage (it compacts/replaces the log),
@@ -2821,6 +2825,7 @@ func proposeAndWait(node raft.Node, data []byte) error {
 	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
 	err := node.Propose(ctx, data)
 	cancel()
+	countProposal(err)
 	if err != nil {
 		dropWaiter(dataWaiters, key, ch)
 		return fmt.Errorf("proposal not accepted: %w", err)
@@ -2847,6 +2852,7 @@ func proposeConfChangeAndWait(node raft.Node, cc raftpb.ConfChange) error {
 	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
 	err := node.ProposeConfChange(ctx, cc)
 	cancel()
+	countProposal(err)
 	if err != nil {
 		dropWaiter(confWaiters, key, ch)
 		return fmt.Errorf("configuration change not accepted: %w", err)
@@ -4279,6 +4285,7 @@ func pgraft_go_replicate_log_entry(data *C.char, dataLen C.int) C.int {
 	defer cancel()
 
 	err := raftNode.Propose(ctx, goData)
+	countProposal(err)
 	if err != nil {
 		recordError(fmt.Errorf("failed to propose log entry: %w", err))
 		return C.int(0)
@@ -4312,6 +4319,229 @@ func pgraft_go_get_replication_status() *C.char {
 	}
 
 	return C.CString(string(jsonData))
+}
+
+// ============================================================================
+// STATISTICS
+// ============================================================================
+
+// Counters since this library was loaded.  The background worker reads them
+// through pgraft_go_get_stats and keeps the totals SQL shows, so nothing here
+// is ever reset.
+var (
+	statProposals         atomic.Uint64
+	statProposalsFailed   atomic.Uint64
+	statEntriesCommitted  atomic.Uint64
+	statLeaderChanges     atomic.Uint64
+	statElections         atomic.Uint64
+	statSnapshotsSent     atomic.Uint64
+	statSnapshotsReceived atomic.Uint64
+	statPeerSendFailures  atomic.Uint64
+	statCommitsTimed      atomic.Uint64
+	statCommitTimeUs      atomic.Uint64
+)
+
+// countProposal counts a proposal handed to raft, and whether raft took it.
+func countProposal(err error) {
+	statProposals.Add(1)
+	if err != nil {
+		statProposalsFailed.Add(1)
+	}
+}
+
+// maxTimedEntries bounds the entries a leader is timing at once.  Past it
+// the timings are dropped, not the entries: a leader that far from committing
+// has a problem the latency total would not describe anyway.
+const maxTimedEntries = 65536
+
+// readyObserver derives counters from the Ready stream.  It is used only by
+// the Ready loop, so it needs no lock.
+type readyObserver struct {
+	lead         uint64               // leader in the last SoftState
+	state        raft.StateType       // role in the last SoftState
+	campaignTerm uint64               // last term this node is known to have voted for itself in
+	appended     map[uint64]time.Time // leader only: when each uncommitted entry was appended
+}
+
+var readyStats readyObserver
+
+// start prepares the observer for a raft node starting from the given
+// HardState.  A vote for itself already in it is an election of an earlier
+// run, and must not be counted again when raft next reports the HardState.
+func (o *readyObserver) start(hs raftpb.HardState) {
+	*o = readyObserver{campaignTerm: hs.Term}
+}
+
+// observe counts what one Ready shows, for the node with the given ID.
+func (o *readyObserver) observe(rd raft.Ready, self uint64, now time.Time) {
+	if rd.SoftState != nil {
+		if rd.SoftState.Lead != 0 && rd.SoftState.Lead != o.lead {
+			statLeaderChanges.Add(1)
+		}
+		o.lead = rd.SoftState.Lead
+		o.state = rd.SoftState.RaftState
+	}
+
+	// A node votes for itself only when it starts an election, and every
+	// election is in a new term.  A pre-vote changes neither.
+	if rd.HardState.Vote == self && rd.HardState.Term > o.campaignTerm {
+		o.campaignTerm = rd.HardState.Term
+		statElections.Add(1)
+	}
+
+	if !raft.IsEmptySnap(rd.Snapshot) {
+		statSnapshotsReceived.Add(1)
+	}
+
+	// Commit time is taken on the leader, from appending an entry to its own
+	// log until a quorum has it.  A follower appends an entry long after it
+	// was proposed, so its figure would say little.
+	if o.state != raft.StateLeader {
+		o.appended = nil
+	} else if len(rd.Entries) > 0 {
+		if o.appended == nil || len(o.appended)+len(rd.Entries) > maxTimedEntries {
+			o.appended = make(map[uint64]time.Time)
+		}
+		for i := range rd.Entries {
+			o.appended[rd.Entries[i].Index] = now
+		}
+	}
+
+	if n := len(rd.CommittedEntries); n > 0 {
+		statEntriesCommitted.Add(uint64(n))
+		if len(o.appended) > 0 {
+			for i := range rd.CommittedEntries {
+				index := rd.CommittedEntries[i].Index
+				at, ok := o.appended[index]
+				if !ok {
+					continue
+				}
+				delete(o.appended, index)
+				if d := now.Sub(at); d > 0 {
+					statCommitTimeUs.Add(uint64(d / time.Microsecond))
+				}
+				statCommitsTimed.Add(1)
+			}
+		}
+	}
+}
+
+// peerStat is how the leader sees one other member.
+type peerStat struct {
+	id            uint64
+	match         uint64
+	next          uint64
+	state         tracker.StateType
+	active        bool
+	learner       bool
+	lastContactMs int64 // -1 if no message has arrived from it
+}
+
+// collectPeerStats lists the other members from a leader's status, by ID.
+// Only a leader tracks progress, so anyone else gets nothing.
+func collectPeerStats(status raft.Status, now time.Time) []peerStat {
+	if status.RaftState != raft.StateLeader {
+		return nil
+	}
+
+	peers := make([]peerStat, 0, len(status.Progress))
+	for id, pr := range status.Progress {
+		if id == status.ID {
+			continue
+		}
+		p := peerStat{
+			id:            id,
+			match:         pr.Match,
+			next:          pr.Next,
+			state:         pr.State,
+			learner:       pr.IsLearner,
+			lastContactMs: -1,
+		}
+		peerLastHeardMutex.RLock()
+		last, ok := peerLastHeard[id]
+		peerLastHeardMutex.RUnlock()
+		if ok {
+			p.lastContactMs = max(now.Sub(last).Milliseconds(), 0)
+			p.active = now.Sub(last) <= peerActivityWindow
+		}
+		peers = append(peers, p)
+	}
+	sort.Slice(peers, func(i, j int) bool { return peers[i].id < peers[j].id })
+	return peers
+}
+
+// pgraft_go_get_stats fills in the counters and, on the leader, the progress
+// of every other member.  It returns 0, or -1 if raft is not running.
+//
+//export pgraft_go_get_stats
+func pgraft_go_get_stats(out *C.pgraft_go_stats) (rc C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			logError("panic in pgraft_go_get_stats: %v", r)
+			rc = -1
+		}
+	}()
+
+	if out == nil {
+		return -1
+	}
+	node, ok := liveNode()
+	if !ok {
+		return -1
+	}
+
+	out.proposals = C.ulonglong(statProposals.Load())
+	out.proposals_failed = C.ulonglong(statProposalsFailed.Load())
+	out.entries_committed = C.ulonglong(statEntriesCommitted.Load())
+	out.leader_changes = C.ulonglong(statLeaderChanges.Load())
+	out.elections = C.ulonglong(statElections.Load())
+	out.snapshots_sent = C.ulonglong(statSnapshotsSent.Load())
+	out.snapshots_received = C.ulonglong(statSnapshotsReceived.Load())
+	out.peer_send_failures = C.ulonglong(statPeerSendFailures.Load())
+	out.commits_timed = C.ulonglong(statCommitsTimed.Load())
+	out.commit_time_us = C.ulonglong(statCommitTimeUs.Load())
+
+	status := node.Status()
+	out.is_leader = 0
+	if status.RaftState == raft.StateLeader {
+		out.is_leader = 1
+	}
+	out.last_index = 0
+	if raftStorage != nil {
+		if last, err := raftStorage.LastIndex(); err == nil {
+			out.last_index = C.ulonglong(last)
+		}
+	}
+
+	peers := collectPeerStats(status, time.Now())
+	if len(peers) > C.PGRAFT_STATS_MAX_PEERS {
+		peers = peers[:C.PGRAFT_STATS_MAX_PEERS]
+	}
+	out.num_peers = C.int(len(peers))
+	for i, p := range peers {
+		cp := &out.peers[i]
+		cp.node_id = C.ulonglong(p.id)
+		cp.match_index = C.ulonglong(p.match)
+		cp.next_index = C.ulonglong(p.next)
+		cp.last_contact_ms = C.longlong(p.lastContactMs)
+		switch p.state {
+		case tracker.StateReplicate:
+			cp.state = C.PGRAFT_PEER_STATE_REPLICATE
+		case tracker.StateSnapshot:
+			cp.state = C.PGRAFT_PEER_STATE_SNAPSHOT
+		default:
+			cp.state = C.PGRAFT_PEER_STATE_PROBE
+		}
+		cp.active = 0
+		if p.active {
+			cp.active = 1
+		}
+		cp.is_learner = 0
+		if p.learner {
+			cp.is_learner = 1
+		}
+	}
+	return 0
 }
 
 // snapshotThreshold is how many applied entries may accumulate past the last
@@ -4521,6 +4751,7 @@ func deliverMessage(msg raftpb.Message) {
 		return
 	}
 	if err != nil {
+		statPeerSendFailures.Add(1)
 		debugLog("cannot send %s to node %d: %v", msg.Type, msg.To, err)
 		raftNode.ReportUnreachable(msg.To)
 	}
@@ -4530,6 +4761,7 @@ func deliverMessage(msg raftpb.Message) {
 				msg.Snapshot.Metadata.Index, msg.To, err)
 			raftNode.ReportSnapshot(msg.To, raft.SnapshotFailure)
 		} else {
+			statSnapshotsSent.Add(1)
 			logInfo("sent snapshot at index %d to node %d",
 				msg.Snapshot.Metadata.Index, msg.To)
 			raftNode.ReportSnapshot(msg.To, raft.SnapshotFinish)

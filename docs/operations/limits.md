@@ -161,6 +161,20 @@ messages to find the cause.
   most **1000** entries. A deleted key keeps its slot, and still counts
   towards the 1000, until `pgraft.kv_compact()` is run.
 
+## Statistics
+
+- `pgraft.stats` and `pgraft.peer_stats` describe the node they are read
+  on. Nothing collects them for the whole cluster; query every node.
+- The counters are kept in shared memory. They start at zero when the
+  server starts, and are not saved across a server restart.
+- The background worker updates both views about twice a second, so they
+  can be up to half a second behind.
+- `pgraft.peer_stats` has rows only on the leader.
+- Commit time is measured only on the leader, for at most 65536 entries
+  awaiting commit at once.
+- There is no Prometheus or other HTTP endpoint;
+  `pgraft.listen_metrics_urls` and `pgraft.metrics` are not used.
+
 ## Quorum
 
 A cluster of N members needs a majority, floor(N/2) + 1 members, to

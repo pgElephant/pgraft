@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -33,7 +33,8 @@ These cover the raft log storage (restart, compaction, and recovery from a
 torn or corrupt record), the member list the Go layer reports,
 leadership transfer (which targets are refused, which follower is
 picked, and how the outcome is recognised), the rewrite of the log
-that `pgraft.force_new_cluster` asks for, and TLS for the peer
+that `pgraft.force_new_cluster` asks for, the counters behind
+`pgraft.stats`, and TLS for the peer
 transport: mutual certificate authentication, refusal of a peer
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.
@@ -51,6 +52,8 @@ checks:
 - privileges: what `PUBLIC` may call and read, and what it may not
 - that every view can be selected
 - that `pgraft.write_timeout` can be set by any role
+- that the counters in `pgraft.stats` move with a write and return to
+  zero on `pgraft.stats_reset()`
 
 ```bash
 test/single-node.sh
@@ -77,6 +80,8 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 `test/cluster/run.sh` creates three servers on this host and checks:
 
 - election, and replication of key/value writes
+- the counters in `pgraft.stats` across writes, a failover and a
+  snapshot, and the peers in `pgraft.peer_stats`
 - refusal of writes on followers
 - failover and catch-up after a restart
 - catch-up from a snapshot

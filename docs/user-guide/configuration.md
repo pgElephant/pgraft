@@ -148,7 +148,9 @@ format at startup, but pgraft does not otherwise act on them. pgraft
 does not open a client or metrics listener. When the background worker
 starts, it logs a warning for each of them that is set to anything but
 its default, so that a setting that does nothing is not mistaken for one
-that does. Leave them out of the configuration.
+that does. Leave them out of the configuration. For metrics, read the
+`pgraft.stats` and `pgraft.peer_stats` views over SQL; see
+[Monitoring](../operations/monitoring.md#cumulative-statistics).
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|

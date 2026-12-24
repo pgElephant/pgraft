@@ -45,6 +45,13 @@ maintained on the `V2_STABLE` branch.
   worker at startup. The etcd `pgraft.peer_*` names for these settings
   are honoured too, and none of them is reported as unused any more
   (#76).
+- Cumulative statistics. The view `pgraft.stats` counts proposals,
+  committed and applied entries, leader changes, elections, snapshots
+  sent and received and failed sends to peers, with totals of commit and
+  apply time. `pgraft.peer_stats` shows, on the leader, the match index,
+  lag and time since last contact of every other member.
+  `pgraft.stats_reset()` sets the counters to zero. The counters survive
+  a restart of the background worker (#85).
 
 ### Fixed
 

@@ -46,6 +46,7 @@
 #include "../include/pgraft_sql.h"
 #include "../include/pgraft_json.h"
 #include "../include/pgraft_apply.h"
+#include "../include/pgraft_stats.h"
 
 /* Function declarations */
 /* Forward declarations */
@@ -110,6 +111,9 @@ pgraft_shmem_request_hook(void)
 	
 	/* Request shared memory for background worker state */
 	RequestAddinShmemSpace(sizeof(pgraft_worker_state_t));
+
+	/* Request shared memory for the statistics */
+	RequestAddinShmemSpace(pgraft_stats_shmem_size());
 	
 	/* LWLocks for the key/value store and the shared-memory log */
 	RequestNamedLWLockTranche("pgraft_kv", 2);
@@ -155,6 +159,7 @@ pgraft_shmem_startup_hook(void)
 	pgraft_log_init_shared_memory();
 	pgraft_kv_init_shared_memory();
 	pgraft_worker_init_shared_memory();
+	pgraft_stats_init_shared_memory();
 
 	LWLockRelease(AddinShmemInitLock);
 
@@ -640,6 +645,8 @@ pgraft_worker_apply_committed(void)
 		{
 			if (rc == PGRAFT_APPLY_REJECTED)
 				pg_atomic_fetch_add_u64(&state->apply_rejected_total, 1);
+			else if (pending.kind == PGRAFT_APPLY_KIND_ENTRY)
+				pgraft_stats_count_applied(pending.enqueued_at);
 			pg_atomic_write_u64(&state->apply_retry_index, 0);
 			pg_atomic_write_u64(&state->apply_retry_attempts, 0);
 			if (attempts > 1)
@@ -951,6 +958,7 @@ pgraft_main(Datum main_arg)
 		if (sleep_count % 5 == 0 && pgraft_go_is_loaded())
 		{
 			pgraft_update_shared_memory_from_go();
+			pgraft_stats_collect();
 		}
 		
 		if (sleep_count % 10 == 0 && pgraft_go_is_loaded())

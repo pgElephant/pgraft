@@ -33,8 +33,10 @@ SELECT c.relname AS view
  member_list
  member_list_legacy
  nodes
+ peer_stats
+ stats
  worker_status
-(14 rows)
+(16 rows)
 
 SELECT count(*) AS rows FROM pgraft.worker_status;
  rows 

@@ -2,7 +2,7 @@
 # PostgreSQL extension using etcd-io/raft for distributed consensus
 
 MODULE_big = pgraft
-OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_log.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o
+OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_log.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o
 
 EXTENSION = pgraft
 DATA = pgraft--3.0.sql pgraft--1.0--2.0.sql pgraft--2.0--3.0.sql
@@ -10,8 +10,8 @@ PGFILEDESC = "pgraft - PostgreSQL extension with etcd-io/raft integration"
 
 # Regression tests, run with "make installcheck" against a server that has
 # pgraft in shared_preload_libraries.  test/README.md has the details.
-REGRESS = pgraft_objects pgraft_nulls pgraft_privileges pgraft_views \
-	pgraft_settings
+REGRESS = pgraft_objects pgraft_nulls pgraft_privileges pgraft_stats \
+	pgraft_views pgraft_settings
 REGRESS_OPTS = --inputdir=test --outputdir=test
 
 # PostgreSQL configuration
@@ -82,7 +82,7 @@ endif
 # modules themselves come from the Go module cache, or from GOPROXY when the
 # cache is empty; for an offline build, run "cd src && go mod download"
 # beforehand while network access is available.
-$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod src/go.sum
+$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod src/go.sum include/pgraft_stats_go.h
 	cd src && CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -fPIC" CGO_LDFLAGS="-shared -fPIC" \
 		go build -mod=readonly -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
 

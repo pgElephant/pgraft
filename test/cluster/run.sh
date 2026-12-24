@@ -7,6 +7,9 @@
 #
 #   1. election          exactly one leader, and every node agrees on it
 #   2. replication       kv_put on the leader is readable on every node
+#      statistics        the counters in pgraft.stats move with the writes,
+#                        the failover and the snapshot below, and the leader
+#                        reports its peers in pgraft.peer_stats
 #   3. follower writes   refused, naming the leader
 #   4. failover          the leader stops promptly, a new one is elected, and
 #                        the old leader catches up when it returns
@@ -247,6 +250,12 @@ kv_is()    { [ "$(q "$1" "SELECT pgraft.kv_get('$2')")" = "$3" ]; }
 kv_count() { q "$1" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_keys()::json) k WHERE k LIKE '$2%'"; }
 # shellcheck disable=SC2329  # called through wait_for
 kv_count_is() { [ "$(kv_count "$1" "$2")" = "$3" ]; }
+# stat NODE EXPRESSION: evaluate EXPRESSION over the node's pgraft.stats.
+stat() { q "$1" "SELECT $2 FROM pgraft.stats"; }
+# shellcheck disable=SC2329  # called through wait_for
+stat_is_true() { [ "$(stat "$1" "$2")" = "t" ]; }
+# shellcheck disable=SC2329  # called through wait_for
+peers_are() { [ "$(q "$1" "SELECT count(*) FROM pgraft.peer_stats WHERE $3")" = "$2" ]; }
 members_are() { [ "$(q "$1" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)")" = "$2" ]; }
 
 others() {
@@ -328,6 +337,12 @@ done
 
 # ---------------------------------------------------------------------------
 log "2. replication"
+for n in 1 2 3; do
+    applied0[n]=$(stat "$n" entries_applied)
+done
+proposals0=$(stat "$leader" proposals)
+committed0=$(stat "$leader" entries_committed)
+timed0=$(stat "$leader" commits_timed)
 r=$(q "$leader" "SELECT pgraft.kv_put('greeting', 'hello')")
 [ "$r" = "t" ] && pass "kv_put on the leader returned true" \
                || fail "kv_put on the leader returned '$r'"
@@ -341,6 +356,26 @@ r=$(q "$leader" "SELECT pgraft.kv_delete('greeting')")
 for n in 1 2 3; do
     wait_for 15 "greeting deleted on node$n" kv_is "$n" greeting "" \
         && pass "node$n sees the delete" || fail "node$n still has the key"
+done
+# The worker brings pgraft.stats up to date about twice a second.
+wait_for 15 "the leader's counters to move" stat_is_true "$leader" \
+    "proposals >= $proposals0 + 2 AND entries_committed >= $committed0 + 2
+     AND commits_timed >= $timed0 + 2 AND commit_time > 0" \
+    && pass "the leader counted two proposals and timed their commits" \
+    || fail "leader counters after two writes: $(q "$leader" "SELECT s FROM pgraft.stats s")"
+for n in 1 2 3; do
+    wait_for 15 "node$n to count the applied entries" stat_is_true "$n" \
+        "entries_applied >= ${applied0[n]} + 2" \
+        && pass "node$n counted two applied entries" \
+        || fail "node$n entries_applied is $(stat "$n" entries_applied), was ${applied0[n]}"
+done
+wait_for 15 "the leader to report two caught-up peers" peers_are "$leader" 2 \
+    "state = 'replicate' AND lag_entries = 0 AND active AND last_contact_ms IS NOT NULL" \
+    && pass "the leader reports both peers caught up" \
+    || fail "leader peer_stats: $(q "$leader" "SELECT p FROM pgraft.peer_stats p")"
+for n in $(others "$leader"); do
+    peers_are "$n" 0 true && pass "follower node$n reports no peers" \
+        || fail "follower node$n reports peers"
 done
 
 # ---------------------------------------------------------------------------
@@ -360,6 +395,10 @@ grep -q "only allowed on the leader" <<< "$err" \
 log "4. failover"
 old=$leader
 rest=$(others "$old")
+for n in $rest; do
+    changes0[n]=$(stat "$n" leader_changes)
+    elections0[n]=$(stat "$n" elections)
+done
 stop_node "$old" && pass "leader node$old shut down promptly"
 # shellcheck disable=SC2086
 if leader=$(wait_leader 60 $rest); then
@@ -368,6 +407,16 @@ else
     fail "no new leader among nodes $rest"
     exit 1
 fi
+for n in $rest; do
+    wait_for 15 "node$n to count the leader change" stat_is_true "$n" \
+        "leader_changes > ${changes0[n]}" \
+        && pass "node$n counted the leader change" \
+        || fail "node$n leader_changes is $(stat "$n" leader_changes), was ${changes0[n]}"
+done
+wait_for 15 "node$leader to count its election" stat_is_true "$leader" \
+    "elections > ${elections0[leader]}" \
+    && pass "node$leader counted the election it won" \
+    || fail "node$leader elections is $(stat "$leader" elections), was ${elections0[leader]}"
 r=$(q "$leader" "SELECT pgraft.kv_put('after_failover', 'yes')")
 [ "$r" = "t" ] && pass "kv_put on the new leader returned true" \
                || fail "kv_put on the new leader returned '$r'"
@@ -402,6 +451,15 @@ r=$(q "$lagger" "SELECT count(*) FROM json_array_elements_text(pgraft.kv_list_ke
                  WHERE k LIKE 'snap_%' AND pgraft.kv_get(k) = 'r8'")
 [ "$r" = 200 ] && pass "node$lagger has all 200 final values" \
     || fail "node$lagger has $r of 200 final values"
+wait_for 15 "the snapshot to be counted" stat_is_true "$leader" "snapshots_sent >= 1" \
+    && pass "leader counted the snapshot it sent" \
+    || fail "leader snapshots_sent is $(stat "$leader" snapshots_sent)"
+stat_is_true "$lagger" "snapshots_received >= 1" \
+    && pass "node$lagger counted the snapshot it received" \
+    || fail "node$lagger snapshots_received is $(stat "$lagger" snapshots_received)"
+stat_is_true "$leader" "peer_send_failures >= 1" \
+    && pass "leader counted failed sends to the stopped node" \
+    || fail "leader peer_send_failures is $(stat "$leader" peer_send_failures)"
 
 # ---------------------------------------------------------------------------
 log "6. membership"

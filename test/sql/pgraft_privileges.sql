@@ -40,6 +40,7 @@ SELECT pgraft.remove_node(4);
 SELECT pgraft.transfer_leadership(2);
 SELECT pgraft.transfer_leadership();
 SELECT pgraft.log_append(1, 'x');
+SELECT pgraft.stats_reset();
 
 RESET ROLE;
 DROP ROLE regress_pgraft_reader;

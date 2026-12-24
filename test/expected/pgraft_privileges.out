@@ -51,5 +51,7 @@ SELECT pgraft.transfer_leadership();
 ERROR:  permission denied for function transfer_leadership
 SELECT pgraft.log_append(1, 'x');
 ERROR:  permission denied for function log_append
+SELECT pgraft.stats_reset();
+ERROR:  permission denied for function stats_reset
 RESET ROLE;
 DROP ROLE regress_pgraft_reader;
