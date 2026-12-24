@@ -77,6 +77,14 @@ typedef struct pgraft_go_config {
 	int		max_batch_delay;
 } pgraft_go_config_t;
 
+/*
+ * Results of the Go membership functions that have their own message.  They
+ * match the constants in pgraft_go.go.
+ */
+#define PGRAFT_GO_LAST_VOTER	(-8)	/* no voting member would be left */
+#define PGRAFT_GO_CHANGE_PENDING	(-9)	/* an earlier change is not finished */
+#define PGRAFT_GO_TIMED_OUT		(-4)	/* proposed, but not applied in time */
+
 /* Function pointers for Go functions */
 /* Legacy init; the Go library no longer exports it (see pgraft_go_get_init_func) */
 typedef int (*pgraft_go_init_func) (int nodeID, char *address, int port);

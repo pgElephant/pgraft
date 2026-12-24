@@ -21,7 +21,7 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go
+go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go last_voter_test.go
 ```
 
 On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
@@ -30,7 +30,9 @@ it, so the stand-alone test binary must link without them. The tests do
 not call them.
 
 These cover the raft log storage (restart, compaction, and recovery from a
-torn or corrupt record) and the member list the Go layer reports.
+torn or corrupt record), the member list the Go layer reports, and
+membership changes that would leave no voter (refused, and passed over
+when the log already holds one) or that arrive while one is pending.
 
 ## Regression tests
 
@@ -44,6 +46,7 @@ checks:
   NULL input
 - privileges: what `PUBLIC` may call and read, and what it may not
 - that every view can be selected
+- that the only voting member cannot be removed, and goes on working
 
 ```bash
 test/single-node.sh

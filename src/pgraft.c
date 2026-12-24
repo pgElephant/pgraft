@@ -271,12 +271,41 @@ pgraft_worker_on_exit(int code, Datum arg)
 }
 
 /*
+ * Record that a membership change failed with the given result of the Go
+ * layer.  "what" describes the change, as in "remove node 3".
+ */
+static void
+pgraft_membership_change_failed(pgraft_command_t *cmd, int result, const char *what)
+{
+	cmd->status = COMMAND_STATUS_FAILED;
+	switch (result)
+	{
+		case PGRAFT_GO_CHANGE_PENDING:
+			snprintf(cmd->error_message, sizeof(cmd->error_message),
+					 "Could not %s %d: an earlier membership change is still in progress; try again once it has finished",
+					 what, cmd->node_id);
+			break;
+		case PGRAFT_GO_TIMED_OUT:
+			snprintf(cmd->error_message, sizeof(cmd->error_message),
+					 "Could not %s %d in time: the change is not committed yet and may still take effect",
+					 what, cmd->node_id);
+			break;
+		default:
+			snprintf(cmd->error_message, sizeof(cmd->error_message),
+					 "Failed to %s %d", what, cmd->node_id);
+			break;
+	}
+}
+
+/*
  * Carry out one command taken from the command queue and record its outcome
  * in the status buffer.  Called by the worker inside PG_TRY.
  */
 static void
 pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state)
 {
+	int			rc;
+
 	switch (cmd->type)
 	{
 		case COMMAND_ADD_NODE:
@@ -284,24 +313,27 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			 * pgraft_add_node_system returns once the configuration change has
 			 * been applied here, so success means the change is in effect.
 			 */
-			if (pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port) != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to add node %d to pgraft system", cmd->node_id);
-			}
+			rc = pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port);
+			if (rc != 0)
+				pgraft_membership_change_failed(cmd, rc, "add node");
 			else
 				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
 			
 		case COMMAND_REMOVE_NODE:
-			if (pgraft_remove_node_system(cmd->node_id) != 0)
+			rc = pgraft_remove_node_system(cmd->node_id);
+			if (rc == PGRAFT_GO_LAST_VOTER)
 			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to remove node %d from pgraft system", cmd->node_id);
+				/* Raises an error in the session that asked for it. */
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "cannot remove node %d, the only voting member of the cluster",
+						 cmd->node_id);
+				pgraft_refuse_command(cmd->timestamp, cmd->error_message);
+				break;
 			}
+			if (rc != 0)
+				pgraft_membership_change_failed(cmd, rc, "remove node");
 			else
 				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
@@ -1418,11 +1450,13 @@ pgraft_update_shared_memory_from_go(void)
  * library proposes the change and waits until it has been applied, and adding
  * a node that is already a member succeeds, so a caller may simply retry.
  * The local membership table is updated only once the change is in effect.
+ * Returns 0, or the Go library's negative result.
  */
 static int
 pgraft_add_node_system(int node_id, const char *address, int port)
 {
 	pgraft_go_add_peer_func add_peer_func;
+	int			rc;
 
 	if (!pgraft_go_is_loaded() ||
 		(add_peer_func = pgraft_go_get_add_peer_func()) == NULL)
@@ -1431,10 +1465,11 @@ pgraft_add_node_system(int node_id, const char *address, int port)
 		return -1;
 	}
 
-	if (add_peer_func(node_id, (char *) address, port) != 0)
+	rc = add_peer_func(node_id, (char *) address, port);
+	if (rc != 0)
 	{
 		elog(WARNING, "pgraft: failed to add node %d at %s:%d", node_id, address, port);
-		return -1;
+		return rc;
 	}
 
 	if (pgraft_core_add_node(node_id, (char *) address, port) != 0)
@@ -1447,12 +1482,14 @@ pgraft_add_node_system(int node_id, const char *address, int port)
 /*
  * Remove a node from the cluster through a raft configuration change.  As
  * with adding, the Go library waits for the change to be applied and treats
- * removing a node that is not a member as success.
+ * removing a node that is not a member as success.  Returns 0, or the Go
+ * library's negative result.
  */
 static int
 pgraft_remove_node_system(int node_id)
 {
 	pgraft_go_remove_peer_func remove_peer_func;
+	int			rc;
 
 	if (!pgraft_go_is_loaded() ||
 		(remove_peer_func = pgraft_go_get_remove_peer_func()) == NULL)
@@ -1461,10 +1498,11 @@ pgraft_remove_node_system(int node_id)
 		return -1;
 	}
 
-	if (remove_peer_func(node_id) != 0)
+	rc = remove_peer_func(node_id);
+	if (rc != 0)
 	{
 		elog(WARNING, "pgraft: failed to remove node %d", node_id);
-		return -1;
+		return rc;
 	}
 
 	if (pgraft_core_remove_node(node_id) != 0)

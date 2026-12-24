@@ -167,6 +167,11 @@ SELECT pgraft.remove_node(3);
 **Returns:** `boolean` - as for `add_node`. Removing a node that is not a
 member returns `true`.
 
+A cluster needs a voting member, so removing the only one is refused with
+an error. Add another member first. A change made while an earlier one is not committed yet
+returns `false`, with a warning that says so; run it again once the earlier
+one has finished.
+
 !!! warning "Leader Only"
     Must be called on the leader node. Like `add_node`, it waits until the change has been applied.
 
