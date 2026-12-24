@@ -123,6 +123,7 @@ running server.
 | `031_membership_restart.pl` | membership changes made after the last snapshot survive a restart of all nodes |
 | `034_membership_idle.pl` | nodes join a cluster without writes whose snapshots are older than their addition, also after a change of leader |
 | `040_token_change.pl` | the cluster token changed one node at a time, as the operations guide describes, while writes arrive |
+| `050_upgrade.pl` | a cluster with 2.0 is upgraded one node at a time while writes arrive, with a compacted log; and a single node whose raft state has no snapshot. Skipped without `PGRAFT_OLD_INSTALL` |
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.
@@ -132,6 +133,16 @@ The PostgreSQL modules come with its server development package.
 make tapcheck PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
 make tapcheck PROVE_TESTS=test/t/001_config_errors.pl PROVE_FLAGS=-v
 make tapcheck PROVE_FLAGS="--timer -j 4"
+```
+
+The upgrade from 2.0 needs that release as well.
+`test/upgrade/install-old.sh` builds it and installs it into a copy of the
+PostgreSQL installation, so that the current one stays as it is:
+
+```bash
+git worktree add /tmp/pgraft-2.0 v2.0
+PGRAFT_OLD_INSTALL=$(test/upgrade/install-old.sh /tmp/pgraft-2.0 /tmp/pg-2.0) \
+    make tapcheck PROVE_TESTS=test/t/050_upgrade.pl
 ```
 
 `EXTRA_CONF` is a file appended to every `postgresql.conf`, as for the other

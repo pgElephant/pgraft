@@ -136,6 +136,21 @@ jobs:
           WORKDIR: ${{ runner.temp }}/cluster
         run: test/cluster/run.sh
 
+      # The TAP tests upgrade a cluster that runs 2.0.  It is installed into a
+      # copy of the PostgreSQL installation.
+      - name: Check out 2.0
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: actions/checkout@v7
+        with:
+          ref: v2.0
+          path: pgraft-2.0
+
+      - name: Build and install 2.0
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          old=$(test/upgrade/install-old.sh pgraft-2.0 "$RUNNER_TEMP/postgresql-2.0")
+          echo "PGRAFT_OLD_INSTALL=$old" >> "$GITHUB_ENV"
+
       # Network partitions, crashes under load, loss of the majority, and
       # settings that raft must refuse.  They run after a failure of the tests
       # above as well, so that one failure does not hide another.
