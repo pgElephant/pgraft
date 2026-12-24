@@ -611,6 +611,7 @@ class PatroniCluster:
         self.proxy = proxy
         self.nodes = [PatroniNode(self, n) for n in (1, 2, 3)]
         self.clients = Clients(self.nodes)
+        self.ctl_config = settings.path(scope + '-ctl.yml')
 
     def others(self, *nodes):
         return [n for n in self.nodes if n not in nodes]
@@ -628,6 +629,11 @@ class PatroniCluster:
         self.proxy.heal(node.links)
 
     def bootstrap(self):
+        # patronictl starts anew each time and so has no member list yet.  It
+        # needs every address, or it waits for a store node that is down.
+        dcs = {**self.nodes[0].dcs, 'hosts': ['%s:%d' % (HOST, s.client_port) for s in self.store.nodes]}
+        write_file(self.ctl_config, json.dumps(
+            {'scope': self.scope, 'namespace': '/service/', 'etcd3': dcs}, indent=2), 0o600)
         for node in self.nodes:
             node.create()
         for node in self.nodes:
@@ -715,7 +721,7 @@ class PatroniCluster:
             check(rows(node) == expected, '%s has the same %d rows as %s' % (node.name, len(expected), primary.name))
 
     def patronictl(self, *args):
-        return run(os.path.join(self.settings.venv, 'bin', 'patronictl'), '-c', self.nodes[0].config, *args)
+        return run(os.path.join(self.settings.venv, 'bin', 'patronictl'), '-c', self.ctl_config, *args)
 
 
 def print_state(cluster):

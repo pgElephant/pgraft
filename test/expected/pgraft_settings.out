@@ -174,7 +174,7 @@ SELECT name || ': ' || vartype || ', default ' || quote_literal(boot_val)
  pgraft.client_api_password_file: string, default ''
  pgraft.client_api_request_timeout: integer, default '10000', 100 to 3600000 ms
  pgraft.client_api_trusted_ca_file: string, default ''
-(7 rows)
+(8 rows)
 
 --
 -- The history that watches read, and the database for notifications.
