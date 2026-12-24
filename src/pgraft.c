@@ -77,6 +77,9 @@ PG_MODULE_MAGIC;
 /* Emit periodic worker diagnostics roughly once a minute. */
 #define PGRAFT_WORKER_REPORT_TICKS 600
 
+/* How often a member that lacks the cluster ID asks for it */
+#define PGRAFT_CLUSTER_ID_ASK_MS 60000
+
 #if PG_VERSION_NUM < 150000
 #error "pgraft requires PostgreSQL 15 or later"
 #endif
@@ -1107,6 +1110,111 @@ pgraft_worker_nap(void)
 	ResetLatch(MyLatch);
 }
 
+/* Term in which this node, as the leader, last announced the cluster ID */
+static int64_t cluster_id_announced_term = 0;
+
+/* A member without the cluster ID has asked for it: announce it again. */
+void
+pgraft_cluster_id_requested(void)
+{
+	if (pgraft_kv_get_cluster_id() != 0)
+		cluster_id_announced_term = 0;
+}
+
+/*
+ * See to it that every member knows the cluster ID; see
+ * pgraft_kv_get_cluster_id().
+ *
+ * The leader announces the ID once in every term it leads, and makes one up
+ * if the cluster has none.  It first waits until it has applied everything
+ * committed under earlier leaders, or it could make up a second ID when the
+ * first is on its way.
+ *
+ * A member that still ran 2.0 when the ID was announced did not understand
+ * the entry.  Such a member asks for it, with an entry that has no ID.
+ *
+ * This never waits for raft.  A proposal can take seconds when the leader is
+ * lost, and the worker has to publish this node's state all along, so the
+ * outcome is looked up in a later call.
+ */
+static void
+pgraft_worker_cluster_id(void)
+{
+	static TimestampTz ask_at = 0;
+	static bool in_progress = false;
+	static int64_t proposed_term = 0;	/* 0 if the entry was a question */
+	static uint64 new_id = 0;
+	uint64		id;
+	int64_t		term;
+	char		entry[128];
+
+	if (in_progress)
+	{
+		int			result = pgraft_go_announce_poll();
+
+		if (result == PGRAFT_GO_APPEND_PENDING)
+			return;
+		in_progress = false;
+		if (result == 0 && proposed_term != 0)
+			cluster_id_announced_term = proposed_term;
+	}
+
+	id = (uint64) pgraft_kv_get_cluster_id();
+	term = pgraft_go_settled_term();
+	if (term > 0)
+	{
+		if (term == cluster_id_announced_term)
+			return;
+
+		if (id == 0)
+		{
+			/*
+			 * Keep the number for further attempts: one whose outcome is not
+			 * known may still be committed.
+			 */
+			if (new_id == 0)
+			{
+				if (!pg_strong_random(&new_id, sizeof(new_id)))
+				{
+					new_id = 0;
+					return;		/* tried again later */
+				}
+				new_id &= PG_INT64_MAX; /* it is a bigint in SQL */
+				if (new_id == 0)
+					return;
+			}
+			id = new_id;
+		}
+
+		snprintf(entry, sizeof(entry),
+				 "{\"type\": \"cluster_id\", \"cluster_id\": \"" UINT64_FORMAT "\"}",
+				 id);
+		proposed_term = term;
+		in_progress = (pgraft_go_announce_start(entry, (int) strlen(entry)) == 0);
+		return;
+	}
+
+	/* Without a leader there is nobody to ask. */
+	if (id != 0 || pgraft_core_get_leader_id() <= 0 || pgraft_core_is_leader())
+	{
+		ask_at = 0;
+		return;
+	}
+
+	/* A new member gets the ID with the log, so do not ask at once. */
+	if (ask_at == 0 || GetCurrentTimestamp() >= ask_at)
+	{
+		if (ask_at != 0)
+		{
+			strlcpy(entry, "{\"type\": \"cluster_id\"}", sizeof(entry));
+			proposed_term = 0;
+			in_progress = (pgraft_go_announce_start(entry, (int) strlen(entry)) == 0);
+		}
+		ask_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+											 PGRAFT_CLUSTER_ID_ASK_MS);
+	}
+}
+
 /*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
@@ -1273,6 +1381,7 @@ pgraft_main(Datum main_arg)
 		{
 			pgraft_update_shared_memory_from_go();
 			pgraft_stats_collect();
+			pgraft_worker_cluster_id();
 		}
 		
 		if (sleep_count % 10 == 0 && pgraft_go_is_loaded())

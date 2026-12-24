@@ -1634,8 +1634,8 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	// The member IDs, this node's included, are worked out further down,
 	// once the data directory is known: see resolveIdentity().
 
-	logInfo("initializing node '%s' (cluster: %s) at %s:%d",
-		nodeName, clusterID, address, port)
+	// clusterID is the cluster token, a secret: it must not reach the log.
+	logInfo("initializing node '%s' at %s:%d", nodeName, address, port)
 	logInfo("using etcd-style configuration: election_timeout=%dms, heartbeat_interval=%dms, snapshot_interval=%d, data_dir=%s",
 		electionTimeout, heartbeatInterval, snapshotInterval, dataDir)
 
@@ -2030,7 +2030,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	logInfo("INFO - Raft node initialized, goroutines will be started separately via pgraft_go_start()")
 
 	atomic.StoreInt32(&initialized, 1)
-	logInfo("Node %d initialized successfully with etcd-style configuration (cluster: %s)", nodeID, clusterID)
+	logInfo("Node %d initialized successfully with etcd-style configuration", nodeID)
 
 	return 0
 }
@@ -2665,6 +2665,43 @@ func pgraft_go_is_leader() (rc C.int) {
 	return 0
 }
 
+// settledTerm returns the term this node leads in once its store, which is at
+// position in the log, has applied an entry of that term, and 0 otherwise.
+// A new leader's log holds every committed entry, so from then on the store
+// reflects everything that was committed under earlier leaders.
+func settledTerm(leads bool, term, position uint64, st raft.Storage) uint64 {
+	if !leads {
+		return 0
+	}
+	if entryTerm, err := st.Term(position); err != nil || entryTerm != term {
+		return 0
+	}
+	return term
+}
+
+// pgraft_go_settled_term returns the term in which this node may announce the
+// cluster ID, or 0: see settledTerm().
+//
+//export pgraft_go_settled_term
+func pgraft_go_settled_term() (rc C.int64_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			logError("panic in pgraft_go_settled_term: %v", r)
+			rc = 0
+		}
+	}()
+
+	raftMutex.RLock()
+	defer raftMutex.RUnlock()
+
+	if atomic.LoadInt32(&running) == 0 || raftNode == nil || raftStorage == nil {
+		return 0
+	}
+	status := raftNode.Status()
+	return C.int64_t(settledTerm(status.RaftState == raft.StateLeader, status.Term,
+		storePosition(), raftStorage))
+}
+
 // appendResult receives the result of the entry last proposed through
 // pgraft_go_append_start.  Only the background worker, which proposes one
 // entry at a time, uses it.
@@ -2673,8 +2710,13 @@ var appendResult chan C.int
 // startAppend runs propose in the background and leaves its result for
 // pollAppend.
 func startAppend(propose func() error) {
+	appendResult = runProposal(propose)
+}
+
+// runProposal runs propose in the background and returns the channel on which
+// its result arrives.
+func runProposal(propose func() error) chan C.int {
 	result := make(chan C.int, 1)
-	appendResult = result
 	go func() {
 		if err := propose(); err != nil {
 			result <- proposeErrorCode(err)
@@ -2682,6 +2724,7 @@ func startAppend(propose func() error) {
 		}
 		result <- 0
 	}()
+	return result
 }
 
 // pollAppend waits for the result for at most the given time, and returns
@@ -2736,6 +2779,59 @@ func pgraft_go_append_start(data *C.char, length C.int) C.int {
 //export pgraft_go_append_poll
 func pgraft_go_append_poll(waitMs C.int) C.int {
 	return pollAppend(time.Duration(waitMs) * time.Millisecond)
+}
+
+// announceResult receives the result of the entry last proposed through
+// pgraft_go_announce_start.  Only the background worker uses it.
+var announceResult chan C.int
+
+// startAnnounce proposes data in the background and leaves the result for
+// pollAnnounce.
+func startAnnounce(node raft.Node, data []byte) {
+	announceResult = runProposal(func() error {
+		err := proposeAndWait(node, data)
+		if err != nil {
+			debugLog("announcement was not confirmed: %v", err)
+		}
+		return err
+	})
+}
+
+// pollAnnounce returns the result, or proposePending if there is none yet.
+func pollAnnounce() C.int {
+	select {
+	case rc := <-announceResult:
+		return rc
+	default:
+		return proposePending
+	}
+}
+
+// pgraft_go_announce_start proposes an entry that no session waits for.  Raft
+// can keep a proposal waiting for seconds when the leader is lost, so nothing
+// here waits, and no lock is held meanwhile.  It returns 0, and
+// pgraft_go_announce_poll then tells the outcome, or proposeNotRunning.  The
+// next entry may be started once there is an outcome.
+//
+//export pgraft_go_announce_start
+func pgraft_go_announce_start(data *C.char, length C.int) C.int {
+	node, ok := liveNode()
+	if !ok {
+		return proposeNotRunning
+	}
+
+	startAnnounce(node, C.GoBytes(unsafe.Pointer(data), length))
+	return 0
+}
+
+// pgraft_go_announce_poll returns 0 once the entry given to
+// pgraft_go_announce_start has been committed and handed to the apply queue,
+// proposePending if there is no outcome yet, and a negative code when nothing
+// more is waited for.  It does not wait.
+//
+//export pgraft_go_announce_poll
+func pgraft_go_announce_poll() C.int {
+	return pollAnnounce()
 }
 
 //export pgraft_go_get_network_status
@@ -3906,7 +4002,7 @@ func passedOn(msg raftpb.Message, self uint64) bool {
 // proposeTimedOut and proposeStopped the entry may still be committed; after
 // the other negative codes it cannot be.
 const (
-	proposePending    = 1  // pgraft_go_append_poll only: no outcome yet
+	proposePending    = 1  // only from the poll functions: no outcome yet
 	proposeNotRunning = -1 // raft is not running
 	proposeTooLarge   = -2 // payload exceeds what can be applied
 	proposeFailed     = -3 // raft refused the proposal

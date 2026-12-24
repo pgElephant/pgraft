@@ -75,6 +75,8 @@ checks:
   NULL input
 - privileges: what `PUBLIC` may call and read, that no view shows a key
   to a role without a grant, and what a grant opens
+- that an ordinary role cannot obtain the cluster token from the setting,
+  a view or a function, and that `pgraft.cluster_info` works for it
 - that every view can be selected
 - that `pgraft.write_timeout` can be set by any role
 - that the removed settings are gone and a `pgraft.*` name that is not
@@ -138,6 +140,9 @@ SUDO=sudo test/single-node.sh test/upgrade/run.sh
 the learner checks, and checks:
 
 - election, and replication of key/value writes
+- the cluster ID: the same on every node, over a failover, a snapshot, a
+  rejoin and a disaster recovery, and that the cluster token is in no
+  server log
 - the counters in `pgraft.stats` across writes, a failover and a
   snapshot, and the peers in `pgraft.peer_stats`
 - range reads of a prefix on the leader and on a follower, also while the

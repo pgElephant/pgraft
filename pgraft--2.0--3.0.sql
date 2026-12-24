@@ -735,3 +735,25 @@ GRANT EXECUTE ON FUNCTION pgraft.get_queue_status() TO PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_get(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_exists(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.kv_list_keys() FROM PUBLIC;
+
+-- The ID of the cluster: a random number the cluster gave itself, the same on
+-- every member.  NULL until the first leader has announced it.
+CREATE OR REPLACE FUNCTION pgraft.get_cluster_id()
+RETURNS bigint
+LANGUAGE C
+AS 'pgraft', 'pgraft_get_cluster_id';
+
+REVOKE ALL ON FUNCTION pgraft.get_cluster_id() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.get_cluster_id() TO PUBLIC;
+
+-- "clusterID" was pgraft.initial_cluster_token, the secret with which the
+-- members authenticate each other.
+CREATE OR REPLACE VIEW pgraft.cluster_info AS
+SELECT
+    pgraft.get_cluster_id()::text AS "clusterID",
+    cs.num_nodes::text AS "memberCount",
+    NULLIF(cs.leader_id, 0)::text AS "leader",
+    cs.current_term::text AS "raftTerm",
+    NULL::text AS "raftIndex",
+    pgraft.get_applied_index()::text AS "raftAppliedIndex"
+FROM pgraft.get_cluster_status() cs;

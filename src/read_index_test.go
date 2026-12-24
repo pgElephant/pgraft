@@ -329,6 +329,33 @@ func TestReadMessagesWithheld(t *testing.T) {
 	}
 }
 
+// A node announces the cluster ID only as the leader, and only once its store
+// has applied an entry of its own term.
+func TestSettledTerm(t *testing.T) {
+	st := raft.NewMemoryStorage()
+	if err := st.Append([]raftpb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 3}}); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		leads    bool
+		position uint64
+		want     uint64
+	}{
+		{"follower", false, 2, 0},
+		{"store behind", true, 1, 0},
+		{"nothing applied", true, 0, 0},
+		{"store ahead of the log", true, 5, 0},
+		{"settled", true, 2, 3},
+	}
+	for _, c := range cases {
+		if got := settledTerm(c.leads, 3, c.position, st); got != c.want {
+			t.Errorf("%s: got term %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
 // readCluster is a raft cluster inside the test: voters 1, 2 and 3 and
 // learner 4, each with a readIndexer, joined by a network that can be cut.
 type readCluster struct {

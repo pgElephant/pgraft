@@ -54,12 +54,15 @@ static pgraft_go_is_initialized_func pgraft_go_is_initialized_ptr = NULL;
 static pgraft_go_is_leader_func pgraft_go_is_leader_ptr = NULL;
 static pgraft_go_append_start_func pgraft_go_append_start_ptr = NULL;
 static pgraft_go_append_poll_func pgraft_go_append_poll_ptr = NULL;
+static pgraft_go_announce_start_func pgraft_go_announce_start_ptr = NULL;
+static pgraft_go_announce_poll_func pgraft_go_announce_poll_ptr = NULL;
 static pgraft_go_get_nodes_func pgraft_go_get_nodes_ptr = NULL;
 static pgraft_go_version_func pgraft_go_version_ptr = NULL;
 static pgraft_go_start_network_server_func pgraft_go_start_network_server_ptr = NULL;
 static pgraft_go_trigger_heartbeat_func pgraft_go_trigger_heartbeat_ptr = NULL;
 static pgraft_go_free_string_func pgraft_go_free_string_ptr = NULL;
 static pgraft_go_update_cluster_state_func pgraft_go_update_cluster_state_ptr = NULL;
+static pgraft_go_settled_term_func pgraft_go_settled_term_ptr = NULL;
 
 /* Resolved lazily on first tick; cleared by pgraft_go_reset_symbols(). */
 typedef int (*pgraft_go_tick_func) (void);
@@ -112,12 +115,15 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_is_leader_ptr = NULL;
 	pgraft_go_append_start_ptr = NULL;
 	pgraft_go_append_poll_ptr = NULL;
+	pgraft_go_announce_start_ptr = NULL;
+	pgraft_go_announce_poll_ptr = NULL;
 	pgraft_go_get_nodes_ptr = NULL;
 	pgraft_go_version_ptr = NULL;
 	pgraft_go_start_network_server_ptr = NULL;
 	pgraft_go_trigger_heartbeat_ptr = NULL;
 	pgraft_go_free_string_ptr = NULL;
 	pgraft_go_update_cluster_state_ptr = NULL;
+	pgraft_go_settled_term_ptr = NULL;
 	pgraft_go_tick_ptr = NULL;
 	pgraft_go_get_stats_ptr = NULL;
 	pgraft_go_apply_settings_ptr = NULL;
@@ -417,9 +423,9 @@ pgraft_go_init_with_config(pgraft_go_config_t *config)
 	}
 	
 	elog(INFO, "pgraft: initializing with configuration");
-	elog(INFO, "pgraft: node_id=%d, cluster_id=%s, address=%s:%d",
+	/* config->cluster_id is the cluster token, a secret: do not log it. */
+	elog(INFO, "pgraft: node_id=%d, address=%s:%d",
 		 config->node_id,
-		 config->cluster_id ? config->cluster_id : "(null)",
 		 config->address ? config->address : "(null)",
 		 config->port);
 	elog(DEBUG1, "pgraft: data_dir=%s, election_timeout=%dms, heartbeat_interval=%dms",
@@ -722,6 +728,14 @@ pgraft_go_load_symbols(void)
 	dlerror(); /* Clear error */
 	pgraft_go_update_cluster_state_ptr = (pgraft_go_update_cluster_state_func) dlsym(go_lib_handle, "pgraft_go_update_cluster_state");
 	
+	dlerror(); /* Clear error */
+	pgraft_go_settled_term_ptr = (pgraft_go_settled_term_func) dlsym(go_lib_handle, "pgraft_go_settled_term");
+	pgraft_go_announce_start_ptr = (pgraft_go_announce_start_func) dlsym(go_lib_handle, "pgraft_go_announce_start");
+	pgraft_go_announce_poll_ptr = (pgraft_go_announce_poll_func) dlsym(go_lib_handle, "pgraft_go_announce_poll");
+	if (pgraft_go_settled_term_ptr == NULL || pgraft_go_announce_start_ptr == NULL ||
+		pgraft_go_announce_poll_ptr == NULL)
+		elog(WARNING, "pgraft: announcement functions not found in library");
+	
    	elog(LOG, "pgraft: all go library symbols loaded successfully");
 	return 0;
 }
@@ -1008,6 +1022,33 @@ int
 pgraft_go_append_poll(int wait_ms)
 {
 	return pgraft_go_append_poll_ptr(wait_ms);
+}
+
+/* The term in which this node may announce the cluster ID, or 0. */
+int64_t
+pgraft_go_settled_term(void)
+{
+	if (pgraft_go_settled_term_ptr == NULL)
+		return 0;
+
+	return pgraft_go_settled_term_ptr();
+}
+
+/* Propose an entry without waiting for it.  Returns 0 if it was started. */
+int
+pgraft_go_announce_start(char *data, int length)
+{
+	if (pgraft_go_announce_start_ptr == NULL || pgraft_go_announce_poll_ptr == NULL)
+		return -1;
+
+	return pgraft_go_announce_start_ptr(data, length);
+}
+
+/* Only for use after pgraft_go_announce_start() has returned 0. */
+int
+pgraft_go_announce_poll(void)
+{
+	return pgraft_go_announce_poll_ptr();
 }
 
 void

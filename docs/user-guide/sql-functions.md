@@ -34,6 +34,7 @@ Open to every role:
 - `pgraft.get_term()`
 - `pgraft.get_worker_state()`
 - `pgraft.get_version()`
+- `pgraft.get_cluster_id()`
 - `pgraft.member_id(text)`
 - `pgraft.get_queue_status()`
 - `pgraft.get_command_status()`
@@ -433,6 +434,26 @@ SELECT pgraft.get_worker_state();
 ```
 
 **Returns:** `text` - `INITIALIZING`, `RUNNING`, `STOPPING` or `STOPPED`
+
+---
+
+### `pgraft.get_cluster_id()`
+Get the ID of the cluster this node belongs to.
+
+```sql
+SELECT pgraft.get_cluster_id();
+```
+
+**Returns:** `bigint` - a positive number, the same on every member
+
+The ID is a random number that the first leader gives the cluster. It
+stays the same when members come and go, when the cluster token changes
+and after a recovery with `pgraft.force_new_cluster`, and it says nothing
+about the token. It is `NULL` until the first leader has been elected.
+
+A cluster upgraded from 2.0 gets its ID from the first leader that runs
+3.0. A node that still ran 2.0 at that moment asks for the ID after its
+own upgrade and returns `NULL` until then, for a minute or two.
 
 ---
 
@@ -1548,6 +1569,9 @@ against etcd needs little or no translation.
 | `pgraft.endpoint_status` | `etcdctl endpoint status` |
 | `pgraft.endpoint_health` | `etcdctl endpoint health` |
 | `pgraft.cluster_info` | cluster identity, member count and current leader |
+
+`"clusterID"` in `pgraft.cluster_info` is the value of
+`pgraft.get_cluster_id()`.
 
 In `pgraft.endpoint_status` and `pgraft.cluster_info`, `"raftIndex"` is
 NULL: pgraft does not expose the last entry in the Raft log to SQL. Use

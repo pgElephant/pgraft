@@ -15,6 +15,8 @@ import subprocess
 import time
 import sys
 import argparse
+import os
+import secrets
 
 class PgraftCluster:
     def __init__(self):
@@ -72,6 +74,10 @@ class PgraftCluster:
         # Build initial_cluster string
         initial_cluster = ",".join([f"{node['name']}=http://pgraft-{node['name']}:{node['raft_port']}" for node in nodes])
         
+        # The members authenticate each other with the token, and the raft
+        # ports are published on the host, so every cluster gets its own.
+        cluster_token = secrets.token_hex(32)
+
         # Generate pgraft configuration files for each node
         self.log("Generating pgraft configuration files...")
         # Calculate replication settings based on cluster size
@@ -93,10 +99,13 @@ pgraft.data_dir = '/var/lib/pgraft'
 pgraft.listen_peer_urls = 'http://0.0.0.0:{node['raft_port']}'
 pgraft.initial_cluster = '{initial_cluster}'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'pgraft-cluster'
+pgraft.initial_cluster_token = '{cluster_token}'
 """
             config_file = f"postgresql.conf.{node['name']}"
-            with open(config_file, 'w') as f:
+            # The file holds the token: nobody else may read it.
+            fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'w') as f:
                 f.write(config_content.strip() + '\n')
             self.log(f"  ✓ Created {config_file}")
         
@@ -122,7 +131,7 @@ docker run -d \
         self.log("Configuring PRIMARY with pgraft...")
         config_file = f"postgresql.conf.{primary['name']}"
         self.run_cmd(f"docker cp {config_file} pgraft-{primary['name']}:/tmp/pgraft.conf", check=False)
-        self.run_cmd(f"docker exec pgraft-{primary['name']} sh -c \"cat /tmp/pgraft.conf >> /var/lib/postgresql/data/postgresql.conf\"", check=False)
+        self.run_cmd(f"docker exec pgraft-{primary['name']} sh -c \"cat /tmp/pgraft.conf >> /var/lib/postgresql/data/postgresql.conf && rm -f /tmp/pgraft.conf\"", check=False)
         
         # Restart primary to apply settings
         self.run_cmd(f"docker restart pgraft-{primary['name']}")
@@ -179,6 +188,7 @@ sed -i '/^pgraft\\./d' /var/lib/postgresql/data/postgresql.conf
 sed -i '/^shared_preload_libraries.*pgraft/d' /var/lib/postgresql/data/postgresql.conf
 # Append replica-specific pgraft config
 cat /tmp/pgraft_replica.conf >> /var/lib/postgresql/data/postgresql.conf
+rm -f /tmp/pgraft_replica.conf
 "
             """, check=False)
             

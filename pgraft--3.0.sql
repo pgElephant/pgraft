@@ -136,6 +136,13 @@ RETURNS text
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_version';
 
+-- The ID of the cluster: a random number the cluster gave itself, the same on
+-- every member.  NULL until the first leader has announced it.
+CREATE OR REPLACE FUNCTION pgraft.get_cluster_id()
+RETURNS bigint
+LANGUAGE C
+AS 'pgraft', 'pgraft_get_cluster_id';
+
 -- Get current leader ID
 CREATE OR REPLACE FUNCTION pgraft.get_leader()
 RETURNS bigint
@@ -839,7 +846,7 @@ SELECT
 -- View that provides etcd-style cluster information
 CREATE OR REPLACE VIEW pgraft.cluster_info AS
 SELECT
-    current_setting('pgraft.initial_cluster_token', true) AS "clusterID",
+    pgraft.get_cluster_id()::text AS "clusterID",
     cs.num_nodes::text AS "memberCount",
     NULLIF(cs.leader_id, 0)::text AS "leader",
     cs.current_term::text AS "raftTerm",
@@ -903,6 +910,7 @@ REVOKE ALL ON FUNCTION pgraft.get_nodes_from_raft() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.is_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_worker_state() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_version() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.get_cluster_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.member_id(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_term() FROM PUBLIC;
@@ -938,6 +946,7 @@ GRANT EXECUTE ON FUNCTION pgraft.get_nodes_from_raft() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.is_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_worker_state() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_version() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.get_cluster_id() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.member_id(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_term() TO PUBLIC;

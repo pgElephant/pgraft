@@ -60,6 +60,7 @@ PG_FUNCTION_INFO_V1(pgraft_get_queue_status);
 PG_FUNCTION_INFO_V1(pgraft_get_command_status_sql);
 PG_FUNCTION_INFO_V1(pgraft_get_apply_queue_stats);
 PG_FUNCTION_INFO_V1(pgraft_get_version);
+PG_FUNCTION_INFO_V1(pgraft_get_cluster_id);
 
 /* New function to get nodes from Go Raft layer (works on replicas) */
 PG_FUNCTION_INFO_V1(pgraft_get_nodes_from_raft);
@@ -76,7 +77,6 @@ pgraft_init_from_gucs(void)
 	pgraft_cluster_member_t *cluster_members = NULL;
 	pgraft_go_cluster_member_t *go_members = NULL;
 	int			cluster_member_count = 0;
-	char	   *cluster_id;
 	int			result;
 	int			i;
 	
@@ -182,13 +182,8 @@ pgraft_init_from_gucs(void)
 	config.peer_key_file = pgraft_guc_peer_key_file;
 	config.peer_client_cert_auth = pgraft_guc_peer_client_cert_auth ? 1 : 0;
 	
-	/* Use etcd-compatible GUC variables */
-	cluster_id = pgraft_guc_initial_cluster_token;
-	if (!cluster_id || strlen(cluster_id) == 0) {
-		elog(ERROR, "pgraft: pgraft_guc_initial_cluster_token must be set");
-		return -1;
-	}
-	config.cluster_id = cluster_id;
+	/* Checked by pgraft_validate_configuration() below. */
+	config.cluster_id = pgraft_guc_initial_cluster_token;
 	
 	/* There is no fallback directory: raft state is never put in /tmp. */
 	(void) pgraft_check_data_dir(ERROR);
@@ -933,6 +928,20 @@ pgraft_get_worker_state(PG_FUNCTION_ARGS)
 }
 
 
+
+/*
+ * The cluster ID, or NULL while this node does not know it
+ */
+Datum
+pgraft_get_cluster_id(PG_FUNCTION_ARGS)
+{
+	int64_t		cluster_id = pgraft_kv_get_cluster_id();
+
+	if (cluster_id == 0)
+		PG_RETURN_NULL();
+
+	PG_RETURN_INT64(cluster_id);
+}
 
 /*
  * Get pgraft version

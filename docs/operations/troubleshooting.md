@@ -97,6 +97,13 @@ SELECT * FROM pgraft.get_cluster_status();
 
 ### Solution
 
+#### 0. Check That Raft Runs
+
+Raft does not start with a setting that is wrong, while PostgreSQL itself
+runs. The server log then has an `ERROR` that names the setting, for
+example `pgraft: initial_cluster_token must be set`. The token has no
+default, and `etcd-cluster`, the default up to 2.0, is refused as well.
+
 #### 1. Wait for Election
 
 ```bash
@@ -121,7 +128,7 @@ telnet 127.0.0.1 7002
 -- On each node, check configuration
 SHOW pgraft.name;                  -- Must be unique and appear in initial_cluster
 SHOW pgraft.initial_cluster;       -- Must list the same members on all nodes
-SHOW pgraft.initial_cluster_token; -- Must be the same on all nodes
+SHOW pgraft.initial_cluster_token; -- As a superuser; must be the same on all nodes
 SHOW pgraft.listen_peer_urls;      -- This node's raft address (not the PostgreSQL port)
 ```
 
@@ -216,7 +223,7 @@ psql -c "SELECT pgraft.get_worker_state();"
 
 ```sql
 -- On the new node
-SHOW pgraft.initial_cluster_token; -- Must match the existing cluster
+SHOW pgraft.initial_cluster_token; -- As a superuser; must match the existing cluster
 SHOW pgraft.initial_cluster_state; -- Must be 'existing'
 SHOW pgraft.initial_cluster;       -- Position of this node gives the ID used in pgraft.add_node()
 SHOW pgraft.listen_peer_urls;      -- Host and port must match those used in pgraft.add_node()

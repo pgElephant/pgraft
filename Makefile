@@ -10,7 +10,7 @@ PGFILEDESC = "pgraft - PostgreSQL extension with etcd-io/raft integration"
 
 # Regression tests, run with "make installcheck" against a server that has
 # pgraft in shared_preload_libraries.  test/README.md has the details.
-REGRESS = pgraft_objects pgraft_nulls pgraft_privileges pgraft_stats \
+REGRESS = pgraft_objects pgraft_nulls pgraft_privileges pgraft_token pgraft_stats \
 	pgraft_kv pgraft_kv_edge pgraft_txn pgraft_watch pgraft_lease pgraft_limits \
 	pgraft_status pgraft_membership \
 	pgraft_views pgraft_settings pgraft_guc

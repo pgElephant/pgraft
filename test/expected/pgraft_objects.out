@@ -25,6 +25,7 @@ SELECT object
  function pgraft.add_node(integer,text,integer)
  function pgraft.get_applied_index()
  function pgraft.get_apply_queue_stats()
+ function pgraft.get_cluster_id()
  function pgraft.get_cluster_status()
  function pgraft.get_command_status()
  function pgraft.get_leader()
@@ -95,7 +96,7 @@ SELECT object
  view pgraft.peer_stats
  view pgraft.stats
  view pgraft.worker_status
-(74 rows)
+(75 rows)
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside

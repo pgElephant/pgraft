@@ -47,7 +47,7 @@ pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://192.168.1.11:7001,node2=http://192.168.1.12:7001,node3=http://192.168.1.13:7001'
 pgraft.listen_peer_urls = 'http://192.168.1.11:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'my-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/var/lib/pgraft'
 ```
 then restart PostgreSQL and run `CREATE EXTENSION pgraft;`.

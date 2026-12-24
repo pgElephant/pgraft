@@ -81,8 +81,8 @@ typedef struct pgraft_go_config {
 #define PGRAFT_GO_TIMED_OUT		(-4)	/* proposed, but not applied in time */
 
 /*
- * Results of pgraft_go_append_start and pgraft_go_append_poll that need
- * special treatment.  After the last two the entry may still be committed.
+ * Results of pgraft_go_append_start and pgraft_go_append_poll, and of the
+ * same functions for announcements, that need special treatment.  After the last two the entry may still be committed.
  */
 #define PGRAFT_GO_APPEND_PENDING	1		/* no outcome yet, poll again */
 #define PGRAFT_GO_APPEND_TIMED_OUT	(-4)
@@ -106,6 +106,8 @@ typedef int (*pgraft_go_is_initialized_func) (void);
 typedef int (*pgraft_go_is_leader_func) (void);
 typedef int (*pgraft_go_append_start_func) (char *data, int length);
 typedef int (*pgraft_go_append_poll_func) (int wait_ms);
+typedef int (*pgraft_go_announce_start_func) (char *data, int length);
+typedef int (*pgraft_go_announce_poll_func) (void);
 typedef char *(*pgraft_go_get_network_status_func) (void);
 typedef void (*pgraft_go_free_string_func) (char *str);
 typedef int (*pgraft_go_update_cluster_state_func) (int64_t leaderID, int64_t currentTerm, const char *state);
@@ -115,6 +117,7 @@ typedef char *(*pgraft_go_get_nodes_func) (void);
 typedef int64_t (*pgraft_go_get_node_id_func) (void);
 typedef char *(*pgraft_go_version_func) (void);
 typedef void (*pgraft_go_cleanup_func) (void);
+typedef int64_t (*pgraft_go_settled_term_func) (void);
 
 
 /* C wrappers for Go functions */
@@ -134,6 +137,9 @@ extern int pgraft_go_is_initialized(void);
 extern int pgraft_go_is_leader(void);
 extern int pgraft_go_append_start(char *data, int length);
 extern int pgraft_go_append_poll(int wait_ms);
+extern int pgraft_go_announce_start(char *data, int length);
+extern int pgraft_go_announce_poll(void);
+extern int64_t pgraft_go_settled_term(void);
 extern char *pgraft_go_get_network_status(void);
 extern void pgraft_go_free_string(char *str);
 extern int pgraft_go_update_cluster_state(int64_t leaderID, int64_t currentTerm, const char *state);

@@ -101,3 +101,38 @@ func TestProposalAtShutdownIsUnknown(t *testing.T) {
 		t.Errorf("got %d (%v), want %d", got, err, proposeStopped)
 	}
 }
+
+// Raft keeps a proposal waiting when the leader is lost.  An announcement must
+// not make the worker wait with it, nor take the result of a write.
+func TestAnnounceDoesNotWait(t *testing.T) {
+	savedCtx, savedCancel, savedStop := raftCtx, raftCancel, stopChan
+	defer func() { raftCtx, raftCancel, stopChan = savedCtx, savedCancel, savedStop }()
+	raftCtx, raftCancel = context.WithCancel(context.Background())
+	stopChan = make(chan struct{})
+
+	begin := time.Now()
+	startAnnounce(proposeStub{}, []byte("announcement"))
+	startAppend(func() error { return nil })
+	if got := int(pollAnnounce()); got != proposePending {
+		t.Errorf("got %d while raft holds the proposal, want %d", got, proposePending)
+	}
+	if took := time.Since(begin); took > time.Second {
+		t.Errorf("the worker waited %v", took)
+	}
+	if got := int(pollAppend(10 * time.Second)); got != 0 {
+		t.Errorf("the write got %d, want 0", got)
+	}
+
+	raftCancel()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := int(pollAnnounce()); got != proposePending {
+			if got != proposeStopped {
+				t.Errorf("got %d after the shutdown, want %d", got, proposeStopped)
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Error("no result after the shutdown")
+}

@@ -132,7 +132,7 @@ pgraft.name = 'node1'
 # Cluster membership — identical on all nodes
 pgraft.initial_cluster = 'node1=http://10.0.1.11:7001,node2=http://10.0.1.12:7001,node3=http://10.0.1.13:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'pgraft-cluster-1'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 
 # Local Raft transport endpoint: this node's own address.  The peer port
 # carries raft traffic; keep it on a trusted network (see Security below).
@@ -149,6 +149,8 @@ pgraft.heartbeat_interval = 100    # milliseconds
 > [!IMPORTANT]
 > - `pgraft.name` must be unique and match a member name in `pgraft.initial_cluster`.
 > - `pgraft.initial_cluster` and `pgraft.initial_cluster_token` must be **identical** on all nodes.
+> - `pgraft.initial_cluster_token` is a secret and has no default. Generate it
+>   once with `openssl rand -hex 32`; raft does not start without one.
 > - Node IDs are taken from the member names, so the order of `initial_cluster` does not matter; `name:id=URL` gives a member an explicit ID.
 > - `shared_preload_libraries = 'pgraft'` is mandatory: raft runs only in the
 >   background worker, and pgraft refuses to load any other way. Changing it
@@ -211,6 +213,14 @@ are no longer executable by `PUBLIC`. Grant them explicitly to the roles that
 need them.
 
 The [changelog](CHANGELOG.md) lists every change in 2.0.
+
+### Upgrading from 2.0
+
+A cluster that uses the default `pgraft.initial_cluster_token`,
+`etcd-cluster`, has to change it first: raft does not start with it in 3.0.
+Each node also needs `pgraft.data_dir` outside the PostgreSQL data directory.
+The [best-practices guide](docs/operations/best-practices.md#upgrading) has the
+procedure for both.
 
 ---
 

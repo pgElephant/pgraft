@@ -29,7 +29,8 @@ The package depends on the matching PostgreSQL server package. It creates
 directory or to another absolute path outside the PostgreSQL data
 directory; use a directory of its own for each instance on the host.
 Then add `pgraft` to `shared_preload_libraries`,
-configure the cluster, restart PostgreSQL and run `CREATE EXTENSION pgraft`;
+configure the cluster, with a `pgraft.initial_cluster_token` of your own,
+restart PostgreSQL and run `CREATE EXTENSION pgraft`;
 see the [installation guide](../docs/getting-started/installation.md).
 
 ## How the packages are built

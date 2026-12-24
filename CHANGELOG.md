@@ -233,6 +233,27 @@ maintained on the `V2_STABLE` branch.
   is discarded with a warning in the server log. It used to be accepted
   silently (#84).
 
+- `"clusterID"` in `pgraft.cluster_info` is an ID of the cluster's own, a
+  random number that the first leader gives it and that every member
+  reports. It was the value of `pgraft.initial_cluster_token`. The new
+  function `pgraft.get_cluster_id()` returns it as a `bigint`.
+- `pgraft.initial_cluster_token` can be read only by superusers and roles
+  with the privileges of `pg_read_all_settings`, and pgraft no longer
+  writes it to the server log. The token is what the members authenticate
+  each other with, and any role could read it, so set a new one; the
+  operations guide describes how. `pgraft.cluster_info` fails for
+  ordinary roles until `ALTER EXTENSION pgraft UPDATE` has been run.
+- `pgraft.initial_cluster_token` has no default and must be set. Raft does
+  not start without a token, nor with `etcd-cluster`, the default up to
+  2.0, which everyone knows; the server log says why, and PostgreSQL
+  itself runs. The notes on 2.0 below say that the token is required
+  there, but 2.0 refuses only an empty one, and a cluster that does not
+  set it runs with the default. Such a cluster is open to anyone who can
+  reach a peer port, and has to change its token before the upgrade to
+  3.0; the operations guide has the procedure, which goes node by node.
+- `scripts/pgraft_cluster.py` gives each cluster it creates a random
+  token, and writes the files that hold it readable by their owner only.
+
 ### Removed
 
 - The settings that were accepted but never acted on. A server whose

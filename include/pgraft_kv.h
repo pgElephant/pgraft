@@ -242,6 +242,12 @@ typedef struct pgraft_kv_store
 	pg_atomic_uint64 log_position;
 
 	/*
+	 * The cluster ID, or 0 while it is not known; see
+	 * pgraft_kv_get_cluster_id().  Written under lock.
+	 */
+	pg_atomic_uint64 cluster_id;
+
+	/*
 	 * changes counts modifications of the store, saved_changes is its value
 	 * in the copy on disk; the store needs saving when they differ.
 	 */
@@ -766,6 +772,20 @@ void		pgraft_kv_advance_log_position(int64_t log_index);
  * applied.  Returns PGRAFT_KV_OK.
  */
 int			pgraft_kv_advance_applied_index(int64_t log_index);
+
+/*
+ * The cluster ID: a positive number, the same on every member, which stays
+ * the same when members or the cluster token change.  Returns 0 while this
+ * node does not know it.
+ *
+ * It is a random number.  It must not be computed from the cluster token,
+ * which it would let anybody who reads the ID guess offline.  The leader
+ * makes it up when the cluster has none and passes it on as a raft entry,
+ * and it is part of kv_store.dat and of snapshots.  Every node takes the ID
+ * of the last such entry, at log_index, so all of them end up with the same.
+ */
+int64_t		pgraft_kv_get_cluster_id(void);
+int			pgraft_kv_set_cluster_id(int64_t cluster_id, int64_t log_index);
 
 /*
  * Raft snapshots of the store.  The image has the same layout as

@@ -215,11 +215,11 @@ pgraft_register_guc_variables(void)
 
 	DefineCustomStringVariable("pgraft.initial_cluster_token",
 							   "Initial cluster token (same as etcd initial-cluster-token)",
-							   "Token to prevent accidental cross-cluster communication",
+							   "Shared secret with which the members authenticate each other; it must be set",
 							   &pgraft_guc_initial_cluster_token,
-							   "etcd-cluster",
+							   "",
 							   PGC_POSTMASTER,
-							   0,
+							   GUC_SUPERUSER_ONLY,
 							   NULL,
 							   NULL,
 							   NULL);
@@ -714,10 +714,20 @@ void
 pgraft_validate_configuration(void)
 {
 	/* Validate core cluster configuration */
-	if (!pgraft_guc_initial_cluster_token || strlen(pgraft_guc_initial_cluster_token) == 0)
-	{
-		elog(ERROR, "pgraft: initial_cluster_token must be set");
-	}
+	/*
+	 * The token is what the members authenticate each other with, and the
+	 * former default is known to everyone.
+	 */
+	if (!pgraft_guc_initial_cluster_token || pgraft_guc_initial_cluster_token[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: initial_cluster_token must be set"),
+				 errhint("Set pgraft.initial_cluster_token to a random value, such as the output of \"openssl rand -hex 32\", that is the same on every node.")));
+	if (strcmp(pgraft_guc_initial_cluster_token, PGRAFT_FORMER_DEFAULT_TOKEN) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: initial_cluster_token must not be the former default value"),
+				 errhint("Set pgraft.initial_cluster_token to a random value, such as the output of \"openssl rand -hex 32\", that is the same on every node.")));
 
 	if (!pgraft_guc_listen_peer_urls || strlen(pgraft_guc_listen_peer_urls) == 0)
 	{
@@ -856,9 +866,9 @@ pgraft_validate_configuration(void)
 	}
 
 	elog(INFO, "pgraft: configuration validation completed successfully");
-	elog(DEBUG1, "pgraft: name='%s', initial_cluster_token='%s', listen_peer_urls='%s'", 
+	/* The cluster token is a secret and is never logged. */
+	elog(DEBUG1, "pgraft: name='%s', listen_peer_urls='%s'",
 		 pgraft_guc_name ? pgraft_guc_name : "(null)",
-		 pgraft_guc_initial_cluster_token ? pgraft_guc_initial_cluster_token : "(null)",
 		 pgraft_guc_listen_peer_urls ? pgraft_guc_listen_peer_urls : "(null)");
 }
 

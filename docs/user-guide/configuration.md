@@ -41,7 +41,7 @@ These parameters are used by pgraft and, except for
 | `pgraft.name` | string | `default` | postmaster |
 | `pgraft.initial_cluster` | string | `default=http://localhost:2380` | postmaster |
 | `pgraft.initial_cluster_state` | string | `new` | postmaster |
-| `pgraft.initial_cluster_token` | string | `etcd-cluster` | postmaster |
+| `pgraft.initial_cluster_token` | string | none; must be set | postmaster |
 | `pgraft.listen_peer_urls` | string | `http://localhost:2380` | postmaster |
 | `pgraft.data_dir` | string | none; must be set | postmaster |
 | `pgraft.force_new_cluster` | boolean | `off` | postmaster |
@@ -86,6 +86,17 @@ These parameters are used by pgraft and, except for
     token cannot exchange raft messages with the cluster. The token does
     not encrypt traffic; for that, see
     [TLS for the Peer Transport](#tls-for-the-peer-transport).
+    Set a long random value, for example the output of
+    `openssl rand -hex 32`; a short token can be guessed. There is no
+    default, and raft does not start until a token is set. It does not
+    start with `etcd-cluster` either, which was the default up to 2.0 and
+    is known to everyone; see
+    [Upgrading](../operations/best-practices.md#upgrading).
+    Only superusers and roles with the privileges of
+    `pg_read_all_settings`, which `pg_monitor` has, can read the setting.
+    Do not give it on the server's command line, where every user of the
+    machine can see it. To replace it, see
+    [Changing the Cluster Token](cluster-operations.md#changing-the-cluster-token).
 
 `pgraft.listen_peer_urls`
 :   The URL whose host and port the raft peer listener binds to, for
@@ -611,6 +622,8 @@ fails to start, with a message in the server log, if:
   PostgreSQL data directory;
 - `pgraft.initial_cluster_token`, `pgraft.listen_peer_urls` or
   `pgraft.initial_cluster` is empty;
+- `pgraft.initial_cluster_token` is `etcd-cluster`, the default of
+  earlier releases;
 - a member of `pgraft.initial_cluster` is not of the form `name=URL` or
   `name:id=URL`, has an empty name, has an ID outside 1 to 2147483647,
   or has a URL that does not start with `http://` or `https://`;
@@ -660,7 +673,7 @@ pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,node2=http://10.0.0.2:7001,node3=http://10.0.0.3:7001'
 pgraft.listen_peer_urls = 'http://10.0.0.1:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'my-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/var/lib/pgraft'
 
 # Optional; these are the defaults

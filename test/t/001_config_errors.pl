@@ -120,8 +120,25 @@ close $other_program;
 
 refused(
 	'no cluster token',
-	qr/ERROR:.*initial_cluster_token/,
+	qr/ERROR:.*initial_cluster_token must be set(?s:.*)HINT:.*pgraft\.initial_cluster_token.*openssl rand/,
 	'pgraft.initial_cluster_token' => '');
+
+# The default token up to 2.0.  The message must not repeat a token.
+my $log_start = $cluster->log_position(1);
+refused(
+	'the former default token',
+	qr/ERROR:.*initial_cluster_token must not be the former default(?s:.*)HINT:.*pgraft\.initial_cluster_token.*openssl rand/,
+	'pgraft.initial_cluster_token' => 'etcd-cluster');
+ok(!$cluster->logged(1, qr/etcd-cluster/, $log_start),
+	'the log does not show the token');
+
+# Not set at all.
+my $without_token = $good_conf;
+ok($without_token =~ s/^\s*pgraft\.initial_cluster_token\b.*\n//mg,
+	'the token is taken out of the configuration');
+unlink $conf;
+append_to_file($conf, $without_token);
+refused('a token that is not set', qr/ERROR:.*initial_cluster_token must be set/);
 
 # Timing.  The tick interval is 100 ms.
 refused(

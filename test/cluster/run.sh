@@ -6,6 +6,11 @@
 # exercised through SQL only.
 #
 #   1. election          exactly one leader, and every node agrees on it
+#      cluster ID        every node reports the same one, and still does
+#                        after the failover, the snapshot, the rejoin and
+#                        the disaster recovery below; a cluster with the
+#                        same token has another one; and the token is in no
+#                        server log
 #   2. replication       kv_put on the leader is readable on every node
 #      statistics        the counters in pgraft.stats move with the writes,
 #                        the failover and the snapshot below, and the leader
@@ -307,6 +312,21 @@ trap cleanup EXIT
 leader_of()  { q "$1" "SELECT pgraft.get_leader()"; }
 is_leader()  { [ "$(q "$1" "SELECT pgraft.is_leader()")" = "t" ]; }
 
+cluster_id() { q "$1" 'SELECT "clusterID" FROM pgraft.cluster_info'; }
+# shellcheck disable=SC2329  # called through wait_for
+has_cluster_id() { [ -n "$(cluster_id "$1")" ]; }
+# shellcheck disable=SC2329  # called through wait_for
+cluster_id_is() { [ "$(cluster_id "$1")" = "$2" ]; }
+# same_cluster_id WHEN: every node reports the ID the cluster started with.
+same_cluster_id() {
+    local n
+    for n in 1 2 3; do
+        wait_for 30 "the cluster ID on node$n" cluster_id_is "$n" "$cluster_id0" \
+            && pass "node$n reports the same cluster ID $1" \
+            || fail "node$n reports cluster ID '$(cluster_id "$n")' $1, was '$cluster_id0'"
+    done
+}
+
 # agreed_leader NODES...: print the leader id if every node reports the
 # same one, and it is one of NODES; fail otherwise.
 agreed_leader() {
@@ -496,6 +516,10 @@ for n in 1 2 3; do
 done
 [ "$n_leaders" = 1 ] && pass "exactly one node reports is_leader()" \
                      || fail "$n_leaders nodes report is_leader()"
+wait_for 30 "the cluster ID" has_cluster_id "$leader" \
+    && pass "the cluster has an ID" || fail "the cluster has no ID"
+cluster_id0=$(cluster_id "$leader")
+same_cluster_id "after the first election"
 
 # ---------------------------------------------------------------------------
 log "2. replication"
@@ -780,6 +804,7 @@ wait_for 60 "node$old to catch up" kv_is "$old" after_failover yes \
     && pass "node$old caught up after restarting" || fail "node$old did not catch up"
 leader=$(wait_leader 30 1 2 3) && pass "all three agree on node$leader again" \
     || fail "nodes disagree on the leader after the restart"
+same_cluster_id "after the failover"
 
 # ---------------------------------------------------------------------------
 log "5. snapshot catch-up"
@@ -900,6 +925,7 @@ stat_is_true "$lagger" "snapshots_received >= 1" \
 stat_is_true "$leader" "peer_send_failures >= 1" \
     && pass "leader counted failed sends to the stopped node" \
     || fail "leader peer_send_failures is $(stat "$leader" peer_send_failures)"
+same_cluster_id "after the snapshot"
 
 # ---------------------------------------------------------------------------
 log "6. membership"
@@ -923,6 +949,19 @@ wait_for 120 "node$victim to rejoin" kv_is "$victim" snap_9_20 r8 \
     && pass "node$victim rejoined and caught up" || fail "node$victim did not catch up"
 wait_for 30 "three members" members_are "$leader" 3 \
     && pass "leader lists three members" || fail "leader does not list three members"
+same_cluster_id "after the rejoin"
+
+# A cluster of its own that happens to use the same token.
+create_node 4
+configure 4 new "$TOKEN" 4
+echo "log_min_messages = debug1" >> "$(datadir 4)/postgresql.conf"
+start_node 4
+q 4 "CREATE EXTENSION pgraft" >/dev/null
+wait_for 60 "the ID of node4's cluster" has_cluster_id 4 \
+    && [ "$(cluster_id 4)" != "$cluster_id0" ] \
+    && pass "another cluster with the same token has another ID" \
+    || fail "another cluster with the same token has the ID '$(cluster_id 4)'"
+stop_node 4
 
 # ---------------------------------------------------------------------------
 log "7. learners"
@@ -1444,6 +1483,7 @@ wait_for 30 "the recovery record to go" test ! -e "$(raftdir "$survivor")/pgraft
     || fail "the recovery record is still there with the setting off"
 leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader at the end" \
     || fail "nodes disagree on the leader at the end"
+same_cluster_id "after the recovery"
 
 # ---------------------------------------------------------------------------
 log "14. TLS"
@@ -2767,6 +2807,13 @@ leases_same "from a snapshot" "$lagger"
 "$bindir/pg_ctl" -D "$(datadir "$lagger")" -m immediate -w stop >/dev/null
 start_node "$lagger"
 leases_same "after a snapshot and a crash" "$lagger"
+
+# The logs hold every start above, one of them at the debug level.
+if grep -F -q -- "$TOKEN" "$WORKDIR"/node[1234].log; then
+    fail "the cluster token is in a server log"
+else
+    pass "the cluster token is in no server log"
+fi
 
 # ---------------------------------------------------------------------------
 log "shutting down"

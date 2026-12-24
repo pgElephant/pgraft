@@ -51,7 +51,7 @@ shared_preload_libraries = 'pgraft'
 pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://node1.example.com:7001,node2=http://node2.example.com:7001,node3=http://node3.example.com:7001'
 pgraft.listen_peer_urls = 'http://node1.example.com:7001'
-pgraft.initial_cluster_token = 'my-cluster'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/var/lib/pgraft'
 ```
 

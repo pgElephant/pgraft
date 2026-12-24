@@ -617,6 +617,24 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 		goto finish;
 	}
 
+	/* The leader tells the members the cluster ID, or one asks for it. */
+	if (type != NULL && strcmp(type, "cluster_id") == 0)
+	{
+		char	   *id = pgraft_json_get_string_field(json_data, "cluster_id");
+
+		if (id != NULL)
+			kv_result = pgraft_kv_set_cluster_id(strtoll(id, NULL, 10),
+												 (int64_t) raft_index);
+		else
+		{
+			pgraft_cluster_id_requested();
+			kv_result = pgraft_kv_advance_applied_index((int64_t) raft_index);
+		}
+		if (kv_result == PGRAFT_KV_REJECTED)
+			reject_reason = "malformed cluster ID entry";
+		goto finish;
+	}
+
 	/* Parse JSON to extract operation details using json-c */
 	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value, &lease_id) != 0) {
 		reject_reason = "malformed key/value entry";

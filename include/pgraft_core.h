@@ -389,6 +389,9 @@ uint32		pgraft_wait_event_kv_watch(void);
 uint32		pgraft_wait_event_membership_change(void);
 uint32		pgraft_wait_event_leadership_transfer(void);
 
+/* A member has asked for the cluster ID.  Implemented in pgraft.c. */
+void		pgraft_cluster_id_requested(void);
+
 /* Update cluster state from Go layer */
 void		pgraft_update_shared_memory_from_go(void);
 

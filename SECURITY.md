@@ -50,8 +50,10 @@ When using pgraft in production:
 - pgraft nodes communicate over TCP on the raft peer port given in
   `pgraft.listen_peer_urls`
 - Peers authenticate each other with an HMAC handshake keyed by
-  `pgraft.initial_cluster_token`; use a long, random token, identical on
-  every node, and keep it out of world-readable files
+  `pgraft.initial_cluster_token`, which has no default; use a long, random
+  token, such as the output of `openssl rand -hex 32`, identical on
+  every node, and keep it out of world-readable files. Only superusers
+  and roles with the privileges of `pg_read_all_settings` can read it
 - Raft traffic is encrypted only when TLS is configured: set
   `pgraft.cert_file`, `pgraft.key_file` and `pgraft.trusted_ca_file` on
   every node, and `pgraft.client_cert_auth` so that peers must present a

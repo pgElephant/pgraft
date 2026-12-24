@@ -159,7 +159,33 @@ pg_ctl stop -D /data/node4
 
 ### Upgrading
 
-Before upgrading to 3.0, check `SHOW pgraft.data_dir` on every node.
+After the libraries of 3.0 are in place on every node, run
+`ALTER EXTENSION pgraft UPDATE` in each database that has the extension.
+Until then the view `pgraft.cluster_info` fails for ordinary roles,
+because its old definition reads `pgraft.initial_cluster_token`, which
+they can no longer read.
+
+Before upgrading to 3.0, check `SHOW pgraft.initial_cluster_token` as
+well. From 3.0 raft does not start with `etcd-cluster`, the default of
+earlier releases, whether it is written in `postgresql.conf` or the
+setting is left out. A 2.x release that shows `(hidden)` logs a warning
+at every start if the token is the default. A cluster that uses it has to
+change it before the upgrade, while every node still runs 2.x. On each
+node in turn, followers first and the leader last:
+
+1. Stop PostgreSQL.
+2. Set the new token in `postgresql.conf`, the same on every node, for
+   example the output of `openssl rand -hex 32`.
+3. Remove `pgraft_identity.json` from `pgraft.data_dir`, if it is there,
+   and nothing else. Release 2.0 did not write it.
+4. Start PostgreSQL, and go on with the next node at once.
+
+Nodes with different tokens do not exchange raft messages, so there is no
+leader, and writes fail, from the moment the running nodes with the old
+token are no longer a majority until those with the new one are. Start
+the upgrade when every node reports the same leader again.
+
+Also check `SHOW pgraft.data_dir` on every node.
 From 3.0 it must be an absolute path outside the PostgreSQL data
 directory. A node where it is `default.etcd`, another relative path, or
 a path inside the data directory has to have that directory moved while
@@ -455,7 +481,7 @@ pgraft.name = 'node1'
 pgraft.initial_cluster = 'node1=http://10.0.1.11:7001,node2=http://10.0.1.12:7001,node3=http://10.0.1.13:7001,node4=http://10.0.1.14:7001,node5=http://10.0.1.15:7001'
 pgraft.listen_peer_urls = 'http://10.0.1.11:7001'
 pgraft.initial_cluster_state = 'new'
-pgraft.initial_cluster_token = 'a-long-random-production-token'
+pgraft.initial_cluster_token = 'REPLACE-WITH-RANDOM-TOKEN'  # openssl rand -hex 32; the same on every node
 pgraft.data_dir = '/var/lib/pgraft'
 
 # Consensus settings (tuned for datacenter LAN)

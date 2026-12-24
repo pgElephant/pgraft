@@ -62,6 +62,10 @@ extern char	   *pgraft_guc_initial_cluster;
 extern char	   *pgraft_guc_initial_cluster_state;
 extern bool		pgraft_guc_force_new_cluster;
 extern char	   *pgraft_guc_initial_cluster_token;
+
+/* The default token up to 2.0.  Raft does not start with it. */
+#define PGRAFT_FORMER_DEFAULT_TOKEN	"etcd-cluster"
+
 extern char	   *pgraft_guc_advertise_client_urls;
 extern char	   *pgraft_guc_listen_client_urls;
 extern char	   *pgraft_guc_listen_peer_urls;

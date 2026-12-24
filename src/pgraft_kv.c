@@ -90,7 +90,8 @@ static dsa_area *kv_area = NULL;
  * entries: the leases, and the history (see pgraft_kv_file_event).  Their
  * fields are zero in an image that has none, also in one written before there
  * were any.  A compact_revision of zero stands for "nothing before the next
- * revision", which is what an image without a history knows.
+ * revision", which is what an image without a history knows.  cluster_id is
+ * 0 in an image of a node that does not know the cluster ID.
  */
 typedef struct pgraft_kv_file_header
 {
@@ -111,7 +112,8 @@ typedef struct pgraft_kv_file_header
 	int64		num_events;
 	int64		history_section_bytes;
 	int64		compact_revision;
-	int64		reserved[2];
+	int64		reserved[1];
+	int64		cluster_id;
 } pgraft_kv_file_header;
 
 /* Precedes each entry's key and value bytes, which carry no terminators */
@@ -244,6 +246,7 @@ pgraft_kv_init_shared_memory(void)
 		pg_atomic_init_u64(&g_kv_store->gets, 0);
 		pg_atomic_init_u64(&g_kv_store->last_applied_atomic, 0);
 		pg_atomic_init_u64(&g_kv_store->log_position, 0);
+		pg_atomic_init_u64(&g_kv_store->cluster_id, 0);
 		pg_atomic_init_u64(&g_kv_store->changes, 0);
 		pg_atomic_init_u64(&g_kv_store->saved_changes, 0);
 		pg_atomic_init_u64(&g_kv_store->revision_atomic, 0);
@@ -1090,6 +1093,40 @@ pgraft_kv_advance_applied_index(int64_t log_index)
 		return PGRAFT_KV_PERSIST_FAILED;
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	pgraft_kv_advance_applied_locked(store, log_index);
+	LWLockRelease(store->lock);
+
+	return PGRAFT_KV_OK;
+}
+
+/* The cluster ID, or 0 while this node does not know it. */
+int64_t
+pgraft_kv_get_cluster_id(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	if (!store)
+		return 0;
+
+	return (int64_t) pg_atomic_read_u64(&store->cluster_id);
+}
+
+/*
+ * Take over the cluster ID that the raft entry at log_index carries.
+ * Returns PGRAFT_KV_OK, or PGRAFT_KV_REJECTED for a value that is not an ID.
+ */
+int
+pgraft_kv_set_cluster_id(int64_t cluster_id, int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	if (!store || cluster_id <= 0)
+		return PGRAFT_KV_REJECTED;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	pg_atomic_write_u64(&store->cluster_id, (uint64) cluster_id);
 	pgraft_kv_advance_applied_locked(store, log_index);
 	LWLockRelease(store->lock);
 
@@ -2853,6 +2890,7 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 	hdr.puts = store->puts;
 	hdr.deletes = store->deletes;
 	hdr.gets = (int64) pg_atomic_read_u64(&store->gets);
+	hdr.cluster_id = (int64) pg_atomic_read_u64(&store->cluster_id);
 	if (changes)
 		*changes = pg_atomic_read_u64(&store->changes);
 
@@ -3059,6 +3097,8 @@ pgraft_kv_install_locked(pgraft_kv_store_t *store,
 	store->puts = hdr->puts;
 	store->deletes = hdr->deletes;
 	pg_atomic_write_u64(&store->gets, (uint64) hdr->gets);
+	if (hdr->cluster_id > 0)
+		pg_atomic_write_u64(&store->cluster_id, (uint64) hdr->cluster_id);
 	pg_atomic_write_u64(&store->last_applied_atomic,
 						(uint64) hdr->last_applied_index);
 	pg_atomic_fetch_add_u64(&store->changes, 1);
@@ -3519,7 +3559,10 @@ pgraft_kv_reset(void)
 	store->total_bytes = 0;
 	store->total_operations = 0;
 	store->last_applied_index = 0;
-	/* Back to the start, so that replaying the log gives the same revisions. */
+	/*
+	 * Back to the start, so that replaying the log gives the same revisions.
+	 * The cluster ID stays: the node is still in the same cluster.
+	 */
 	store->revision = PGRAFT_KV_FIRST_REVISION;
 	store->puts = 0;
 	store->deletes = 0;
