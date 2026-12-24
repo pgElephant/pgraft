@@ -90,6 +90,7 @@ pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int po
 	/* Initialize status tracking (unique, collision-free command id) */
 	cmd->status = COMMAND_STATUS_PENDING;
 	cmd->error_message[0] = '\0';
+	cmd->refused = false;
 	cmd->timestamp = state->next_command_id++;
 
 	/* Update circular buffer pointers */
@@ -422,6 +423,42 @@ pgraft_set_command_node(int64_t timestamp, int node_id)
 	SpinLockRelease(&state->mutex);
 
 	return false;
+}
+
+/*
+ * Record that a command was refused.  It counts as failed, and the caller
+ * waiting for it raises error_message as an error.
+ */
+bool
+pgraft_refuse_command(int64_t timestamp, const char *error_message)
+{
+	pgraft_worker_state_t *state;
+	bool		found = false;
+	int			i;
+
+	state = pgraft_worker_get_state();
+	if (state == NULL)
+		return false;
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count; i++)
+	{
+		int			index = (state->status_head + i) % MAX_COMMANDS;
+		pgraft_command_t *cmd = &state->status_commands[index];
+
+		if (cmd->timestamp == timestamp)
+		{
+			cmd->status = COMMAND_STATUS_FAILED;
+			cmd->refused = true;
+			strlcpy(cmd->error_message, error_message,
+					sizeof(cmd->error_message));
+			found = true;
+			break;
+		}
+	}
+	SpinLockRelease(&state->mutex);
+
+	return found;
 }
 
 /*

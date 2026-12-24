@@ -80,6 +80,7 @@ typedef struct
 	/* Status tracking */
 	COMMAND_STATUS status;
 	char		error_message[512]; /* Error message if failed */
+	bool		refused;			/* Failed as not allowed: raise an error */
 	int64_t		timestamp;			/* Command timestamp */
 }			pgraft_command_t;
 
@@ -296,6 +297,7 @@ bool		pgraft_add_command_to_status(pgraft_command_t *cmd);
 bool		pgraft_get_command_status(int64_t timestamp, pgraft_command_t *status_cmd);
 bool		pgraft_update_command_status(int64_t timestamp, COMMAND_STATUS status, const char *error_message);
 bool		pgraft_set_command_node(int64_t timestamp, int node_id);
+bool		pgraft_refuse_command(int64_t timestamp, const char *error_message);
 bool		pgraft_remove_completed_commands(void);
 
 /*

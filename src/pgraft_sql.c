@@ -312,7 +312,7 @@ typedef enum
 /*
  * Hand a membership change to the background worker, which alone runs raft,
  * and wait until it reports the outcome.  Raises ERROR if this node is not
- * the leader or the command cannot be queued.
+ * the leader, the command cannot be queued or the change is refused.
  */
 static membership_outcome
 pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
@@ -350,6 +350,11 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 		case PGRAFT_WAIT_APPLIED:
 			return MEMBERSHIP_APPLIED;
 		case PGRAFT_WAIT_FAILED:
+			if (cmd.refused)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("pgraft: %s", cmd.error_message),
+						 errhint("Add another voting member, or promote a learner, before removing this one.")));
 			ereport(WARNING,
 					(errmsg("pgraft: %s", cmd.error_message),
 					 errhint("See the server log for the reason.")));
@@ -486,6 +491,7 @@ pgraft_promote_learner(PG_FUNCTION_ARGS)
 
 /*
  * Remove a node from the cluster.  Same rules and results as add_node().
+ * Raises ERROR for the only voting member, which a cluster cannot do without.
  */
 Datum
 pgraft_remove_node(PG_FUNCTION_ARGS)

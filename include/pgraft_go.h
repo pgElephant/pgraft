@@ -75,6 +75,9 @@ typedef struct pgraft_go_config {
 /* Results of the Go membership functions that have their own message */
 #define PGRAFT_GO_NOT_CAUGHT_UP	(-6)	/* learner too far behind to promote */
 #define PGRAFT_GO_WRONG_ROLE	(-7)	/* member has the other role, or none */
+#define PGRAFT_GO_LAST_VOTER	(-8)	/* no voting member would be left */
+#define PGRAFT_GO_CHANGE_PENDING	(-9)	/* an earlier change is not finished */
+#define PGRAFT_GO_TIMED_OUT		(-4)	/* proposed, but not applied in time */
 
 /* Function pointers for Go functions */
 /* Legacy init; the Go library no longer exports it (see pgraft_go_get_init_func) */

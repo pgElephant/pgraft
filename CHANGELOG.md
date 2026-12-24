@@ -217,6 +217,15 @@ maintained on the `V2_STABLE` branch.
 
 ### Fixed
 
+- `pgraft.remove_node()` refuses to remove the only voting member of the
+  cluster, with an error, whether or not there are learners. The
+  removal used to be committed, and applying it stopped the background
+  worker, then and at every later start. A node whose raft log already
+  holds such a removal starts again: it passes over the entry with a
+  warning in the server log, as every other node does. A membership
+  change made while an earlier one is still waiting to be committed now
+  fails at once and says so, where it used to wait until its timeout
+  (#100).
 - A node that has stopped being the leader no longer passes on writes it
   still receives from other members. The new leader refused them and
   closed the connection between the two nodes (#99).

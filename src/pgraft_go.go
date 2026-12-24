@@ -3319,6 +3319,11 @@ func processReady(rd raft.Ready) {
 		atomic.StoreUint64(&committedIndex, rd.HardState.Commit)
 	}
 
+	// Tell whoever proposed a configuration change that raft has ignored it.
+	if atomic.LoadInt32(&applyWaiterRefs) > 0 && confChangeIgnored(raftStorage, rd.Entries) {
+		failConfWaiters(errConfChangePending)
+	}
+
 	// Read indexes that raft has confirmed.  The entries of this Ready are
 	// in storage by now, which the check of the index needs.
 	for _, rs := range rd.ReadStates {
@@ -3809,6 +3814,9 @@ const (
 	// Membership changes only; pgraft.c gives each its own message.
 	proposeNotCaughtUp = -6 // the learner is too far behind to be promoted
 	proposeWrongRole   = -7 // the member does not have the role required
+
+	proposeLastVoter     = -8 // the cluster would be left without a voter
+	proposeChangePending = -9 // an earlier membership change is not finished
 )
 
 // How long a proposal may wait for raft to accept it (raft blocks proposals
@@ -3821,6 +3829,9 @@ const (
 var (
 	errApplyTimeout = errors.New("not applied within the timeout")
 	errStopped      = errors.New("raft is shutting down")
+
+	errLastVoter         = errors.New("the cluster would be left without a voting member")
+	errConfChangePending = errors.New("an earlier membership change is still in progress")
 )
 
 // proposeErrorCode maps an error from proposeAndWait or
@@ -3831,6 +3842,10 @@ func proposeErrorCode(err error) C.int {
 		return proposeTimedOut
 	case errors.Is(err, errStopped):
 		return proposeStopped
+	case errors.Is(err, errLastVoter):
+		return proposeLastVoter
+	case errors.Is(err, errConfChangePending):
+		return proposeChangePending
 	default:
 		return proposeFailed
 	}
@@ -3908,11 +3923,12 @@ func confStateRole(cs raftpb.ConfState, id uint64) string {
 // Waiters for proposals to be applied.  A data proposal is matched by its
 // payload (every payload carries a client id and a timestamp), a
 // configuration change by its type and node.  Each key holds a FIFO of
-// waiters so that identical payloads are matched in order.
+// waiters so that identical payloads are matched in order.  A waiter receives
+// the error its proposal ended with, or nil from the closed channel.
 var (
 	applyWaitMu     sync.Mutex
-	dataWaiters     = make(map[string][]chan struct{})
-	confWaiters     = make(map[string][]chan struct{})
+	dataWaiters     = make(map[string][]chan error)
+	confWaiters     = make(map[string][]chan error)
 	applyWaiterRefs int32 // number of registered waiters, read without the lock
 )
 
@@ -3920,8 +3936,8 @@ func confWaitKey(t raftpb.ConfChangeType, id uint64) string {
 	return fmt.Sprintf("%d/%d", int32(t), id)
 }
 
-func addWaiter(m map[string][]chan struct{}, key string) chan struct{} {
-	ch := make(chan struct{})
+func addWaiter(m map[string][]chan error, key string) chan error {
+	ch := make(chan error, 1)
 	applyWaitMu.Lock()
 	m[key] = append(m[key], ch)
 	atomic.AddInt32(&applyWaiterRefs, 1)
@@ -3930,7 +3946,7 @@ func addWaiter(m map[string][]chan struct{}, key string) chan struct{} {
 }
 
 // dropWaiter removes ch, returning false if it was already notified.
-func dropWaiter(m map[string][]chan struct{}, key string, ch chan struct{}) bool {
+func dropWaiter(m map[string][]chan error, key string, ch chan error) bool {
 	applyWaitMu.Lock()
 	defer applyWaitMu.Unlock()
 
@@ -3950,8 +3966,8 @@ func dropWaiter(m map[string][]chan struct{}, key string, ch chan struct{}) bool
 	return false
 }
 
-// notifyWaiter wakes the oldest waiter for key, if any.
-func notifyWaiter(m map[string][]chan struct{}, key string) {
+// notifyWaiter wakes the oldest waiter for key, if any, with err.
+func notifyWaiter(m map[string][]chan error, key string, err error) {
 	if atomic.LoadInt32(&applyWaiterRefs) == 0 {
 		return
 	}
@@ -3961,6 +3977,9 @@ func notifyWaiter(m map[string][]chan struct{}, key string) {
 	list, ok := m[key]
 	if !ok {
 		return
+	}
+	if err != nil {
+		list[0] <- err
 	}
 	close(list[0])
 	if len(list) == 1 {
@@ -3973,15 +3992,15 @@ func notifyWaiter(m map[string][]chan struct{}, key string) {
 
 // waitApplied waits for ch to be closed, giving up after applyTimeout or on
 // shutdown.  On giving up it unregisters the waiter; if that finds the waiter
-// already notified, the proposal was applied after all.
-func waitApplied(m map[string][]chan struct{}, key string, ch chan struct{}) error {
+// already notified, that outcome stands.
+func waitApplied(m map[string][]chan error, key string, ch chan error) error {
 	timer := time.NewTimer(applyTimeout)
 	defer timer.Stop()
 
 	var err error
 	select {
-	case <-ch:
-		return nil
+	case err := <-ch:
+		return err
 	case <-timer.C:
 		err = errApplyTimeout
 	case <-raftCtx.Done():
@@ -3990,7 +4009,7 @@ func waitApplied(m map[string][]chan struct{}, key string, ch chan struct{}) err
 		err = errStopped
 	}
 	if !dropWaiter(m, key, ch) {
-		return nil
+		return <-ch
 	}
 	return err
 }
@@ -4013,24 +4032,157 @@ func proposeAndWait(node raft.Node, data []byte) error {
 	return waitApplied(dataWaiters, key, ch)
 }
 
+// failConfWaiters wakes every waiter for a configuration change with err.
+func failConfWaiters(err error) {
+	applyWaitMu.Lock()
+	defer applyWaitMu.Unlock()
+
+	for key, list := range confWaiters {
+		for _, ch := range list {
+			ch <- err
+			close(ch)
+			atomic.AddInt32(&applyWaiterRefs, -1)
+		}
+		delete(confWaiters, key)
+	}
+}
+
+// confChangeIgnored says whether raft has put an empty entry in the place of
+// a configuration change, which it does, without an error, while an earlier
+// change is not applied yet.  entries have just been appended to st.  The only
+// other empty entry is the first one of a leader's term.
+func confChangeIgnored(st raft.Storage, entries []raftpb.Entry) bool {
+	for i := range entries {
+		e := &entries[i]
+		if e.Type != raftpb.EntryNormal || len(e.Data) > 0 {
+			continue
+		}
+		if i > 0 {
+			if entries[i-1].Term == e.Term {
+				return true
+			}
+		} else if term, err := st.Term(e.Index - 1); err == nil && term == e.Term {
+			return true
+		}
+	}
+	return false
+}
+
+// changeConf returns the configuration that results from applying cc to the
+// one in trk, by the same steps as raft.  raft panics if there is an error;
+// see acceptConfChange.
+func changeConf(trk tracker.ProgressTracker, last uint64, cc raftpb.ConfChangeV2) (tracker.Config, tracker.ProgressMap, error) {
+	changer := confchange.Changer{Tracker: trk, LastIndex: last}
+	if cc.LeaveJoint() {
+		return changer.LeaveJoint()
+	}
+	if autoLeave, ok := cc.EnterJoint(); ok {
+		return changer.EnterJoint(autoLeave, cc.Changes...)
+	}
+	return changer.Simple(cc.Changes...)
+}
+
+// acceptConfChange returns an error if cc cannot be applied to the
+// configuration cfg, errLastVoter if that is because no voter would be left.
+//
+// The answer depends on nothing but the two, so every node comes to the same
+// one for a change in the log.
+func acceptConfChange(cfg tracker.Config, cc raftpb.ConfChangeV2) error {
+	trk := tracker.MakeProgressTracker(1, 0)
+	trk.Config = cfg
+	restored, prs, err := confchange.Restore(
+		confchange.Changer{Tracker: tracker.MakeProgressTracker(1, 0)}, trk.ConfState())
+	if err != nil {
+		return fmt.Errorf("the current configuration is not valid: %v", err)
+	}
+	trk.Config, trk.Progress = restored, prs
+
+	if _, _, err := changeConf(trk, 0, cc); err != nil {
+		if removesAllVoters(cfg, cc) {
+			return errLastVoter
+		}
+		return err
+	}
+	return nil
+}
+
+// removesAllVoters says whether cc takes the vote from every voter of cfg and
+// gives it to nobody.
+func removesAllVoters(cfg tracker.Config, cc raftpb.ConfChangeV2) bool {
+	voters := make(map[uint64]bool)
+	for id := range cfg.Voters[0] {
+		voters[id] = true
+	}
+	for _, c := range cc.Changes {
+		if c.NodeID == raft.None {
+			continue
+		}
+		switch c.Type {
+		case raftpb.ConfChangeAddNode:
+			voters[c.NodeID] = true
+		case raftpb.ConfChangeRemoveNode, raftpb.ConfChangeAddLearnerNode:
+			delete(voters, c.NodeID)
+		}
+	}
+	return len(voters) == 0
+}
+
+// lastConfIndex is the index of the last configuration change applied.
+var lastConfIndex atomic.Uint64
+
+// confSettlePoll is how often waitConfSettled looks.
+const confSettlePoll = 10 * time.Millisecond
+
+// waitConfSettled waits until raft counts the last configuration change as
+// applied.  That is a moment after its waiter has been told, and until then
+// raft would ignore another change.
+func waitConfSettled(ctx context.Context, node raft.Node) error {
+	for node.Status().Applied < lastConfIndex.Load() {
+		select {
+		case <-ctx.Done():
+			if raftCtx.Err() != nil {
+				return errStopped
+			}
+			return errConfChangePending
+		case <-stopChan:
+			return errStopped
+		case <-time.After(confSettlePoll):
+		}
+	}
+	return nil
+}
+
 // confChangeMu serializes the configuration changes proposed from this node.
 // raft accepts one pending change at a time and silently turns a second one
 // into an empty entry, so the next change is proposed only once the previous
-// one has been applied.
+// one has been applied.  A change whose caller gave up waiting may still be
+// pending then; confChangeIgnored notices that.
 var confChangeMu sync.Mutex
 
 // proposeConfChangeAndWait proposes a configuration change and waits until
-// it has been applied.
+// it has been applied.  A change that would leave the cluster without a voter
+// is refused.
 func proposeConfChangeAndWait(node raft.Node, cc raftpb.ConfChange) error {
 	confChangeMu.Lock()
 	defer confChangeMu.Unlock()
 
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	defer cancel()
+
+	if err := waitConfSettled(ctx, node); err != nil {
+		return err
+	}
+
+	// raft accepts the change only if every earlier one has been applied, so
+	// it is applied to the configuration raft holds now.
+	if err := acceptConfChange(node.Status().Config, cc.AsV2()); err != nil {
+		return err
+	}
+
 	key := confWaitKey(cc.Type, cc.NodeID)
 	ch := addWaiter(confWaiters, key)
 
-	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
 	err := node.ProposeConfChange(ctx, cc)
-	cancel()
 	countProposal(err)
 	if err != nil {
 		dropWaiter(confWaiters, key, ch)
@@ -4264,7 +4416,7 @@ func applyEntry(entry raftpb.Entry) bool {
 		}
 		atomic.StoreUint64(&appliedIndex, entry.Index)
 		clientQueue.entryQueued(entry.Index)
-		notifyWaiter(dataWaiters, string(entry.Data))
+		notifyWaiter(dataWaiters, string(entry.Data), nil)
 		debugLog("committed entry %d (%d bytes) enqueued for application",
 			entry.Index, len(entry.Data))
 
@@ -4275,10 +4427,11 @@ func applyEntry(entry raftpb.Entry) bool {
 			logError("failed to unmarshal ConfChange: %v", err)
 			return enqueuePosition(entry.Index)
 		}
-		applyConfChange(cc)
+		err := applyConfChange(entry.Index, cc)
+		lastConfIndex.Store(entry.Index)
 		atomic.StoreUint64(&appliedIndex, entry.Index)
 		// Before the queue: the worker, which empties it, may be the waiter.
-		notifyWaiter(confWaiters, confWaitKey(cc.Type, cc.NodeID))
+		notifyWaiter(confWaiters, confWaitKey(cc.Type, cc.NodeID), err)
 		return enqueuePosition(entry.Index)
 
 	case raftpb.EntryConfChangeV2:
@@ -4288,20 +4441,47 @@ func applyEntry(entry raftpb.Entry) bool {
 			logError("failed to unmarshal ConfChangeV2: %v", err)
 			return enqueuePosition(entry.Index)
 		}
-		applyConfChangeV2(cc)
+		applyConfChangeV2(entry.Index, cc)
+		lastConfIndex.Store(entry.Index)
 		atomic.StoreUint64(&appliedIndex, entry.Index)
 		return enqueuePosition(entry.Index)
 	}
 	return true
 }
 
-// Apply configuration change
-func applyConfChange(cc raftpb.ConfChange) {
+// skipConfChange returns an error if the committed configuration change at
+// index has to be passed over, because raft cannot apply it and would panic.
+// The entry stays in the log, so the node would fail again at every start.
+//
+// This is decided here, from the configuration raft holds at this point of the
+// log, and not when the change is proposed: the log may already hold such a
+// change.  Every node, and a node that replays the log, thus passes over the
+// same entries.  raft must not be told of a change that is not applied, and
+// needs no telling.
+func skipConfChange(index uint64, cc raftpb.ConfChangeV2) error {
+	st := raftNode.Status()
+	if st.ID == raft.None {
+		return nil // the node has been stopped, and applies nothing
+	}
+	err := acceptConfChange(st.Config, cc)
+	if err != nil {
+		logWarning("passing over the configuration change at index %d (%s): %v",
+			index, raftpb.ConfChangesToString(cc.Changes), err)
+	}
+	return err
+}
+
+// applyConfChange applies a committed configuration change.  It returns an
+// error if the change was passed over; see skipConfChange.
+func applyConfChange(index uint64, cc raftpb.ConfChange) error {
 	logInfo("applying configuration change: %s node %d", cc.Type.String(), cc.NodeID)
 
 	if raftNode == nil {
 		logError("Raft node is nil, cannot apply ConfChange")
-		return
+		return errStopped
+	}
+	if err := skipConfChange(index, cc.AsV2()); err != nil {
+		return err
 	}
 
 	prev := getConfState()
@@ -4318,14 +4498,18 @@ func applyConfChange(cc raftpb.ConfChange) {
 	}
 
 	updateTransportMembership(prev, getConfState())
+	return nil
 }
 
 // Apply configuration change v2
-func applyConfChangeV2(cc raftpb.ConfChangeV2) {
+func applyConfChangeV2(index uint64, cc raftpb.ConfChangeV2) {
 	logInfo("applying configuration change with %d steps", len(cc.Changes))
 
 	if raftNode == nil {
 		logError("Raft node is nil, cannot apply ConfChangeV2")
+		return
+	}
+	if skipConfChange(index, cc) != nil {
 		return
 	}
 
@@ -5033,17 +5217,13 @@ func confStateOfLog(st *PersistentStorage) (base, final raftpb.ConfState, err er
 				continue
 			}
 
-			// The same steps raft takes when it applies the change.
-			changer := confchange.Changer{Tracker: trk, LastIndex: last}
-			if cc.LeaveJoint() {
-				cfg, prs, err = changer.LeaveJoint()
-			} else if autoLeave, ok := cc.EnterJoint(); ok {
-				cfg, prs, err = changer.EnterJoint(autoLeave, cc.Changes...)
-			} else {
-				cfg, prs, err = changer.Simple(cc.Changes...)
-			}
+			// A change that raft cannot apply is passed over, as it is
+			// when the log is applied; see skipConfChange.
+			cfg, prs, err := changeConf(trk, last, cc)
 			if err != nil {
-				return base, final, fmt.Errorf("configuration change at index %d cannot be applied: %v", e.Index, err)
+				logWarning("passing over the configuration change at index %d (%s): %v",
+					e.Index, raftpb.ConfChangesToString(cc.Changes), err)
+				continue
 			}
 			trk.Config, trk.Progress = cfg, prs
 		}

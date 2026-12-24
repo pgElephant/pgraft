@@ -66,6 +66,23 @@ SELECT pgraft.add_learner(:self, :'address', :port) AS demote_self;
 RESET client_min_messages;
 SELECT pgraft.remove_node(9001) AS remove_missing;
 SELECT pgraft.promote_learner(9001) AS promote_missing;
+-- The only voter stays, whether or not there is a learner.
+-- What removing the only voter says, with the ID of this node taken out.
+CREATE FUNCTION pg_temp.remove_self() RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE
+    self int := (SELECT node_id FROM pgraft.get_cluster_status());
+BEGIN
+    RETURN 'returned ' || coalesce(pgraft.remove_node(self)::text, 'NULL');
+EXCEPTION
+    WHEN OTHERS THEN
+        RETURN SQLSTATE || ': ' || replace(SQLERRM, self::text, 'SELF');
+END
+$$;
+SELECT pg_temp.remove_self();
+SELECT pgraft.is_leader() AS leader, pgraft.kv_put('regress_member', 'v') AS put;
+SELECT pgraft.kv_delete('regress_member') AS deleted;
+
 -- A learner at an address where nothing answers.
 SELECT pgraft.add_learner(9001, '127.0.0.1', 1024) AS add_learner;
 SELECT pg_temp.wait_members(2) AS two_members;
@@ -91,6 +108,7 @@ SELECT pgraft.transfer_leadership();
 SELECT pgraft.transfer_leadership(9001);
 SELECT pgraft.add_node(9001, '127.0.0.1', 1024) AS add_node;
 SELECT pgraft.promote_learner(9001) AS promote;
+SELECT pg_temp.remove_self();
 SELECT pgraft.remove_node(9001) AS removed;
 SELECT pg_temp.wait_members(1) AS one_member;
 -- The outcome of each command can be looked up afterwards.
@@ -101,3 +119,4 @@ SELECT command_type, status, client_id IS NOT NULL AS has_client_id, error_messa
  ORDER BY command_id;
 SELECT pgraft.is_leader() AS leader, "health" FROM pgraft.endpoint_health;
 DROP FUNCTION pg_temp.wait_members(int);
+DROP FUNCTION pg_temp.remove_self();

@@ -299,6 +299,33 @@ pgraft_worker_on_exit(int code, Datum arg)
 }
 
 /*
+ * Record that a membership change failed with the given result of the Go
+ * layer.  "what" describes the change, as in "remove node 3".
+ */
+static void
+pgraft_membership_change_failed(pgraft_command_t *cmd, int result, const char *what)
+{
+	cmd->status = COMMAND_STATUS_FAILED;
+	switch (result)
+	{
+		case PGRAFT_GO_CHANGE_PENDING:
+			snprintf(cmd->error_message, sizeof(cmd->error_message),
+					 "Could not %s %d: an earlier membership change is still in progress; try again once it has finished",
+					 what, cmd->node_id);
+			break;
+		case PGRAFT_GO_TIMED_OUT:
+			snprintf(cmd->error_message, sizeof(cmd->error_message),
+					 "Could not %s %d in time: the change is not committed yet and may still take effect",
+					 what, cmd->node_id);
+			break;
+		default:
+			snprintf(cmd->error_message, sizeof(cmd->error_message),
+					 "Failed to %s %d", what, cmd->node_id);
+			break;
+	}
+}
+
+/*
  * Carry out one command taken from the command queue and record its outcome
  * in the status buffer.  Called by the worker inside PG_TRY.
  */
@@ -323,11 +350,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 						 cmd->node_id);
 			}
 			else if (rc != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to add node %d to pgraft system", cmd->node_id);
-			}
+				pgraft_membership_change_failed(cmd, rc, "add node");
 			else
 				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
@@ -342,11 +365,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 						 "Node %d is already a voting member", cmd->node_id);
 			}
 			else if (rc != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message),
-						 "Failed to add node %d as a learner", cmd->node_id);
-			}
+				pgraft_membership_change_failed(cmd, rc, "add learner");
 			else
 				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
@@ -368,23 +387,25 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 						 "Node %d is not a member of the cluster", cmd->node_id);
 			}
 			else if (rc != 0)
-			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message),
-						 "Failed to promote node %d", cmd->node_id);
-			}
+				pgraft_membership_change_failed(cmd, rc, "promote node");
 			else
 				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
 			break;
 			
 		case COMMAND_REMOVE_NODE:
-			if (pgraft_remove_node_system(cmd->node_id) != 0)
+			rc = pgraft_remove_node_system(cmd->node_id);
+			if (rc == PGRAFT_GO_LAST_VOTER)
 			{
-				cmd->status = COMMAND_STATUS_FAILED;
-				snprintf(cmd->error_message, sizeof(cmd->error_message), 
-						"Failed to remove node %d from pgraft system", cmd->node_id);
+				/* Raises an error in the session that asked for it. */
+				snprintf(cmd->error_message, sizeof(cmd->error_message),
+						 "cannot remove node %d, the only voting member of the cluster",
+						 cmd->node_id);
+				pgraft_refuse_command(cmd->timestamp, cmd->error_message);
+				break;
 			}
+			if (rc != 0)
+				pgraft_membership_change_failed(cmd, rc, "remove node");
 			else
 				cmd->status = COMMAND_STATUS_APPLIED;
 			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
@@ -1750,12 +1771,14 @@ pgraft_promote_learner_system(int node_id)
 /*
  * Remove a node from the cluster through a raft configuration change.  As
  * with adding, the Go library waits for the change to be applied and treats
- * removing a node that is not a member as success.
+ * removing a node that is not a member as success.  Returns 0, or the Go
+ * library's negative result.
  */
 static int
 pgraft_remove_node_system(int node_id)
 {
 	pgraft_go_remove_peer_func remove_peer_func;
+	int			rc;
 
 	if (!pgraft_go_is_loaded() ||
 		(remove_peer_func = pgraft_go_get_remove_peer_func()) == NULL)
@@ -1764,10 +1787,11 @@ pgraft_remove_node_system(int node_id)
 		return -1;
 	}
 
-	if (remove_peer_func(node_id) != 0)
+	rc = remove_peer_func(node_id);
+	if (rc != 0)
 	{
 		elog(WARNING, "pgraft: failed to remove node %d", node_id);
-		return -1;
+		return rc;
 	}
 
 	if (pgraft_core_remove_node(node_id) != 0)

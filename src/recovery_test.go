@@ -333,3 +333,28 @@ func TestForceSingleMemberAfterLaterChange(t *testing.T) {
 		t.Errorf("configuration is %v, want member 1 alone", cs)
 	}
 }
+
+// A removal of the only voter that an earlier release let into the log is
+// passed over when the log is rewritten too.
+func TestForceSingleMemberPassesOverRemovalOfLastVoter(t *testing.T) {
+	ps := mustOpen(t, t.TempDir())
+	defer ps.Close()
+	ents := []raftpb.Entry{
+		confEntry(t, 1, 1, raftpb.ConfChangeAddNode, 1),
+		confEntry(t, 2, 1, raftpb.ConfChangeAddLearnerNode, 2),
+		confEntry(t, 3, 1, raftpb.ConfChangeRemoveNode, 1),
+	}
+	if err := ps.SaveReady(raftpb.Snapshot{}, ents, raftpb.HardState{Term: 1, Vote: 1, Commit: 3}); err != nil {
+		t.Fatal(err)
+	}
+	removed, _, err := forceSingleMember(ps, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(removed, []uint64{2}) {
+		t.Fatalf("removed %v, want [2]", removed)
+	}
+	if got := finalVoters(t, ps); !reflect.DeepEqual(got, []uint64{1}) {
+		t.Fatalf("voters after recovery are %v", got)
+	}
+}
