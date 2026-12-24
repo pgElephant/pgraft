@@ -90,9 +90,13 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # GitHub replaces ~ in the name of a release file with a dot.
       - name: Checksums
         working-directory: dist
         run: |
+          for file in *~*; do
+            [ ! -e "$file" ] || mv -- "$file" "${file//\~/.}"
+          done
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
