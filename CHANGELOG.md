@@ -10,6 +10,9 @@ version.
 
 ### Fixed
 
+- A node that has stopped being the leader no longer passes on writes it
+  still receives from other members. The new leader refused them and
+  closed the connection between the two nodes (#99).
 - A key/value entry that could not be saved to disk is saved when the
   worker retries it. The retry skipped the entry as already applied, so
   the store file stayed behind until the next write, and the client that

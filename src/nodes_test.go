@@ -189,3 +189,18 @@ func TestAdoptSnapshotMembership(t *testing.T) {
 		t.Fatalf("member list %s still has the removed member", got)
 	}
 }
+
+func TestPassedOn(t *testing.T) {
+	for _, c := range []struct {
+		msg  raftpb.Message
+		want bool
+	}{
+		{raftpb.Message{Type: raftpb.MsgProp, From: 1, To: 2}, false},
+		{raftpb.Message{Type: raftpb.MsgProp, From: 3, To: 2}, true},
+		{raftpb.Message{Type: raftpb.MsgApp, From: 1, To: 2}, false},
+	} {
+		if got := passedOn(c.msg, 1); got != c.want {
+			t.Errorf("passedOn(%s from %d) = %v, want %v", c.msg.Type, c.msg.From, got, c.want)
+		}
+	}
+}
