@@ -101,8 +101,8 @@ ERROR:  unrecognized configuration parameter "pgraft.max_snapshots"
 SET pgraft.no_such_setting = 1;
 ERROR:  invalid configuration parameter name "pgraft.no_such_setting"
 DETAIL:  "pgraft" is a reserved prefix.
--- The ones that were kept: two now act, two are reserved for a client
--- listener and default to empty.
+-- The ones that were kept now act.  With no client URL there is no client
+-- port.
 SELECT name || ': ' || vartype || ', ' || context || ', default '
        || quote_literal(boot_val) AS setting
   FROM pg_settings
@@ -154,4 +154,24 @@ SELECT name, context, unit, min_val, max_val, boot_val
  pgraft.tick_interval        | sighup     | ms   | 10      | 1000    | 100
  pgraft.worker_restart_delay | postmaster | s    | 1       | 3600    | 5
 (2 rows)
+
+--
+-- The settings of the client port.  All need a restart.
+--
+SELECT name || ': ' || vartype || ', default ' || quote_literal(boot_val)
+       || coalesce(', ' || min_val || ' to ' || max_val, '')
+       || coalesce(' ' || unit, '') AS setting
+  FROM pg_settings
+ WHERE name LIKE 'pgraft.client\_api\_%' AND context = 'postmaster'
+ ORDER BY name;
+                                    setting                                     
+--------------------------------------------------------------------------------
+ pgraft.client_api_cert_auth: bool, default 'off'
+ pgraft.client_api_cert_file: string, default ''
+ pgraft.client_api_key_file: string, default ''
+ pgraft.client_api_max_connections: integer, default '200', 1 to 10000
+ pgraft.client_api_password_file: string, default ''
+ pgraft.client_api_request_timeout: integer, default '10000', 100 to 3600000 ms
+ pgraft.client_api_trusted_ca_file: string, default ''
+(7 rows)
 

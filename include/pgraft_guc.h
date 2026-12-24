@@ -97,6 +97,15 @@ extern char	   *pgraft_guc_peer_cert_file;
 extern char	   *pgraft_guc_peer_key_file;
 extern bool		pgraft_guc_peer_client_cert_auth;
 
+/* The client port; the names without "api" belong to the peer transport */
+extern char	   *pgraft_guc_client_api_cert_file;
+extern char	   *pgraft_guc_client_api_key_file;
+extern char	   *pgraft_guc_client_api_trusted_ca_file;
+extern bool		pgraft_guc_client_api_cert_auth;
+extern char	   *pgraft_guc_client_api_password_file;
+extern int		pgraft_guc_client_api_max_connections;
+extern int		pgraft_guc_client_api_request_timeout;
+
 /* PostgreSQL-specific settings (not in etcd) */
 extern char	   *pgraft_guc_go_library_path;
 extern int		pgraft_guc_worker_restart_delay;
@@ -113,7 +122,6 @@ char	   *pgraft_check_timing(int tick_interval, int election_timeout,
 bool		pgraft_check_data_dir(int elevel);
 const char *pgraft_data_dir(void);
 void		pgraft_reject_removed_settings(void);
-void		pgraft_warn_reserved_settings(void);
 
 /* Configuration parsing functions */
 void		pgraft_parse_configuration(pgraft_parsed_config_t *config);

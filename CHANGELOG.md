@@ -135,6 +135,18 @@ maintained on the `V2_STABLE` branch.
   does a list that gives two members the same ID. The SQL functions
   accept any ID from 1 to 2147483647 instead of 1 to 1000, and a cluster
   may have 64 members instead of 10 (#78).
+- A client port that serves HTTP and HTTPS from the background worker,
+  for programs that are not PostgreSQL sessions. It is opened on the
+  addresses in `pgraft.listen_client_urls` and is off by default. It has
+  TLS settings of its own (`pgraft.client_api_cert_file`,
+  `pgraft.client_api_key_file`), and authenticates clients by certificate
+  (`pgraft.client_api_cert_auth`, `pgraft.client_api_trusted_ca_file`) or
+  by the names and passwords in `pgraft.client_api_password_file`.
+  `pgraft.client_api_max_connections` and
+  `pgraft.client_api_request_timeout` limit what clients can take up. An
+  address that cannot be bound is reported in the server log and tried
+  again, while raft runs without it. The port answers `GET /health`
+  (#93).
 
 ### Changed
 
@@ -162,10 +174,10 @@ maintained on the `V2_STABLE` branch.
   1000, so the behaviour is the same unless it is set, and its range is
   0 to 1000000. A change takes effect with a reload (#84).
 - `pgraft.listen_client_urls` and `pgraft.advertise_client_urls` are
-  empty by default instead of `http://localhost:2379`. They are reserved
-  for a client listener, which pgraft does not have; the worker warns at
-  startup when one is set. They are the only settings pgraft accepts
-  without acting on them (#84).
+  empty by default instead of `http://localhost:2379`, and now act: the
+  first opens the client port, and the second is the address clients are
+  told. A configuration that sets `pgraft.listen_client_urls`, which had
+  no effect before, opens a port after the upgrade (#84, #93).
 - The `pgraft` prefix is reserved for the settings pgraft defines. A
   `pgraft.*` name that is not a setting, a misspelled one for example,
   is an error in `SET` and `ALTER SYSTEM`, and in `postgresql.conf` it

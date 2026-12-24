@@ -64,7 +64,8 @@
 #                        and pgraft.max_log_entries sets how much log stays
 #                        behind a snapshot, both on a reload; a server with a
 #                        removed setting in its configuration does not start,
-#                        and a reserved one is warned about
+#                        and a client URL without a client port is warned
+#                        about
 #  17. member IDs       a cluster whose members were numbered by position,
 #                        as 2.0 did, keeps those IDs and then works with the
 #                        list in any order; a node whose list gives it
@@ -84,15 +85,22 @@
 #                        also right after a membership change or a transfer
 #                        of leadership; and on a leader cut off from the
 #                        others it fails instead of returning a value
+#  20. client port       a health request is answered over HTTP and HTTPS and
+#                        refused without a password or certificate; the port
+#                        closes with the server, also with a connection open,
+#                        and is back after the background worker restarts; an
+#                        address in use is reported and raft runs without it
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
-# PG_CONFIG names.  The TLS step needs the openssl command.
+# PG_CONFIG names.  The TLS and client port steps need the openssl command,
+# and the latter curl.
 #
 #   PG_CONFIG   pg_config of that installation (default: from PATH)
 #   WORKDIR     where the servers live (default: a new temporary directory,
 #               removed on success)
 #   BASEPORT    first of the ports used (default 56400); the test uses
-#               BASEPORT+1..4 for PostgreSQL and +101..104 for raft peers
+#               BASEPORT+1..4 for PostgreSQL, +101..104 for raft peers and
+#               +204 for the client port
 #   EXTRA_CONF  file appended to every postgresql.conf, e.g. to load pgraft
 #               from a non-standard location
 #
@@ -1680,23 +1688,24 @@ logged_since 4 "$set_mark" \
     && pass "the error names both removed settings" \
     || fail "the error does not name the removed settings"
 
-# Without them it starts.  A reserved setting is warned about, and a name
+# Without them it starts.  A client URL to advertise is warned about when
+# there is no client port, and a name
 # pgraft does not define is discarded with a warning.
 grep -v -E '^pgraft\.(max_snapshots|metrics) ' "$(datadir 4)/postgresql.conf" \
     > "$WORKDIR/node4.conf"
 mv "$WORKDIR/node4.conf" "$(datadir 4)/postgresql.conf"
 cat >> "$(datadir 4)/postgresql.conf" <<EOF
-pgraft.listen_client_urls = 'http://127.0.0.1:2379'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2379'
 pgraft.no_such_setting = 1
 EOF
 set_mark=$(log_lines 4)
 start_node 4
 if q 4 "SELECT 1" >/dev/null 2>&1; then
     pass "the server starts once the removed settings are gone"
-    wait_for 30 "the warning about the reserved setting" logged_since 4 "$set_mark" \
-            '"pgraft.listen_client_urls" is set but has no effect' \
-        && pass "the reserved setting is reported as having no effect" \
-        || fail "the reserved setting is not reported"
+    wait_for 30 "the warning about the client URL" logged_since 4 "$set_mark" \
+            'pgraft.listen_client_urls is empty, so no client port is opened' \
+        && pass "a client URL without a client port is reported" \
+        || fail "a client URL without a client port is not reported"
     logged_since 4 "$set_mark" 'invalid configuration parameter name "pgraft.no_such_setting"' \
         && pass "a setting pgraft does not define is reported" \
         || fail "a setting pgraft does not define is not reported"
@@ -2219,6 +2228,125 @@ if leader=$(wait_node_leader 60 1 2 3); then
     consistent_everywhere cr_lag new "once the nodes are connected again"
 else
     fail "no leader agreed by all three nodes after the transfer"
+fi
+
+# ---------------------------------------------------------------------------
+log "20. client port"
+# Node 4 is a cluster of its own again.
+CLIENTPORT=$((BASEPORT + 204))
+PASSWORDS=$WORKDIR/client_passwords
+
+# client_status CURL_ARGS...: the HTTP status of a request, 000 if there was
+# no answer.
+client_status() {
+    curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$@"
+}
+# shellcheck disable=SC2329  # called through wait_for
+client_status_is() {
+    local want=$1
+    shift
+    [ "$(client_status "$@")" = "$want" ]
+}
+# client_node SETTINGS...: configure and start a fresh node 4 with SETTINGS.
+client_node() {
+    create_node 4
+    configure 4 new client-test 4
+    printf '%s\n' "$@" >> "$(datadir 4)/postgresql.conf"
+    client_mark=0
+    [ -f "$WORKDIR/node4.log" ] && client_mark=$(log_lines 4)
+    start_node 4
+    q 4 "CREATE EXTENSION pgraft" >/dev/null
+}
+
+if ! command -v curl >/dev/null 2>&1; then
+    fail "the curl command is needed to test the client port"
+elif [ ! -f "$CERTDIR/node1.crt" ]; then
+    fail "there are no certificates to test the client port with"
+else
+    printf 'patroni:client secret\n' > "$PASSWORDS"
+    chmod 600 "$PASSWORDS"
+    health="http://127.0.0.1:$CLIENTPORT/health"
+
+    client_node "pgraft.listen_client_urls = 'http://127.0.0.1:$CLIENTPORT'" \
+                "pgraft.client_api_password_file = '$PASSWORDS'"
+    wait_for 60 "a health answer over HTTP" \
+            client_status_is 200 -u 'patroni:client secret' "$health" \
+        && pass "a health request is answered over HTTP" \
+        || fail "no health answer over HTTP"
+    r=$(client_status "$health")
+    [ "$r" = 401 ] && pass "a client without a password is refused" \
+                   || fail "a client without a password got status $r"
+    r=$(client_status -u patroni:wrong "$health")
+    [ "$r" = 401 ] && pass "a client with a wrong password is refused" \
+                   || fail "a client with a wrong password got status $r"
+    logged_since 4 "$client_mark" 'client secret' \
+        && fail "the password is in the server log" \
+        || pass "the password is not in the server log"
+
+    # Each request goes through the background worker, which must wake for it
+    # and not at the end of its 100 ms sleep.
+    t0=$(date +%s)
+    curl -s -o /dev/null --max-time 30 -u 'patroni:client secret' "$health?n=[1-100]"
+    took=$(( $(date +%s) - t0 ))
+    [ "$took" -le 4 ] && pass "100 requests in turn took ${took}s" \
+                      || fail "100 requests in turn took ${took}s"
+
+    # The port is back once the worker is.
+    pid=$(worker_pid 4)
+    kill -TERM "$pid"
+    wait_for 15 "the client port to close with the worker" \
+            client_status_is 000 "$health" \
+        && pass "the port closes when the worker ends" \
+        || fail "the port is open without the worker"
+    wait_for 60 "the client port to come back" \
+            client_status_is 200 -u 'patroni:client secret' "$health" \
+        && pass "the port is back after the worker restarted" \
+        || fail "the port is not back after the worker restarted"
+
+    # A connection that says nothing must not hold up the shutdown.
+    exec 9<> "/dev/tcp/127.0.0.1/$CLIENTPORT"
+    t0=$(date +%s)
+    stop_node 4
+    took=$(( $(date +%s) - t0 ))
+    exec 9>&-
+    [ "$took" -le 10 ] && pass "the server stopped in ${took}s with a client connected" \
+                       || fail "the server took ${took}s to stop with a client connected"
+    r=$(client_status "$health")
+    [ "$r" = 000 ] && pass "the port is closed after the shutdown" \
+                   || fail "the port answered $r after the shutdown"
+
+    # HTTPS with client certificates.
+    client_node "pgraft.listen_client_urls = 'https://127.0.0.1:$CLIENTPORT'" \
+                "pgraft.client_api_cert_file = '$CERTDIR/node1.crt'" \
+                "pgraft.client_api_key_file = '$CERTDIR/node1.key'" \
+                "pgraft.client_api_trusted_ca_file = '$CERTDIR/ca.crt'" \
+                "pgraft.client_api_cert_auth = on"
+    health="https://127.0.0.1:$CLIENTPORT/health"
+    wait_for 60 "a health answer over HTTPS" \
+            client_status_is 200 --cacert "$CERTDIR/ca.crt" \
+            --cert "$CERTDIR/node2.crt" --key "$CERTDIR/node2.key" "$health" \
+        && pass "a health request is answered over HTTPS" \
+        || fail "no health answer over HTTPS"
+    r=$(client_status --cacert "$CERTDIR/ca.crt" "$health")
+    [ "$r" = 000 ] && pass "a client without a certificate is refused" \
+                   || fail "a client without a certificate got status $r"
+    r=$(client_status --cacert "$CERTDIR/ca.crt" \
+            --cert "$CERTDIR/rogue.crt" --key "$CERTDIR/rogue.key" "$health")
+    [ "$r" = 000 ] && pass "a client with a certificate from another CA is refused" \
+                   || fail "a client with a certificate from another CA got status $r"
+    stop_node 4
+
+    # The raft port of node 1 is taken.
+    client_node "pgraft.listen_client_urls = 'http://127.0.0.1:$(peerport 1)'"
+    wait_for 60 "the address in use to be reported" logged_since 4 "$client_mark" \
+            'could not open the client port: .*address already in use' \
+        && pass "an address in use is reported" \
+        || fail "an address in use is not reported"
+    wait_for 60 "node4 to lead without its client port" is_leader 4 \
+        && [ "$(q 4 "SELECT pgraft.kv_put('no_port', 'yes')")" = t ] \
+        && pass "raft runs without the client port" \
+        || fail "raft does not run without the client port"
+    stop_node 4
 fi
 
 # ---------------------------------------------------------------------------

@@ -32,7 +32,7 @@ make PG_CONFIG=/path/to/pg_config
 
 The build process:
 
-1. **Builds the Go library** (`src/pgraft_go.go`) into `src/pgraft_go.so`
+1. **Builds the Go library** (`src/*.go`) into `src/pgraft_go.so`
    (`src/pgraft_go.dylib` on macOS), with `-mod=readonly` so that
    `src/go.mod` and `src/go.sum` are used exactly as committed
 2. **Compiles the C sources** (`src/*.c`) to object files
@@ -135,7 +135,7 @@ psql -c "SELECT pgraft.get_worker_state();"
 For faster development, you can rebuild only changed files:
 
 `make` rebuilds only what changed. The Go library is rebuilt when
-`src/pgraft_go.go`, `src/go.mod` or `src/go.sum` changes, and every C
+a Go file, `src/go.mod` or `src/go.sum` changes, and every C
 object depends on it, so a Go change also recompiles the C sources.
 
 ## Code Organization
@@ -154,6 +154,7 @@ object depends on it, so a Go change also recompiles the C sources.
 | `pgraft_kv_sql.c` | KV SQL interface |
 | `pgraft_util.c` | Utility functions |
 | `pgraft_go.c` | CGO wrapper for Go library |
+| `pgraft_client.c` | Serves requests from the client port in the worker |
 
 ### Header Files (`include/`)
 
@@ -169,7 +170,22 @@ object depends on it, so a Go change also recompiles the C sources.
 
 ### Go Implementation
 
-- `src/pgraft_go.go` - Complete Raft implementation (2900+ lines)
+- `src/pgraft_go.go` - Raft and the peer transport
+- `src/client_config.go` - Settings, TLS and authentication of the client port
+- `src/client_server.go` - HTTP server: endpoints, limits, streams, shutdown
+- `src/client_queue.go` - Queue from HTTP requests to the background worker
+- `src/client_export.go` - Functions the worker calls to run the client port
+
+Goroutines run on threads PostgreSQL does not know and must not call any
+PostgreSQL function. Code that serves HTTP therefore does not import
+`"C"`: what needs the key/value store is put in the queue with
+`workerQueue.do()`, and the worker serves it on its own thread, in
+`src/pgraft_client.c`. A pipe that the worker waits on together with its
+latch wakes it. To add an endpoint, add a route in `clientRoutes()`, and,
+if it needs the store, a `PGRAFT_CLIENT_REQ_*` constant and a handler in
+`pgraft_client.c`. `go test` fails if an HTTP file imports `"C"` or if
+the Go layer calls a C function that is not one of the `*_from_go`
+callbacks, or one that uses `elog`, `palloc`, locks or the like.
 
 ## Coding Standards
 

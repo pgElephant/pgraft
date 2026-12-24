@@ -164,23 +164,15 @@ pgraft_init_from_gucs(void)
 		return -1;
 	}
 	
-	/* Parse pgraft_guc_listen_client_urls into host/port */
-	if (pgraft_guc_listen_client_urls && strlen(pgraft_guc_listen_client_urls) > 0)
-	{
-		if (!pgraft_parse_url(pgraft_guc_listen_client_urls, &config.listen_client_host, &config.listen_client_port))
-		{
-			elog(WARNING, "pgraft: failed to parse pgraft_guc_listen_client_urls: %s", pgraft_guc_listen_client_urls);
-		}
-	}
-	
-	/* Parse pgraft_guc_advertise_client_urls into host/port */
-	if (pgraft_guc_advertise_client_urls && strlen(pgraft_guc_advertise_client_urls) > 0)
-	{
-		if (!pgraft_parse_url(pgraft_guc_advertise_client_urls, &config.advertise_client_host, &config.advertise_client_port))
-		{
-			elog(WARNING, "pgraft: failed to parse pgraft_guc_advertise_client_urls: %s", pgraft_guc_advertise_client_urls);
-		}
-	}
+	config.listen_client_urls = pgraft_guc_listen_client_urls;
+	config.advertise_client_urls = pgraft_guc_advertise_client_urls;
+	config.client_api_cert_file = pgraft_guc_client_api_cert_file;
+	config.client_api_key_file = pgraft_guc_client_api_key_file;
+	config.client_api_trusted_ca_file = pgraft_guc_client_api_trusted_ca_file;
+	config.client_api_cert_auth = pgraft_guc_client_api_cert_auth ? 1 : 0;
+	config.client_api_password_file = pgraft_guc_client_api_password_file;
+	config.client_api_max_connections = pgraft_guc_client_api_max_connections;
+	config.client_api_request_timeout = pgraft_guc_client_api_request_timeout;
 	
 	config.election_timeout = pgraft_guc_election_timeout;
 	config.heartbeat_interval = pgraft_guc_heartbeat_interval;

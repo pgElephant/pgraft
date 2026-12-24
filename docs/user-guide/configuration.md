@@ -278,29 +278,141 @@ Messages from the rest of pgraft, which start with `pgraft:`, are
 ordinary PostgreSQL log messages. Use the server's own settings
 (`log_min_messages` and so on) for them.
 
-## Reserved Settings
+## Client Port
 
-pgraft does not listen for clients; it is used over SQL. Two parameters
-are reserved for a client listener that a later release may add, and
-are empty by default. Leave them empty. Nothing listens at the address
-they name, and when the background worker starts it logs a warning for
-each one that is set, so that it is not mistaken for a setting that
-does something.
+pgraft can answer HTTP requests from programs that are not PostgreSQL
+sessions. The port is off by default. It is opened by the background
+worker, once raft is up, when `pgraft.listen_client_urls` is set.
+
+At present it answers one request, `GET /health`. The answer is
+`{"health":"true","reason":""}` with status 200 if the node knows a raft
+leader and its background worker responds, and status 503 with
+`"health":"false"` and a reason otherwise.
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
 | `pgraft.listen_client_urls` | string | empty | postmaster |
 | `pgraft.advertise_client_urls` | string | empty | postmaster |
+| `pgraft.client_api_cert_file` | string | empty | postmaster |
+| `pgraft.client_api_key_file` | string | empty | postmaster |
+| `pgraft.client_api_trusted_ca_file` | string | empty | postmaster |
+| `pgraft.client_api_cert_auth` | boolean | `off` | postmaster |
+| `pgraft.client_api_password_file` | string | empty | postmaster |
+| `pgraft.client_api_max_connections` | integer | `200` (1 to 10000) | postmaster |
+| `pgraft.client_api_request_timeout` | integer (ms) | `10000` (100 to 3600000) | postmaster |
 
 `pgraft.listen_client_urls`
-:   Not used.
+:   Comma-separated list of URLs to listen on, for example
+    `https://10.0.0.1:2379,http://127.0.0.1:2379`. Each has a host and a
+    port and nothing after them. `https://` URLs use TLS and `http://`
+    URLs do not. `0.0.0.0` and `[::]` stand for every address of the
+    host.
 
 `pgraft.advertise_client_urls`
-:   Not used, except that the views `pgraft.member_list`,
+:   Comma-separated list of the URLs under which clients reach this
+    member, for when they differ from the listen URLs. Empty means the
+    listen URLs that name an address. The views `pgraft.member_list`,
     `pgraft.member_list_legacy`, `pgraft.endpoint_status` and
-    `pgraft.endpoint_health` show its value as this node's client URL.
+    `pgraft.endpoint_health` show the value of this setting as this
+    node's client URL. It does not open a port by itself, and a warning
+    in the server log says so if it is set without
+    `pgraft.listen_client_urls`.
 
-These are the only parameters pgraft accepts without acting on them.
+`pgraft.client_api_cert_file`, `pgraft.client_api_key_file`
+:   The certificate of the client port and its private key, as PEM files.
+    Needed for an `https://` URL. TLS 1.2 or later is used.
+
+`pgraft.client_api_trusted_ca_file`, `pgraft.client_api_cert_auth`
+:   With `pgraft.client_api_cert_auth = on`, a client is authenticated by
+    a certificate signed by an authority in
+    `pgraft.client_api_trusted_ca_file`.
+
+`pgraft.client_api_password_file`
+:   File with the names and passwords of clients; see below.
+
+`pgraft.client_api_max_connections`
+:   Most connections open at a time, over all listen URLs. A connection
+    beyond that is closed at once.
+
+`pgraft.client_api_request_timeout`
+:   Longest time a request may take. The request header, the request body
+    and the answer each have to be transferred within this time as well.
+
+The names with `client_api` belong to this port only.
+`pgraft.client_cert_file`, `pgraft.client_key_file`,
+`pgraft.client_cert_auth`, `pgraft.cert_file`, `pgraft.key_file` and
+`pgraft.trusted_ca_file` configure the
+[peer transport](#tls-for-the-peer-transport) and have no effect here.
+
+### Client Authentication
+
+Without `pgraft.client_api_cert_auth` and
+`pgraft.client_api_password_file`, everyone who can connect to the port
+is served. The server log warns about that for every address that is not
+a loopback address.
+
+With `pgraft.client_api_cert_auth` alone, every client must present a
+valid certificate, and all listen URLs must be `https://`. With
+`pgraft.client_api_password_file` alone, every client must send a valid
+user name and password, or a token. With both, a client needs one of the
+two: a certificate, **or** a password or token. Every authenticated
+client may do the same.
+
+The password file has one user on each line, as `name:password`. The
+password is everything after the first colon. Empty lines and lines that
+start with `#` are ignored. The file must belong to the operating system
+user that runs PostgreSQL and be inaccessible to others (mode 0600); if
+root owns it, its group may read it (0640). Use the same file on every
+node.
+
+```bash
+install -m 600 /dev/null /etc/pgraft/client_passwords
+echo 'patroni:a long random password' > /etc/pgraft/client_passwords
+```
+
+A client sends the name and password with HTTP basic authentication, or
+a token, which is the name and an expiry time signed with a key made of
+the password and `pgraft.initial_cluster_token`. A token is valid for one
+hour on every node that has the same password for the user, and ends when
+the password is changed.
+
+Users are listed in a file and are not PostgreSQL roles. The background
+worker has no connection to a database in which to look up a role, and a
+program that manages failover needs the port while no primary is running
+on which roles could be changed. A file also keeps the passwords out of
+`postgresql.conf` and `SHOW`.
+
+Passwords and tokens can be read on the network unless TLS is used. The
+server log warns about an `http://` URL that is not on a loopback address
+when a password file is set.
+
+Requests that a browser sends for a web page, which carry an `Origin`
+header, are refused.
+
+### When the Port Cannot Be Opened
+
+Settings that cannot take effect stop raft from starting; see
+[Startup Checks](#startup-checks). An address that cannot be bound, for
+example because another process uses it, does not: the node takes part in
+the cluster, the server log has a warning that starts with
+`pgraft: could not open the client port`, and the worker tries again every
+five seconds. The warning is repeated about once a minute.
+
+The files are read when the worker starts. Restart the server to load a
+renewed certificate or a changed password file.
+
+Example:
+
+```ini
+pgraft.listen_client_urls = 'https://10.0.0.1:2379'
+pgraft.client_api_cert_file = '/etc/pgraft/tls/node1.crt'
+pgraft.client_api_key_file = '/etc/pgraft/tls/node1.key'
+pgraft.client_api_password_file = '/etc/pgraft/client_passwords'
+```
+
+```bash
+curl --cacert /etc/pgraft/tls/ca.crt -u patroni https://10.0.0.1:2379/health
+```
 
 ## Settings Removed in 3.0
 
@@ -322,7 +434,7 @@ changes nothing else, because they had no effect.
 | `pgraft.batch_size`, `pgraft.max_batch_delay` | None. |
 | `pgraft.peer_cert_allowed_cn`, `pgraft.peer_cert_allowed_hostname` | None. A peer is accepted if its certificate is signed by `pgraft.trusted_ca_file`. |
 | `pgraft.cipher_suites` | None. The peer transport uses TLS 1.3, whose cipher suites are not configurable. |
-| `pgraft.cors`, `pgraft.host_whitelist` | None. There is no HTTP listener. |
+| `pgraft.cors`, `pgraft.host_whitelist` | None. The client port refuses requests from web pages. |
 
 Four settings that used to do nothing now act: `pgraft.log_level` (see
 [Logging](#logging)), `pgraft.max_log_entries` (see
@@ -336,8 +448,11 @@ them, check that the value is what you want before upgrading.
 `fatal`, is not accepted.
 
 `pgraft.listen_client_urls` and `pgraft.advertise_client_urls` used to
-default to `http://localhost:2379` and are now empty by default; see
-[Reserved Settings](#reserved-settings).
+default to `http://localhost:2379` and did nothing. They are now empty by
+default, and no client port is opened unless you set the first. If your
+configuration sets `pgraft.listen_client_urls`, the port is opened after
+the upgrade: remove the setting if you do not want that, or see
+[Client Port](#client-port) for how to protect it.
 
 ## TLS for the Peer Transport
 
@@ -466,6 +581,15 @@ fails to start, with a message in the server log, if:
   them, `pgraft.client_cert_auth` is on without
   `pgraft.trusted_ca_file`, or a certificate, key or CA file cannot be
   read;
+- the settings of the client port cannot take effect: a client URL is
+  not of the form `http://host:port` or `https://host:port`, an
+  `https://` URL lacks a certificate or key, TLS is configured without an
+  `https://` URL, `pgraft.client_api_cert_auth` is on without
+  `pgraft.client_api_trusted_ca_file` or the other way round, it is on
+  with an `http://` URL and no password file,
+  `pgraft.advertise_client_urls` has a wildcard address, or a file cannot
+  be read, is not valid or, for the password file, is accessible to
+  others;
 - `pgraft.force_new_cluster` is on and another member still answers at
   its peer address, or this node has no raft state to recover from.
 

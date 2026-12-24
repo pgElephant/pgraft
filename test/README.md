@@ -21,10 +21,11 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/single-node.sh
 
 ```bash
 cd src
-go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go timing_test.go read_index_test.go
+go test -race -count=1 ./*.go
 ```
 
-On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
+Name the files as shown: `go test .` would also compile the C sources in
+the directory. On Linux, add `CGO_LDFLAGS=-Wl,--unresolved-symbols=ignore-all`. The C
 functions the Go layer calls come from the PostgreSQL module that loads
 it, so the stand-alone test binary must link without them. The tests do
 not call them.
@@ -46,6 +47,14 @@ and TLS for the peer transport: mutual certificate authentication, refusal of a 
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.
 
+`client_test.go` covers the client port: its settings, start, stop with
+connections and streams open, a second start on the same address, TLS,
+refusal of clients without a valid certificate, password or token, the
+limits on request size, connections and time, a panic in a handler, and
+the queue to the background worker. It also checks that the code that
+serves HTTP does not call C, and that the C functions the rest of the Go
+layer calls are only those written for any thread.
+
 ## Regression tests
 
 `make installcheck` runs the pg_regress suite in `test/sql` against a
@@ -61,7 +70,8 @@ checks:
 - that `pgraft.write_timeout` can be set by any role
 - that the removed settings are gone and a `pgraft.*` name that is not
   a setting is an error, and the defaults of `pgraft.log_level`,
-  `pgraft.max_log_entries` and the reserved client URL settings
+  `pgraft.max_log_entries`, the client URL settings and those of the
+  client port
 - the key/value store: a value of 120 kB, keys listed in byte order, the
   refusal of an entry larger than `pgraft.max_request_bytes`, and the
   store's size returning to what it was once the keys are deleted
@@ -143,7 +153,8 @@ the learner checks, and checks:
   written there
 - settings: `pgraft.log_level` and `pgraft.max_log_entries` taking
   effect on a reload, a server that does not start with a removed
-  setting in its configuration, and the warning for a reserved one
+  setting in its configuration, and the warning for an advertised client
+  URL without a client port
 - member IDs: a cluster numbered by position, as 2.0 left it, keeps its
   IDs and then runs with the list in a different order on every node; a
   node whose list gives it another ID is refused; and three fresh nodes
@@ -161,9 +172,14 @@ the learner checks, and checks:
   on every node, also right after a membership change or a leadership
   transfer with no write since; and on a leader cut off from the others
   they fail, while plain reads still work
+- the client port: a health request over HTTP with a password and over
+  HTTPS with a client certificate, refusal without either, the port
+  closed after a shutdown with a connection open and back after a restart
+  of the background worker, and an address in use, which is reported
+  while raft runs
 
-It needs no running server, and the `openssl` command for the TLS
-certificates. The comment at the top of the script lists
+It needs no running server, the `openssl` command for the TLS
+certificates and `curl` for the client port. The comment at the top of the script lists
 its settings: `PG_CONFIG`, `WORKDIR`, `BASEPORT` and `EXTRA_CONF`.
 
 ```bash

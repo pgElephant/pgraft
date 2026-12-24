@@ -72,6 +72,13 @@ static pgraft_go_get_stats_func pgraft_go_get_stats_ptr = NULL;
 typedef int (*pgraft_go_apply_settings_func) (int tick_interval, int election_timeout,
 											  int heartbeat_interval, int snapshot_count);
 static pgraft_go_apply_settings_func pgraft_go_apply_settings_ptr = NULL;
+typedef int (*pgraft_go_client_start_func) (int *wake_fd, char *reason, unsigned long reason_size);
+static pgraft_go_client_start_func pgraft_go_client_start_ptr = NULL;
+typedef int (*pgraft_go_client_next_func) (unsigned long long applied, pgraft_client_request *req);
+static pgraft_go_client_next_func pgraft_go_client_next_ptr = NULL;
+typedef void (*pgraft_go_client_complete_func) (unsigned long long id, int status,
+												const char *data, unsigned long len);
+static pgraft_go_client_complete_func pgraft_go_client_complete_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -111,6 +118,9 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_tick_ptr = NULL;
 	pgraft_go_get_stats_ptr = NULL;
 	pgraft_go_apply_settings_ptr = NULL;
+	pgraft_go_client_start_ptr = NULL;
+	pgraft_go_client_next_ptr = NULL;
+	pgraft_go_client_complete_ptr = NULL;
 }
 
 /*
@@ -883,6 +893,60 @@ pgraft_go_apply_settings(int tick_interval, int election_timeout,
 
 	return pgraft_go_apply_settings_ptr(tick_interval, election_timeout,
 										heartbeat_interval, snapshot_count);
+}
+
+/*
+ * Open the client port.  Returns 0 and sets *wake_fd to a descriptor that is
+ * readable while requests wait, 1 if no client port is configured, or -1 with
+ * the reason.
+ */
+int
+pgraft_go_client_start(int *wake_fd, char *reason, size_t reason_size)
+{
+	reason[0] = '\0';
+	if (!pgraft_go_is_loaded())
+	{
+		strlcpy(reason, "the Go library is not loaded", reason_size);
+		return -1;
+	}
+
+	/* All three or none, so that the other two need no check of their own. */
+	if (pgraft_go_client_start_ptr == NULL)
+	{
+		pgraft_go_client_next_ptr = (pgraft_go_client_next_func)
+			dlsym(go_lib_handle, "pgraft_go_client_next");
+		pgraft_go_client_complete_ptr = (pgraft_go_client_complete_func)
+			dlsym(go_lib_handle, "pgraft_go_client_complete");
+		if (pgraft_go_client_next_ptr != NULL && pgraft_go_client_complete_ptr != NULL)
+			pgraft_go_client_start_ptr = (pgraft_go_client_start_func)
+				dlsym(go_lib_handle, "pgraft_go_client_start");
+		if (pgraft_go_client_start_ptr == NULL)
+		{
+			strlcpy(reason, "the Go library has no client server", reason_size);
+			return -1;
+		}
+	}
+
+	return pgraft_go_client_start_ptr(wake_fd, reason, (unsigned long) reason_size);
+}
+
+/*
+ * Take the next request from a client that a store which reflects the raft
+ * log up to "applied" can serve.  Returns false if there is none.  Only for use
+ * after pgraft_go_client_start() has returned 0.
+ */
+bool
+pgraft_go_client_next(uint64 applied, pgraft_client_request *req)
+{
+	return pgraft_go_client_next_ptr((unsigned long long) applied, req) != 0;
+}
+
+/* Deliver the answer to a request; data is copied. */
+void
+pgraft_go_client_complete(uint64 id, int status, const char *data, size_t len)
+{
+	pgraft_go_client_complete_ptr((unsigned long long) id, status, data,
+								  (unsigned long) len);
 }
 
 int

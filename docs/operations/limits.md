@@ -183,8 +183,23 @@ to find the cause.
 ## Network and Security
 
 - The raft peer listener binds to the host and port in
-  `pgraft.listen_peer_urls`. The client and metrics URL settings open no
-  listener.
+  `pgraft.listen_peer_urls`. No client port is open unless
+  `pgraft.listen_client_urls` is set.
+- The client port has settings of its own for TLS and authentication; see
+  [Client Port](../user-guide/configuration.md#client-port). Without
+  authentication it serves everyone who can connect.
+- The client port speaks HTTP/1.1. It accepts request headers of up to 32
+  kB, request bodies of up to four thirds of `pgraft.max_request_bytes`
+  plus 512 kB, `pgraft.client_api_max_connections` connections, and gives
+  a request `pgraft.client_api_request_timeout`. An idle connection is
+  closed after two minutes. Requests are held in the memory of the
+  background worker, so the first two limits and the number of
+  connections bound what clients can make it use.
+- Requests to the client port that need the key/value store are served by
+  the background worker one at a time, between its other work. While it
+  waits for a write made over SQL to be committed, they wait too.
+- At a shutdown the client port is closed first, and requests still in
+  progress are ended after at most about a second.
 - Peers authenticate each other with an HMAC handshake keyed by
   `pgraft.initial_cluster_token`; every node must use the same token.
   Choose a token that is hard to guess and keep it out of world-readable
@@ -296,7 +311,7 @@ to find the cause.
 - `pgraft.peer_stats` has rows only on the leader.
 - Commit time is measured only on the leader, for at most 65536 entries
   awaiting commit at once.
-- There is no Prometheus or other HTTP endpoint.
+- There is no Prometheus endpoint.
 
 ## Quorum
 

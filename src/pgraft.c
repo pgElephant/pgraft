@@ -48,6 +48,7 @@
 #include "../include/pgraft_apply.h"
 #include "../include/pgraft_stats.h"
 #include "../include/pgraft_read.h"
+#include "../include/pgraft_client.h"
 
 /* Function declarations */
 /* Forward declarations */
@@ -956,6 +957,45 @@ pgraft_worker_save_kv(int code, Datum arg)
 }
 
 /*
+ * Sleep until the latch is set or PGRAFT_WORKER_NAP_MS has passed, serving
+ * requests from the client port as they arrive.
+ *
+ * The requests are served in here, and not by returning, so that the cadence
+ * of the main loop, which counts its rounds, does not depend on how many
+ * there are.  Committed entries are applied first, because a request may be
+ * waiting for one.
+ */
+static void
+pgraft_worker_nap(void)
+{
+	pgsocket	wake_fd = pgraft_client_wake_fd();
+	TimestampTz end = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+												  PGRAFT_WORKER_NAP_MS);
+	long		timeout = PGRAFT_WORKER_NAP_MS;
+	int			events = WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH;
+
+	if (wake_fd != PGINVALID_SOCKET)
+		events |= WL_SOCKET_READABLE;
+
+	while (timeout > 0)
+	{
+		int			rc;
+
+		rc = WaitLatchOrSocket(MyLatch, events, wake_fd, timeout,
+							   pgraft_wait_event_worker_main());
+		if (rc & WL_LATCH_SET)
+			break;
+		if (!(rc & WL_SOCKET_READABLE))
+			break;
+
+		pgraft_worker_apply_committed();
+		pgraft_client_serve();
+		timeout = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), end);
+	}
+	ResetLatch(MyLatch);
+}
+
+/*
  * Background worker main function
  * This function must be exported for PostgreSQL background workers
  */
@@ -1011,8 +1051,6 @@ pgraft_main(Datum main_arg)
 	pgraft_kv_startup();
 	before_shmem_exit(pgraft_worker_save_kv, (Datum) 0);
 
-	/* Say which settings are set but do nothing, before raft starts. */
-	pgraft_warn_reserved_settings();
 	pgraft_warn_force_new_cluster();
 
 	/*
@@ -1091,6 +1129,9 @@ pgraft_main(Datum main_arg)
 	while (state->status != WORKER_STATUS_STOPPED)
 	{
 		CHECK_FOR_INTERRUPTS();
+
+		/* Open the client port, now that raft is up. */
+		pgraft_client_start();
 
 		if (ConfigReloadPending)
 		{
@@ -1185,11 +1226,7 @@ pgraft_main(Datum main_arg)
 		 * a newly queued command wakes us immediately instead of after the
 		 * remainder of a fixed delay.
 		 */
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 PGRAFT_WORKER_NAP_MS,
-						 pgraft_wait_event_worker_main());
-		ResetLatch(MyLatch);
+		pgraft_worker_nap();
 
 		sleep_count++;
 

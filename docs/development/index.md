@@ -75,7 +75,9 @@ pgraft/
 │   ├── pgraft_log.c       # Log replication
 │   ├── pgraft_kv.c        # Key-value store
 │   ├── pgraft_util.c      # Utilities
-│   └── pgraft_go.go       # Go Raft implementation
+│   ├── pgraft_client.c    # Worker side of the client port
+│   ├── pgraft_go.go       # Go Raft implementation
+│   └── client_*.go        # Client port: HTTP server and request queue
 ├── include/               # Header files
 │   ├── pgraft_core.h
 │   ├── pgraft_go.h

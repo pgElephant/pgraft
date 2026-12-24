@@ -62,7 +62,8 @@ jobs:
     # The C functions the Go layer calls are provided by the PostgreSQL module
     # that loads it, so a stand-alone test binary is linked with them
     # unresolved; the tests do not call them.  macOS gets the same effect from
-    # the #cgo darwin LDFLAGS line in pgraft_go.go.
+    # the #cgo darwin LDFLAGS line in pgraft_go.go.  The Go files are named
+    # because cgo would compile the C sources in the same directory as well.
     env:
       CGO_LDFLAGS: -Wl,--unresolved-symbols=ignore-all
     steps:
@@ -76,12 +77,12 @@ jobs:
           cache-dependency-path: src/go.sum
 
       - name: go vet
-        run: go vet pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go timing_test.go read_index_test.go
+        run: go vet ./*.go
 
       # The raft goroutines, the tick goroutine and the cgo entry points share
       # state, hence the race detector.
       - name: go test
-        run: go test -race -count=1 pgraft_go.go wal_test.go nodes_test.go transfer_test.go recovery_test.go tls_test.go stats_test.go learner_test.go settings_test.go timing_test.go read_index_test.go
+        run: go test -race -count=1 ./*.go
 
   test:
     name: PostgreSQL ${{ matrix.postgresql }}

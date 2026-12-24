@@ -68,8 +68,8 @@ SET pgraft.metrics = 'basic';
 SHOW pgraft.max_snapshots;
 SET pgraft.no_such_setting = 1;
 
--- The ones that were kept: two now act, two are reserved for a client
--- listener and default to empty.
+-- The ones that were kept now act.  With no client URL there is no client
+-- port.
 SELECT name || ': ' || vartype || ', ' || context || ', default '
        || quote_literal(boot_val) AS setting
   FROM pg_settings
@@ -91,4 +91,14 @@ SHOW pgraft.max_log_entries;
 SELECT name, context, unit, min_val, max_val, boot_val
   FROM pg_settings
  WHERE name IN ('pgraft.tick_interval', 'pgraft.worker_restart_delay')
+ ORDER BY name;
+
+--
+-- The settings of the client port.  All need a restart.
+--
+SELECT name || ': ' || vartype || ', default ' || quote_literal(boot_val)
+       || coalesce(', ' || min_val || ' to ' || max_val, '')
+       || coalesce(' ' || unit, '') AS setting
+  FROM pg_settings
+ WHERE name LIKE 'pgraft.client\_api\_%' AND context = 'postmaster'
  ORDER BY name;

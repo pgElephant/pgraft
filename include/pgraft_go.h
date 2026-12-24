@@ -3,6 +3,8 @@
 
 #include "postgres.h"
 
+#include "pgraft_client_go.h"
+
 /* Cluster member structure - parsed from initial_cluster */
 typedef struct pgraft_go_cluster_member {
 	char   *name;          /* Member name (e.g., "primary1") */
@@ -27,13 +29,20 @@ typedef struct pgraft_go_config {
 	int		force_new_cluster;
 	char   *name;
 	
-	/* Parsed URLs - split into host/port */
+	/* Parsed URL - split into host/port */
 	char   *listen_peer_host;
 	int		listen_peer_port;
-	char   *listen_client_host;
-	int		listen_client_port;
-	char   *advertise_client_host;
-	int		advertise_client_port;
+
+	/* The client port; the Go layer parses these itself (client_config.go) */
+	char   *listen_client_urls;
+	char   *advertise_client_urls;
+	char   *client_api_cert_file;
+	char   *client_api_key_file;
+	char   *client_api_trusted_ca_file;
+	int		client_api_cert_auth;
+	char   *client_api_password_file;
+	int		client_api_max_connections;
+	int		client_api_request_timeout;
 	int		election_timeout;
 	int		heartbeat_interval;
 	int		tick_interval;
@@ -125,6 +134,12 @@ extern int64_t pgraft_go_get_node_id(void);
 extern int pgraft_go_tick(void);  /* Worker-driven tick function */
 extern int pgraft_go_apply_settings(int tick_interval, int election_timeout,
 									int heartbeat_interval, int snapshot_count);
+
+/* The client port and its requests (see client_export.go) */
+extern int pgraft_go_client_start(int *wake_fd, char *reason, size_t reason_size);
+extern bool pgraft_go_client_next(uint64 applied, pgraft_client_request *req);
+extern void pgraft_go_client_complete(uint64 id, int status, const char *data, size_t len);
+
 extern void cleanup_pgraft(void);
 
 /* C-side Go library management functions */

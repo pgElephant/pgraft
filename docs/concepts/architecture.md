@@ -225,7 +225,9 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 ### 1. Network Security
 - TCP connections between peers
 - Configurable IP addresses and ports
-- No built-in encryption (relies on network-level security)
+- Optional TLS between peers
+- Optional client port over HTTP or HTTPS, off by default, with
+  certificates or passwords for authentication
 
 ### 2. Access Control
 - PostgreSQL's native authentication

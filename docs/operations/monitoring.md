@@ -254,7 +254,8 @@ psql -f monitoring.sql >> pgraft_metrics.csv
 ## External Monitoring Systems
 
 pgraft does not expose a Prometheus (or any other HTTP) metrics
-endpoint. To monitor pgraft from Prometheus or a similar
+endpoint; the client port answers a
+[health request](#health-check-endpoint) only. To monitor pgraft from Prometheus or a similar
 system, have a SQL exporter poll the functions and views on this page,
 for example `pgraft.is_leader()`, `pgraft.get_term()`,
 `pgraft.get_leader()`, `pgraft.stats` and `pgraft.peer_stats`. The
@@ -350,7 +351,18 @@ FROM pgraft.log_get_stats();
 
 ## Health Check Endpoint
 
-Create a health check function for load balancers:
+With `pgraft.listen_client_urls` set, `GET /health` on the client port
+answers with status 200 if the node knows a raft leader and its
+background worker responds, and with 503 otherwise. It needs the same
+authentication as every request; see
+[Client Port](../user-guide/configuration.md#client-port).
+
+```bash
+curl http://127.0.0.1:2379/health
+# {"health":"true","reason":""}
+```
+
+To check over SQL instead, create a function for load balancers:
 
 ```sql
 CREATE OR REPLACE FUNCTION pgraft_health_check()

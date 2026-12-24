@@ -83,10 +83,15 @@ typedef struct pgraft_go_config {
 	char   *name;
 	char   *listen_peer_host;
 	int		listen_peer_port;
-	char   *listen_client_host;
-	int		listen_client_port;
-	char   *advertise_client_host;
-	int		advertise_client_port;
+	char   *listen_client_urls;
+	char   *advertise_client_urls;
+	char   *client_api_cert_file;
+	char   *client_api_key_file;
+	char   *client_api_trusted_ca_file;
+	int		client_api_cert_auth;
+	char   *client_api_password_file;
+	int		client_api_max_connections;
+	int		client_api_request_timeout;
 	int		election_timeout;
 	int		heartbeat_interval;
 	int		tick_interval;
@@ -1306,6 +1311,9 @@ func pgraft_go_stop() C.int {
 		return 0
 	}
 
+	// Clients first, while there is still a raft node to answer from.
+	stopClientPort()
+
 	// Not under raftMutex: the receiver takes it to step messages, and we
 	// are about to wait for the receiver to exit.
 	atomic.StoreInt32(&running, 0)
@@ -1638,6 +1646,23 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	default:
 		logInfo("peer transport uses TLS")
 	}
+
+	clientPort, err := loadClientConfig(clientSettings{
+		listenURLs:     C.GoString(config.listen_client_urls),
+		advertiseURLs:  C.GoString(config.advertise_client_urls),
+		certFile:       C.GoString(config.client_api_cert_file),
+		keyFile:        C.GoString(config.client_api_key_file),
+		caFile:         C.GoString(config.client_api_trusted_ca_file),
+		certAuth:       config.client_api_cert_auth != 0,
+		passwordFile:   C.GoString(config.client_api_password_file),
+		maxConnections: int(config.client_api_max_connections),
+		requestTimeout: time.Duration(config.client_api_request_timeout) * time.Millisecond,
+	}, peerAuthKey)
+	if err != nil {
+		logError("cannot set up the client port: %v", err)
+		return -1
+	}
+	clientConfigured = clientPort
 
 	logInfo("==== LOADED %d cluster members from parsed configuration ====", len(clusterMembers))
 
@@ -4167,6 +4192,7 @@ func queueSnapshotRestore(snap raftpb.Snapshot, wait bool) bool {
 		if int(rc) == applyEnqueued {
 			logInfo("queued the restore of the state machine from the snapshot "+
 				"at index %d (%d bytes)", index, len(snap.Data))
+			clientQueue.entryQueued(index)
 			return true
 		}
 		if !wait {
@@ -4200,6 +4226,7 @@ func enqueuePosition(index uint64) bool {
 		case <-time.After(applyRetryDelay):
 		}
 	}
+	clientQueue.entryQueued(index)
 	return true
 }
 
@@ -4236,6 +4263,7 @@ func applyEntry(entry raftpb.Entry) bool {
 			return false
 		}
 		atomic.StoreUint64(&appliedIndex, entry.Index)
+		clientQueue.entryQueued(entry.Index)
 		notifyWaiter(dataWaiters, string(entry.Data))
 		debugLog("committed entry %d (%d bytes) enqueued for application",
 			entry.Index, len(entry.Data))
@@ -5319,13 +5347,8 @@ func loadPeerTLS(s peerTLSSettings) (*peerTLS, error) {
 	// system's certificate authorities.
 	var pool *x509.CertPool
 	if s.caFile != "" {
-		pem, err := os.ReadFile(s.caFile)
-		if err != nil {
-			return nil, fmt.Errorf("cannot read the CA file: %v", err)
-		}
-		pool = x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("no certificate found in the CA file %s", s.caFile)
+		if pool, err = loadCAFile(s.caFile); err != nil {
+			return nil, err
 		}
 	}
 
@@ -5344,6 +5367,19 @@ func loadPeerTLS(s peerTLSSettings) (*peerTLS, error) {
 		MinVersion:   tls.VersionTLS13,
 	}
 	return &peerTLS{server: server, client: client}, nil
+}
+
+// loadCAFile reads a PEM file of certificate authorities.
+func loadCAFile(path string) (*x509.CertPool, error) {
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the CA file: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("no certificate found in the CA file %s", path)
+	}
+	return pool, nil
 }
 
 // securePeerDial runs the client side of TLS on a connection dialed to

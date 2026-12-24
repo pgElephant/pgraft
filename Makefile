@@ -2,7 +2,7 @@
 # PostgreSQL extension using etcd-io/raft for distributed consensus
 
 MODULE_big = pgraft
-OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_log.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o
+OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_log.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o src/pgraft_client.o
 
 EXTENSION = pgraft
 DATA = pgraft--3.0.sql pgraft--1.0--2.0.sql pgraft--2.0--3.0.sql
@@ -84,9 +84,14 @@ endif
 # modules themselves come from the Go module cache, or from GOPROXY when the
 # cache is empty; for an offline build, run "cd src && go mod download"
 # beforehand while network access is available.
-$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod src/go.sum include/pgraft_stats_go.h
+#
+# The Go files are named one by one, because the directory also holds the C
+# sources, which cgo would otherwise compile into the library.
+GO_SOURCES = $(filter-out %_test.go,$(sort $(wildcard src/*.go)))
+
+$(GO_RAFT_LIB): $(GO_SOURCES) src/go.mod src/go.sum include/pgraft_stats_go.h include/pgraft_client_go.h
 	cd src && CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -fPIC" CGO_LDFLAGS="-shared -fPIC" \
-		go build -mod=readonly -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
+		go build -mod=readonly -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) $(notdir $(GO_SOURCES))
 
 # Dependencies
 $(OBJS): $(GO_RAFT_LIB)

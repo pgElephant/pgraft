@@ -1353,9 +1353,8 @@ SELECT * FROM pgraft.member_list;
 
 `"clientURLs"`, and `"endpoint"` in `pgraft.endpoint_status` and
 `pgraft.endpoint_health`, show `pgraft.advertise_client_urls` for the
-node the query runs on. The setting is empty by default, because pgraft
-has no client listener; see
-[Reserved Settings](configuration.md#reserved-settings).
+node the query runs on. The setting is empty by default; see
+[Client Port](configuration.md#client-port).
 
 `unavailable` means the `active` flag from `pgraft.get_nodes_from_raft()` is
 `false`. A member whose flag is `null` is listed as `follower`, so run this on

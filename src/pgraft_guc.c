@@ -55,6 +55,15 @@ char	   *pgraft_guc_peer_cert_file = "";
 char	   *pgraft_guc_peer_key_file = "";
 bool		pgraft_guc_peer_client_cert_auth = false;
 
+/* The client port */
+char	   *pgraft_guc_client_api_cert_file = "";
+char	   *pgraft_guc_client_api_key_file = "";
+char	   *pgraft_guc_client_api_trusted_ca_file = "";
+bool		pgraft_guc_client_api_cert_auth = false;
+char	   *pgraft_guc_client_api_password_file = "";
+int			pgraft_guc_client_api_max_connections = 200;
+int			pgraft_guc_client_api_request_timeout = 10000;
+
 /* PostgreSQL-specific settings (not in etcd) */
 char	   *pgraft_guc_go_library_path = "";
 int			pgraft_guc_worker_restart_delay = 5;
@@ -212,10 +221,9 @@ pgraft_register_guc_variables(void)
 							   NULL,
 							   NULL);
 
-	/* Reserved: nothing listens for clients yet. */
 	DefineCustomStringVariable("pgraft.advertise_client_urls",
-							   "Reserved for a client listener; shown by the etcd-style views only",
-							   "pgraft does not listen for clients, and warns at startup when this is set.",
+							   "Client URLs of this member that clients are told (same as etcd advertise-client-urls)",
+							   "Comma-separated list; empty means pgraft.listen_client_urls",
 							   &pgraft_guc_advertise_client_urls,
 							   "",
 							   PGC_POSTMASTER,
@@ -225,8 +233,8 @@ pgraft_register_guc_variables(void)
 							   NULL);
 
 	DefineCustomStringVariable("pgraft.listen_client_urls",
-							   "Reserved for a client listener; has no effect",
-							   "pgraft does not listen for clients, and warns at startup when this is set.",
+							   "URLs to listen on for clients (same as etcd listen-client-urls)",
+							   "Comma-separated list of http:// and https:// URLs; empty means that no client port is opened",
 							   &pgraft_guc_listen_client_urls,
 							   "",
 							   PGC_POSTMASTER,
@@ -456,6 +464,91 @@ pgraft_register_guc_variables(void)
 							false,
 							PGC_POSTMASTER,
 							0,
+							NULL,
+							NULL,
+							NULL);
+
+	/* ========================================
+	 * The client port (pgraft.listen_client_urls)
+	 * ======================================== */
+
+	DefineCustomStringVariable("pgraft.client_api_cert_file",
+							   "Path to the certificate of the client port",
+							   "PEM file; needed for an https:// URL in pgraft.listen_client_urls",
+							   &pgraft_guc_client_api_cert_file,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
+
+	DefineCustomStringVariable("pgraft.client_api_key_file",
+							   "Path to the private key for pgraft.client_api_cert_file",
+							   "PEM file, not encrypted",
+							   &pgraft_guc_client_api_key_file,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
+
+	DefineCustomStringVariable("pgraft.client_api_trusted_ca_file",
+							   "Path to the CA file that certificates of clients are checked against",
+							   "PEM file; needed for pgraft.client_api_cert_auth",
+							   &pgraft_guc_client_api_trusted_ca_file,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
+
+	DefineCustomBoolVariable("pgraft.client_api_cert_auth",
+							 "Authenticate clients by a certificate signed by pgraft.client_api_trusted_ca_file",
+							 "If pgraft.client_api_password_file is set as well, a client needs either.",
+							 &pgraft_guc_client_api_cert_auth,
+							 false,
+							 PGC_POSTMASTER,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomStringVariable("pgraft.client_api_password_file",
+							   "Path to the file with the names and passwords of clients",
+							   "Lines of the form name:password; the file must not be accessible to others.",
+							   &pgraft_guc_client_api_password_file,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
+
+	DefineCustomIntVariable("pgraft.client_api_max_connections",
+							"Maximum number of connections to the client port",
+							"Further connections are closed at once.",
+							&pgraft_guc_client_api_max_connections,
+							200,
+							1,
+							10000,
+							PGC_POSTMASTER,
+							0,
+							NULL,
+							NULL,
+							NULL);
+
+	DefineCustomIntVariable("pgraft.client_api_request_timeout",
+							"Maximum time a client request may take",
+							"Also bounds how long the server waits for a request to arrive.",
+							&pgraft_guc_client_api_request_timeout,
+							10000,
+							100,
+							3600000,
+							PGC_POSTMASTER,
+							GUC_UNIT_MS,
 							NULL,
 							NULL,
 							NULL);
@@ -723,39 +816,6 @@ pgraft_validate_configuration(void)
 		 pgraft_guc_name ? pgraft_guc_name : "(null)",
 		 pgraft_guc_initial_cluster_token ? pgraft_guc_initial_cluster_token : "(null)",
 		 pgraft_guc_listen_peer_urls ? pgraft_guc_listen_peer_urls : "(null)");
-}
-
-/*
- * Settings that are defined for a feature pgraft does not have yet: a
- * listener for clients.  Nothing reads them except the etcd-style views,
- * which show pgraft.advertise_client_urls as it is.
- */
-static const char *const pgraft_reserved_settings[] = {
-	"pgraft.listen_client_urls",
-	"pgraft.advertise_client_urls",
-};
-
-/*
- * Warn about every reserved setting that is set.  An operator who sets one
- * expects a client listener, and there is none.
- */
-void
-pgraft_warn_reserved_settings(void)
-{
-	int			i;
-
-	for (i = 0; i < (int) lengthof(pgraft_reserved_settings); i++)
-	{
-		const char *value = GetConfigOption(pgraft_reserved_settings[i], true, false);
-
-		if (value == NULL || value[0] == '\0')
-			continue;
-
-		ereport(WARNING,
-				(errmsg("pgraft: \"%s\" is set but has no effect",
-						pgraft_reserved_settings[i]),
-				 errdetail("The setting is reserved for a client listener, which pgraft does not have yet.")));
-	}
 }
 
 /*
