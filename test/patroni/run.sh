@@ -27,7 +27,7 @@
 #   PG_CONFIG   pg_config of that installation (default: from PATH)
 #   WORKDIR     where everything lives (default: a new temporary directory,
 #               removed on success)
-#   BASEPORT    first of the ports used (default 57400, up to BASEPORT+199)
+#   BASEPORT    first of the ports used (default 28400, up to BASEPORT+199)
 #   EXTRA_CONF  file appended to the postgresql.conf of the store nodes, e.g.
 #               to load pgraft from a non-standard location
 #   PYTHON      the Python to make the virtual environment with (default
@@ -56,7 +56,7 @@ if ! [ -x "$VENV/bin/patroni" ]; then
 fi
 
 export PG_CONFIG=${PG_CONFIG:-pg_config} WORKDIR VENV
-export BASEPORT=${BASEPORT:-57400} DCS=${DCS:-pgraft} ETCD=${ETCD:-etcd}
+export BASEPORT=${BASEPORT:-28400} DCS=${DCS:-pgraft} ETCD=${ETCD:-etcd}
 status=0
 PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" "$here/scenarios.py" "$@" || status=$?
 

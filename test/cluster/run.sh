@@ -116,7 +116,7 @@
 #   PG_CONFIG   pg_config of that installation (default: from PATH)
 #   WORKDIR     where the servers live (default: a new temporary directory,
 #               removed on success)
-#   BASEPORT    first of the ports used (default 56400); the test uses
+#   BASEPORT    first of the ports used (default 26400); the test uses
 #               BASEPORT+1..4 for PostgreSQL, +101..104 for raft peers and
 #               +204 for the client port
 #   EXTRA_CONF  file appended to every postgresql.conf, e.g. to load pgraft
@@ -126,7 +126,7 @@ set -uo pipefail
 
 PG_CONFIG=${PG_CONFIG:-pg_config}
 bindir=$("$PG_CONFIG" --bindir)
-BASEPORT=${BASEPORT:-56400}
+BASEPORT=${BASEPORT:-26400}
 keep_workdir=${WORKDIR:+1}
 WORKDIR=${WORKDIR:-$(mktemp -d)}
 TOKEN=pgraft-cluster-test

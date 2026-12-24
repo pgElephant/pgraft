@@ -8,7 +8,7 @@
 # The command runs with PGHOST, PGPORT and PGUSER pointing at the server.
 #
 #   PG_CONFIG   pg_config of the PostgreSQL to use (default: from PATH)
-#   PGPORT      port for the server (default 55432)
+#   PGPORT      port for the server (default 25432)
 #   EXTRA_CONF  file appended to postgresql.conf, e.g. to load pgraft from a
 #               non-standard location
 #
@@ -18,7 +18,7 @@
 set -euo pipefail
 
 PG_CONFIG=${PG_CONFIG:-pg_config}
-PGPORT=${PGPORT:-55432}
+PGPORT=${PGPORT:-25432}
 bindir=$("$PG_CONFIG" --bindir)
 peer=$((PGPORT + 2000))
 
