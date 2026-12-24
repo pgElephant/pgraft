@@ -48,6 +48,9 @@ and TLS for the peer transport: mutual certificate authentication, refusal of a 
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.
 
+`handshake_test.go` checks that a peer that speaks another version of the
+peer protocol, that of 2.x for example, is refused, and what each side says.
+
 `lease_test.go` covers leases: with a clock the test sets, when a lease
 expires, keepalives that are late, unconfirmed or sent to a node that no
 longer leads, the full time under a new leader, and that nothing expires
@@ -251,6 +254,7 @@ running server.
 | `040_etcd_api.pl` | the etcd API on three nodes: every request through the leader and the followers, watches, leases, clients with limits, a change of leader, and the error without a majority |
 | `041_etcd_restart.pl` | a restarted member refuses reads on the client port until it has caught up, also after a restart of all nodes without a write; a watch from the current revision after the history was dropped |
 | `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |
+| `050_upgrade_2x.pl` | nodes that start on the files of 2.x, at different points of the raft log, with and without a compacted log, a full store and damaged files, come to the same keys, values and revisions; a node of 2.x is refused |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
 `test/etcd/patroni_calls.py` with `python3`. To use others, for example the
