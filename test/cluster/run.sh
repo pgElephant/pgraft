@@ -15,7 +15,9 @@
 #                        from a snapshot
 #   6. membership        remove_node and add_node, with the node rejoining
 #                        with pgraft.initial_cluster_state = 'existing'
-#   7. peer auth         a node with the wrong cluster token is rejected
+#   7. snapshot members  a node that catches up from a snapshot takes over
+#                        the membership the snapshot carries
+#   8. peer auth         a node with the wrong cluster token is rejected
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.
@@ -309,7 +311,52 @@ wait_for 30 "three members" members_are "$leader" 3 \
     && pass "leader lists three members" || fail "leader does not list three members"
 
 # ---------------------------------------------------------------------------
-log "7. peer authentication"
+log "7. membership from a snapshot"
+# A fourth node joins and every node applies the change.  It is then removed
+# while one node is down for longer than the leader keeps its log, so that
+# node never sees the removal as a log entry: it has to take the membership
+# from the snapshot it catches up from.
+create_node 4
+configure 4 existing "$TOKEN" 1 2 3 4
+r=$(q "$leader" "SELECT pgraft.add_node(4, '127.0.0.1', $(peerport 4))")
+[ "$r" = "t" ] && pass "add_node(4) returned true" \
+               || fail "add_node(4) returned '$r'"
+start_node 4
+for n in 1 2 3; do
+    wait_for 60 "four members on node$n" members_are "$n" 4 \
+        && pass "node$n lists four members" || fail "node$n does not list four members"
+done
+lagger=$(others "$leader" | awk '{print $1}')
+wait_for 120 "node 4 to hold the log" \
+    grep -q "Snapshot applied, appliedIndex updated" "$WORKDIR/node4.log" \
+    && pass "node4 caught up" || fail "node4 did not catch up"
+installed=$(grep -c "installed snapshot at index" "$WORKDIR/node$lagger.log" || true)
+stop_node "$lagger"
+r=$(q "$leader" "SELECT pgraft.remove_node(4)")
+[ "$r" = "t" ] && pass "remove_node(4) returned true" \
+               || fail "remove_node(4) returned '$r'"
+wait_for 15 "three members" members_are "$leader" 3 \
+    && pass "leader lists three members" || fail "leader does not list three members"
+stop_node 4
+# The next step starts another node 4 and reads its log.
+mv "$WORKDIR/node4.log" "$WORKDIR/node4-member.log"
+for w in 0 1 2 3 4 5 6 7 8 9; do
+    q "$leader" "SELECT count(*) FROM generate_series(1, 8) r, generate_series(1, 20) k
+                 WHERE pgraft.kv_put('mem_${w}_' || k, 'r' || r)" >/dev/null &
+done
+wait
+start_node "$lagger"
+wait_for 120 "node$lagger to hold the final values" kv_is "$lagger" mem_9_20 r8 \
+    && pass "node$lagger caught up" || fail "node$lagger did not catch up"
+r=$(grep -c "installed snapshot at index" "$WORKDIR/node$lagger.log" || true)
+[ "$r" -gt "$installed" ] && pass "node$lagger caught up from a snapshot" \
+    || fail "node$lagger did not catch up from a snapshot"
+wait_for 15 "three members on node$lagger" members_are "$lagger" 3 \
+    && pass "node$lagger took the membership from the snapshot" \
+    || fail "node$lagger lists $(q "$lagger" "SELECT json_array_length(pgraft.get_nodes_from_raft()::json)") members, not three"
+
+# ---------------------------------------------------------------------------
+log "8. peer authentication"
 # Peers with the lower raft ID dial the higher ones, so the impostor lists
 # itself first: as ID 1 it dials nodes 2 and 3 claiming to be node 1, with
 # the wrong token.
