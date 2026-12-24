@@ -361,6 +361,7 @@ Relevant log output
 **Configuration**
 \`\`\`ini
 pgraft.name = 'node1'
+pgraft.data_dir = '...'
 pgraft.initial_cluster = '...'
 ...
 \`\`\`

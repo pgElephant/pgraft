@@ -335,3 +335,16 @@ func TestStateFileOwner(t *testing.T) {
 		}
 	}
 }
+
+// An unset or relative data directory is refused: there is no fallback, and
+// a relative path would land in the PostgreSQL data directory.
+func TestDataDirPathMustBeAbsolute(t *testing.T) {
+	for _, dir := range []string{"", "(null)", "default.etcd", "./raft", "../raft"} {
+		if err := checkDataDirPath(dir); err == nil {
+			t.Errorf("data directory %q was accepted", dir)
+		}
+	}
+	if err := checkDataDirPath(t.TempDir()); err != nil {
+		t.Errorf("an absolute data directory was refused: %v", err)
+	}
+}

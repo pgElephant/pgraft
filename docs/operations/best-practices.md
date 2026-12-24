@@ -159,6 +159,13 @@ pg_ctl stop -D /data/node4
 
 ### Upgrading
 
+Before upgrading to 3.0, check `SHOW pgraft.data_dir` on every node.
+From 3.0 it must be an absolute path outside the PostgreSQL data
+directory. A node where it is `default.etcd`, another relative path, or
+a path inside the data directory has to have that directory moved while
+its server is stopped for the upgrade; see
+[Behaviour and Limits](limits.md#raft-state-and-pgraftdata_dir).
+
 **Rolling upgrade procedure:**
 
 1. **Upgrade followers first:**

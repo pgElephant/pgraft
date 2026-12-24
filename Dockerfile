@@ -44,6 +44,9 @@ RUN make clean && \
 #     apt-get autoremove -y && \
 #     rm -rf /var/lib/apt/lists/*
 
+# Directory for pgraft.data_dir: raft state must be outside PGDATA
+RUN install -d -o postgres -g postgres -m 700 /var/lib/pgraft
+
 # Reset working directory
 WORKDIR /
 

@@ -25,7 +25,10 @@ sudo dnf install ./pgraft_18-2.0-1.el9.x86_64.rpm
 
 The package depends on the matching PostgreSQL server package. It creates
 `/var/lib/pgraft`, owned by `postgres` with mode 700, as a place for
-`pgraft.data_dir`. Then add `pgraft` to `shared_preload_libraries`,
+`pgraft.data_dir`. The setting has no default and must be set, to that
+directory or to another absolute path outside the PostgreSQL data
+directory; use a directory of its own for each instance on the host.
+Then add `pgraft` to `shared_preload_libraries`,
 configure the cluster, restart PostgreSQL and run `CREATE EXTENSION pgraft`;
 see the [installation guide](../docs/getting-started/installation.md).
 

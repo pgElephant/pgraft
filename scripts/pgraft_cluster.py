@@ -89,7 +89,7 @@ hot_standby = on
 # pgraft Extension Configuration
 shared_preload_libraries = 'pgraft'
 pgraft.name = '{node['name']}'
-pgraft.data_dir = '/var/lib/postgresql/pgraft-data'
+pgraft.data_dir = '/var/lib/pgraft'
 pgraft.listen_peer_urls = 'http://0.0.0.0:{node['raft_port']}'
 pgraft.initial_cluster = '{initial_cluster}'
 pgraft.initial_cluster_state = 'new'

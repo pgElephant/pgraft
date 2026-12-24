@@ -144,10 +144,11 @@ pgraft_kv_persist_path(void)
 
 	if (path[0] == '\0')
 	{
-		const char *dir = (pgraft_guc_data_dir && pgraft_guc_data_dir[0] != '\0') ?
-			pgraft_guc_data_dir : "pgraft-data";
+		/* Raises an ERROR unless the directory may be used. */
+		(void) pgraft_check_data_dir(ERROR);
 
-		snprintf(path, sizeof(path), "%s/%s", dir, PGRAFT_KV_FILE_NAME);
+		snprintf(path, sizeof(path), "%s/%s", pgraft_guc_data_dir,
+				 PGRAFT_KV_FILE_NAME);
 	}
 	return path;
 }
@@ -220,6 +221,9 @@ pgraft_kv_attach(void)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("pgraft: the key/value store is not available"),
 				 errhint("pgraft must be loaded with shared_preload_libraries.")));
+
+	/* The store's file lives in pgraft.data_dir; do this before any lock. */
+	(void) pgraft_check_data_dir(ERROR);
 
 	if (kv_area == NULL)
 	{

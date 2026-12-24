@@ -138,6 +138,8 @@ void		pgraft_guc_shutdown(void);
 void		pgraft_register_guc_variables(void);
 void		pgraft_validate_configuration(void);
 void		pgraft_warn_unused_settings(void);
+bool		pgraft_check_data_dir(int elevel);
+const char *pgraft_data_dir(void);
 
 /* Configuration parsing functions */
 void		pgraft_parse_configuration(pgraft_parsed_config_t *config);

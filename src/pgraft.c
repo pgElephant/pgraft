@@ -270,7 +270,7 @@ pgraft_worker_on_exit(int code, Datum arg)
 
 	pgraft_worker_get_state()->status = WORKER_STATUS_STOPPED;
 
-	data_dir = GetConfigOption("pgraft.data_dir", false, false);
+	data_dir = pgraft_data_dir();
 	if (data_dir)
 	{
 		snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
@@ -887,6 +887,13 @@ pgraft_main(Datum main_arg)
 	 * way out the store is saved once more, which must happen while dynamic
 	 * shared memory is still attached, so before the shmem-exit callbacks.
 	 */
+	/*
+	 * Raft state must not be kept where a base backup would copy it to
+	 * another node.  Refuse before anything is read from or written to the
+	 * directory.
+	 */
+	(void) pgraft_check_data_dir(ERROR);
+
 	pgraft_kv_startup();
 	before_shmem_exit(pgraft_worker_save_kv, (Datum) 0);
 
@@ -1207,9 +1214,9 @@ pgraft_write_state_to_file_with_nodes(int64_t leader_id, int64_t term, int64_t n
 	const char *data_dir;
 	
 	/* Get pgraft data directory from GUC */
-	data_dir = GetConfigOption("pgraft.data_dir", false, false);
+	data_dir = pgraft_data_dir();
 	if (!data_dir)
-		data_dir = "pgraft-data";
+		return;
 	
 	/* Construct file path */
 	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
@@ -1254,9 +1261,9 @@ pgraft_write_state_to_file(int64_t leader_id, int64_t term, int64_t node_id)
 	const char *data_dir;
 	
 	/* Get pgraft data directory from GUC */
-	data_dir = GetConfigOption("pgraft.data_dir", false, false);
+	data_dir = pgraft_data_dir();
 	if (!data_dir)
-		data_dir = "pgraft-data";
+		return;
 	
 	/* Construct file path */
 	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
@@ -1305,9 +1312,9 @@ pgraft_read_state_file(void)
 	char		chunk[4096];
 	size_t		n;
 
-	data_dir = GetConfigOption("pgraft.data_dir", false, false);
+	data_dir = pgraft_data_dir();
 	if (!data_dir)
-		data_dir = "pgraft-data";
+		return NULL;			/* the worker has not started raft */
 
 	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
 

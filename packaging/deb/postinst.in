@@ -1,5 +1,6 @@
 #!/bin/sh
-# /var/lib/pgraft is the suggested pgraft.data_dir.  The package installs it
+# /var/lib/pgraft is the suggested pgraft.data_dir, which has no default and
+# must be outside the PostgreSQL data directory.  The package installs it
 # owned by root; the server runs as postgres and keeps its raft state there.
 set -e
 

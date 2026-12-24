@@ -55,12 +55,35 @@ Each node keeps its raft state in `pgraft.data_dir`: the raft log, as an
 append-only write-ahead log, its snapshots, and the key/value store
 file.
 
-- The default, `default.etcd`, is a relative path and so resolves to a
-  directory **inside the PostgreSQL data directory**. Anything that
-  copies the data directory, such as `pg_basebackup` when building a
-  standby, then copies one node's raft identity and log to another node.
-  Always set `pgraft.data_dir` to an absolute path outside the data
-  directory, for example `/var/lib/pgraft`.
+- `pgraft.data_dir` has no default and must be an absolute path
+  **outside the PostgreSQL data directory**, for example
+  `/var/lib/pgraft`. Anything that copies the data directory, such as
+  `pg_basebackup` when building a standby, would otherwise copy one
+  node's raft identity and log to another node. When the setting is
+  empty, is a relative path (which resolves inside the data directory),
+  or names a directory inside the data directory, the worker reports an
+  error and raft does not start; PostgreSQL itself keeps running, and
+  the key/value functions report the same error. The paths are compared
+  after symbolic links and `..` are resolved. If the path cannot be
+  resolved, for example because a symbolic link in it leads nowhere, it
+  is refused too.
+- Releases before 3.0 defaulted to `default.etcd`, a relative path, so
+  a node that never set `pgraft.data_dir` has its raft state in
+  `default.etcd` inside the data directory. Such a node does not start
+  raft after the upgrade until the directory is moved: stop the server,
+  move `default.etcd` out of the data directory (for example
+  `mv $PGDATA/default.etcd /var/lib/pgraft`), set `pgraft.data_dir` to
+  the new path and start the server. Do not point the setting at an
+  empty directory instead: the node would come back without its log and
+  its vote. The same applies to any other path inside the data
+  directory.
+- Only the data directory itself is checked. Do not put
+  `pgraft.data_dir` inside a tablespace or a relocated `pg_wal`
+  either: a base backup copies those too.
+- Every file pgraft writes is in `pgraft.data_dir`: the raft log and
+  state, the membership, `pgraft_identity.json`, the recovery record,
+  `kv_store.dat` and `cluster_state.json`. There is no fallback
+  location, in `/tmp` or elsewhere.
 - The directory records the cluster and member its state belongs to, in
   `pgraft_identity.json`: a digest of `pgraft.initial_cluster_token` (not
   the token itself), the member ID and the member name. A node refuses to

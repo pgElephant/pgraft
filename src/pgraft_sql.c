@@ -233,16 +233,9 @@ pgraft_init_from_gucs(void)
 	}
 	config.cluster_id = cluster_id;
 	
-	/* Use etcd-compatible data directory */
-	if (!pgraft_guc_data_dir || strlen(pgraft_guc_data_dir) == 0)
-	{
-		/* Use node pgraft_guc_name for default data directory (etcd-style) */
-		config.data_dir = psprintf("/tmp/pgraft/%s", pgraft_guc_name ? pgraft_guc_name : "node");
-	}
-	else
-	{
-		config.data_dir = pgraft_guc_data_dir;
-	}
+	/* There is no fallback directory: raft state is never put in /tmp. */
+	(void) pgraft_check_data_dir(ERROR);
+	config.data_dir = pgraft_guc_data_dir;
 	
 	/* Validate that we have parsed peer URLs */
 	if (!config.listen_peer_host || strlen(config.listen_peer_host) == 0)

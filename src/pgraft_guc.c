@@ -12,6 +12,10 @@
 #include "../include/pgraft_guc.h"
 #include "utils/guc.h"
 #include "utils/elog.h"
+#include "miscadmin.h"
+#include <sys/stat.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <limits.h>
 #include <string.h>
 #include <ctype.h>
@@ -97,10 +101,10 @@ pgraft_register_guc_variables(void)
 							NULL);
 
 	DefineCustomStringVariable("pgraft.data_dir",
-							   "Path to the data directory (same as etcd data-dir)",
-							   "Directory to store raft log and snapshots",
+							   "Directory for this node's raft state (same as etcd data-dir)",
+							   "Required. An absolute path outside the PostgreSQL data directory.",
 							   &pgraft_guc_data_dir,
-							   "default.etcd",
+							   "",
 							   PGC_POSTMASTER,
 							   0,
 							   NULL,
@@ -1286,3 +1290,224 @@ pgraft_free_parsed_config(pgraft_parsed_config_t *config)
 	memset(config, 0, sizeof(pgraft_parsed_config_t));
 }
 
+/*
+ * pgraft.data_dir
+ *
+ * The directory holds one member's raft state, and that state must never
+ * reach another member.  Inside the PostgreSQL data directory it would:
+ * pg_basebackup copies it to every standby built from this node.  So the
+ * setting has no default and must name an absolute path outside the data
+ * directory.  The old default, "default.etcd", was relative and so resolved
+ * inside it; a node that relied on it is told to move the directory rather
+ * than left to start with empty state somewhere else.
+ */
+#define PGRAFT_OLD_DATA_DIR		"default.etcd"
+#define PGRAFT_DATA_DIR_ADVICE \
+	"Set pgraft.data_dir to an absolute path outside the PostgreSQL data directory, for example /var/lib/pgraft, and restart the server."
+
+/* Outcome of the check; the setting cannot change while the server runs. */
+static int	data_dir_checked = 0;	/* 0 not yet, 1 usable, -1 refused */
+static char data_dir_msg[2 * MAXPGPATH + 128];
+static char data_dir_detail[2 * MAXPGPATH + 256];
+static char data_dir_hint[MAXPGPATH + 512];
+
+/*
+ * Resolve symbolic links and ".." in an absolute path whose last components
+ * need not exist yet.  The result is malloc'd; NULL with errno set if the
+ * path cannot be resolved.
+ */
+static char *
+pgraft_resolve_path(const char *path)
+{
+	char		head[MAXPGPATH];
+	char		tail[MAXPGPATH];
+	char		tmp[MAXPGPATH];
+
+	if (strlen(path) >= MAXPGPATH)
+	{
+		errno = ENAMETOOLONG;
+		return NULL;
+	}
+	strlcpy(head, path, sizeof(head));
+	tail[0] = '\0';
+
+	for (;;)
+	{
+		char	   *resolved;
+		char	   *sep;
+		size_t		len;
+		struct stat st;
+
+		resolved = realpath(head, NULL);
+		if (resolved != NULL)
+		{
+			char	   *result;
+
+			len = strlen(resolved) + strlen(tail) + 1;
+			result = malloc(len);
+			if (result != NULL)
+				snprintf(result, len, "%s%s", resolved, tail);
+			else
+				errno = ENOMEM;
+			free(resolved);
+			return result;
+		}
+		if (errno != ENOENT)
+			return NULL;
+
+		/* A symbolic link to nowhere exists, but leads nowhere known. */
+		if (lstat(head, &st) == 0)
+		{
+			errno = ENOENT;
+			return NULL;
+		}
+
+		/* Move the last component, which does not exist, to the tail. */
+		len = strlen(head);
+		while (len > 1 && head[len - 1] == '/')
+			head[--len] = '\0';
+		sep = strrchr(head, '/');
+		if (sep == NULL || sep[1] == '\0')
+			return NULL;		/* not even the root exists */
+
+		/*
+		 * ".." below a directory that does not exist cannot be followed, and
+		 * dropping it by its spelling could step over a symbolic link.
+		 */
+		if (strcmp(sep + 1, "..") == 0)
+		{
+			errno = EINVAL;
+			return NULL;
+		}
+		if (strcmp(sep + 1, ".") != 0)
+		{
+			if (snprintf(tmp, sizeof(tmp), "/%s%s", sep + 1, tail) >= (int) sizeof(tmp))
+			{
+				errno = ENAMETOOLONG;
+				return NULL;
+			}
+			strlcpy(tail, tmp, sizeof(tail));
+		}
+		if (sep == head)
+			sep[1] = '\0';
+		else
+			*sep = '\0';
+	}
+}
+
+/*
+ * Say what to set, or, when the refused directory already holds something,
+ * that it has to be moved first.
+ */
+static void
+pgraft_data_dir_set_hint(const char *existing)
+{
+	struct stat st;
+
+	if (existing != NULL && stat(existing, &st) == 0)
+		snprintf(data_dir_hint, sizeof(data_dir_hint),
+				 "This node's raft state is in \"%s\". Stop the server, move that directory out of the PostgreSQL data directory, set pgraft.data_dir to its new absolute path and start the server. Do not start with an empty directory: the node would lose its raft state.",
+				 existing);
+	else
+		strlcpy(data_dir_hint, PGRAFT_DATA_DIR_ADVICE, sizeof(data_dir_hint));
+}
+
+static void
+pgraft_data_dir_examine(void)
+{
+	const char *dir = pgraft_guc_data_dir;
+	char		inside[MAXPGPATH];
+	char	   *pgdata;
+	char	   *resolved;
+
+	data_dir_checked = -1;
+	data_dir_detail[0] = '\0';
+
+	if (dir == NULL || dir[0] == '\0')
+	{
+		snprintf(data_dir_msg, sizeof(data_dir_msg),
+				 "pgraft: pgraft.data_dir is not set");
+		snprintf(data_dir_detail, sizeof(data_dir_detail),
+				 "pgraft keeps this node's raft state there. The setting has no default, because the directory must be outside the PostgreSQL data directory: a base backup would copy this member's raft state to another node.");
+		snprintf(inside, sizeof(inside), "%s/%s", DataDir, PGRAFT_OLD_DATA_DIR);
+		pgraft_data_dir_set_hint(inside);
+		return;
+	}
+
+	if (!is_absolute_path(dir))
+	{
+		snprintf(data_dir_msg, sizeof(data_dir_msg),
+				 "pgraft: pgraft.data_dir \"%s\" is a relative path", dir);
+		snprintf(data_dir_detail, sizeof(data_dir_detail),
+				 "A relative path is inside the PostgreSQL data directory \"%s\", where a base backup would copy this member's raft state to another node.",
+				 DataDir);
+		snprintf(inside, sizeof(inside), "%s/%s", DataDir, dir);
+		pgraft_data_dir_set_hint(inside);
+		return;
+	}
+
+	resolved = pgraft_resolve_path(dir);
+	if (resolved == NULL)
+	{
+		snprintf(data_dir_msg, sizeof(data_dir_msg),
+				 "pgraft: could not resolve pgraft.data_dir \"%s\": %s",
+				 dir, strerror(errno));
+		snprintf(data_dir_detail, sizeof(data_dir_detail),
+				 "pgraft has to know where the directory really is, to make sure that it is outside the PostgreSQL data directory.");
+		pgraft_data_dir_set_hint(NULL);
+		return;
+	}
+
+	/* Compare real locations, so a symbolic link or ".." does not hide one. */
+	pgdata = realpath(DataDir, NULL);
+	if (path_is_prefix_of_path(pgdata ? pgdata : DataDir, resolved))
+	{
+		snprintf(data_dir_msg, sizeof(data_dir_msg),
+				 "pgraft: pgraft.data_dir \"%s\" is inside the PostgreSQL data directory",
+				 dir);
+		snprintf(data_dir_detail, sizeof(data_dir_detail),
+				 "It resolves to \"%s\", and the data directory is \"%s\". A base backup would copy this member's raft state to another node.",
+				 resolved, pgdata ? pgdata : DataDir);
+		pgraft_data_dir_set_hint(resolved);
+	}
+	else
+		data_dir_checked = 1;
+
+	if (pgdata != NULL)
+		free(pgdata);
+	free(resolved);
+}
+
+/*
+ * Check that pgraft.data_dir may be used.  If not, report why at elevel and,
+ * unless that raised an error, return false.
+ */
+bool
+pgraft_check_data_dir(int elevel)
+{
+	if (data_dir_checked == 0)
+		pgraft_data_dir_examine();
+
+	if (data_dir_checked > 0)
+		return true;
+
+	ereport(elevel,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("%s", data_dir_msg),
+			 errdetail("%s", data_dir_detail),
+			 errhint("%s", data_dir_hint)));
+	return false;
+}
+
+/*
+ * pgraft.data_dir, or NULL if it may not be used.  Says nothing: the worker
+ * reports the reason when it refuses to start raft.
+ */
+const char *
+pgraft_data_dir(void)
+{
+	if (data_dir_checked == 0)
+		pgraft_data_dir_examine();
+
+	return (data_dir_checked > 0) ? pgraft_guc_data_dir : NULL;
+}

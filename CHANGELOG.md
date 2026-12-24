@@ -81,6 +81,21 @@ maintained on the `V2_STABLE` branch.
   `pgraft.member_list_legacy`, so views of your own that depend on them
   have to be dropped first (#81).
 
+### Changed
+
+- `pgraft.data_dir` has no default and must be set to an absolute path
+  outside the PostgreSQL data directory. The default was `default.etcd`,
+  a relative path that resolves inside the data directory, where
+  `pg_basebackup` copies one node's raft state to another. Raft now does
+  not start, and the server log and the key/value functions say why and
+  what to set, when the setting is empty, is a relative path, or names a
+  directory inside the data directory; symbolic links and `..` are
+  resolved before the comparison. A node that relied on the old default
+  is told to move `default.etcd` out of the data directory and to set
+  the new path, so it does not start with empty state elsewhere. The
+  fallback directories in `/tmp`, used when the setting was empty, are
+  gone (#88).
+
 ### Fixed
 
 - A node refuses to start when the raft state in `pgraft.data_dir`

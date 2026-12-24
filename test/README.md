@@ -105,6 +105,10 @@ the learner checks, and checks:
 - TLS: the errors logged when only one node has it, the cluster with
   TLS and client certificate authentication on every node, and refusal
   of a peer whose certificate is signed by another authority
+- `pgraft.data_dir`: raft does not start, and the error says what to
+  do, when it is not set, is relative, or is inside the PostgreSQL data
+  directory, also through a symbolic link or `..`, and nothing is
+  written there
 
 It needs no running server, and the `openssl` command for the TLS
 certificates. The comment at the top of the script lists

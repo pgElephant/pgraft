@@ -40,7 +40,7 @@ These parameters are used by pgraft and, except for
 | `pgraft.initial_cluster_state` | string | `new` | postmaster |
 | `pgraft.initial_cluster_token` | string | `etcd-cluster` | postmaster |
 | `pgraft.listen_peer_urls` | string | `http://localhost:2380` | postmaster |
-| `pgraft.data_dir` | string | `default.etcd` | postmaster |
+| `pgraft.data_dir` | string | none; must be set | postmaster |
 | `pgraft.force_new_cluster` | boolean | `off` | postmaster |
 
 `pgraft.name`
@@ -81,12 +81,13 @@ These parameters are used by pgraft and, except for
 
 `pgraft.data_dir`
 :   Directory for this node's raft state (the raft log and snapshots) and
-    the key/value store file. A relative path, including the default,
-    is resolved against the PostgreSQL data directory. Set an absolute
-    path outside the data directory (for example `/var/lib/pgraft`),
-    owned by the operating system user that runs PostgreSQL. Inside the
-    data directory, tools such as `pg_basebackup` would copy one node's
-    raft state to another. See
+    the key/value store file. Required: there is no default. Set an
+    absolute path outside the PostgreSQL data directory (for example
+    `/var/lib/pgraft`), owned by the operating system user that runs
+    PostgreSQL; each node needs its own. Raft does not start, and the
+    server log says why, when the setting is empty, is a relative path,
+    or names a directory inside the data directory, where tools such as
+    `pg_basebackup` would copy one node's raft state to another. See
     [Operational Behaviour and Limits](../operations/limits.md#raft-state-and-pgraftdata_dir).
 
 `pgraft.force_new_cluster`
@@ -323,6 +324,8 @@ for each of these that is set.
 When the worker starts, pgraft checks the configuration and the worker
 fails to start, with a message in the server log, if:
 
+- `pgraft.data_dir` is not set, is a relative path, or is inside the
+  PostgreSQL data directory;
 - `pgraft.initial_cluster_token`, `pgraft.listen_peer_urls` or
   `pgraft.initial_cluster` is empty;
 - a member of `pgraft.initial_cluster` is not of the form `name=URL`,

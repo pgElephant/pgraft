@@ -1556,11 +1556,11 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	// IMPORTANT: Determine Raft ID FIRST before creating storage
 	// This ensures persistent storage uses the correct Raft ID
 
-	// Use configured data directory (etcd-style)
-	if dataDir == "" || dataDir == "(null)" {
-		// Fallback to default if not specified
-		dataDir = fmt.Sprintf("/tmp/pgraft_node_%d", nodeID)
-		logWarning("pgraft.data_dir not set, using default: %s", dataDir)
+	// There is no fallback directory.  The C side has already refused a
+	// directory inside the PostgreSQL data directory.
+	if err := checkDataDirPath(dataDir); err != nil {
+		logError("cannot start raft: %v", err)
+		return -1
 	}
 
 	// NOTE: Storage creation moved after Raft ID determination
@@ -3522,6 +3522,19 @@ func stateFileOwner(name string) (uint64, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+// checkDataDirPath refuses a data directory that is not set or is relative.
+// A relative path would be taken from the server's working directory, which
+// is the PostgreSQL data directory.
+func checkDataDirPath(dataDir string) error {
+	if dataDir == "" || dataDir == "(null)" {
+		return fmt.Errorf("pgraft.data_dir is not set")
+	}
+	if !filepath.IsAbs(dataDir) {
+		return fmt.Errorf("pgraft.data_dir %q is not an absolute path", dataDir)
+	}
+	return nil
 }
 
 // checkIdentity refuses a data directory whose raft state belongs to another

@@ -40,6 +40,10 @@
 #                        they cannot connect; with TLS and client certificate
 #                        authentication on all three the cluster works, and a
 #                        peer whose certificate is from another CA is refused
+#  13. data directory    raft does not start, and says what to do, when
+#                        pgraft.data_dir is not set, is relative, or is
+#                        inside the PostgreSQL data directory, also through
+#                        a symbolic link or ".."; nothing is written there
 #
 # pgraft must already be installed ("make install") in the PostgreSQL that
 # PG_CONFIG names.  The TLS step needs the openssl command.
@@ -72,6 +76,8 @@ fail() { log "FAIL  $*"; failures=$((failures + 1)); }
 pgport()   { echo $((BASEPORT + $1)); }
 peerport() { echo $((BASEPORT + 100 + $1)); }
 datadir()  { echo "$WORKDIR/node$1"; }
+# Raft state is kept next to the PostgreSQL data directory, never inside it.
+raftdir()  { echo "$WORKDIR/raft$1"; }
 
 # q NODE SQL: run SQL on a node, print the unaligned result, keep stderr.
 q() {
@@ -117,7 +123,7 @@ pgraft.initial_cluster = '$(initial_cluster "$@")'
 pgraft.listen_peer_urls = 'http://127.0.0.1:$(peerport "$n")'
 pgraft.initial_cluster_state = '$state'
 pgraft.initial_cluster_token = '$token'
-pgraft.data_dir = '$(datadir "$n")/pgraft'
+pgraft.data_dir = '$(raftdir "$n")'
 pgraft.snapshot_count = 100
 EOF
     if [ -n "${EXTRA_CONF:-}" ]; then
@@ -196,9 +202,9 @@ logged_since() {
 
 create_node() {
     local n=$1
-    rm -rf "$(datadir "$n")"
+    rm -rf "$(datadir "$n")" "$(raftdir "$n")"
     "$bindir/initdb" -D "$(datadir "$n")" -U postgres --no-sync -A trust >/dev/null
-    mkdir -p "$(datadir "$n")/pgraft"
+    mkdir -p "$(raftdir "$n")"
 }
 
 start_node() {
@@ -561,8 +567,8 @@ wait_for 15 "two members" members_are "$leader" 2 \
 stop_node "$victim"
 
 # The node rejoins with an empty raft state and 'existing', as a new member.
-rm -rf "$(datadir "$victim")/pgraft"
-mkdir -p "$(datadir "$victim")/pgraft"
+rm -rf "$(raftdir "$victim")"
+mkdir -p "$(raftdir "$victim")"
 configure "$victim" existing "$TOKEN" 1 2 3
 r=$(q "$leader" "SELECT pgraft.add_node($victim, '127.0.0.1', $(peerport "$victim"))")
 [ "$r" = "t" ] && pass "add_node($victim) returned true" \
@@ -918,7 +924,7 @@ fi
 
 # Now the second node is lost too, and both lose their raft state.
 stop_node "$lost2"
-rm -rf "$(datadir "$lost1")/pgraft" "$(datadir "$lost2")/pgraft"
+rm -rf "$(raftdir "$lost1")" "$(raftdir "$lost2")"
 stop_node "$survivor"
 start_node "$survivor"
 wait_for 60 "node$survivor to lead alone" is_leader "$survivor" \
@@ -945,7 +951,7 @@ r=$(q "$survivor" "SELECT pgraft.kv_put('after_disaster', 'ok')")
 # Two fresh nodes take the lost members' places, one at a time: once the
 # first is added, nothing commits until it is running.
 for n in $lost1 $lost2; do
-    mkdir -p "$(datadir "$n")/pgraft"
+    mkdir -p "$(raftdir "$n")"
     configure "$n" existing "$TOKEN" 1 2 3
     r=$(q "$survivor" "SELECT pgraft.add_node($n, '127.0.0.1', $(peerport "$n"))")
     [ "$r" = "t" ] && pass "add_node($n) returned true" \
@@ -979,7 +985,7 @@ members_are "$leader" 3 && pass "membership unchanged" || fail "membership chang
 echo "pgraft.force_new_cluster = off" >> "$(datadir "$survivor")/postgresql.conf"
 stop_node "$survivor"
 start_node "$survivor"
-wait_for 30 "the recovery record to go" test ! -e "$(datadir "$survivor")/pgraft/pgraft_recovery.json" \
+wait_for 30 "the recovery record to go" test ! -e "$(raftdir "$survivor")/pgraft_recovery.json" \
     && pass "the recovery record is removed once the setting is off" \
     || fail "the recovery record is still there with the setting off"
 leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader at the end" \
@@ -1080,6 +1086,92 @@ else
     [ "$(q "$leader" "SELECT pgraft.get_term()")" = "$term_before" ] \
         && pass "term unchanged" || fail "term changed"
 fi
+
+# ---------------------------------------------------------------------------
+log "13. data directory"
+
+# refused_data_dir VALUE PATTERN WHAT: start node 4 with pgraft.data_dir set
+# to VALUE and expect its log to match PATTERN.  PostgreSQL itself starts;
+# only raft does not.
+refused_data_dir() {
+    local mark
+    echo "pgraft.data_dir = '$1'" >> "$(datadir 4)/postgresql.conf"
+    mark=$(log_lines 4 2>/dev/null || echo 0)
+    start_node 4
+    wait_for 30 "node4 to refuse its data directory" logged_since 4 "$mark" "$2" \
+        && pass "$3 is refused" || fail "$3 is not refused"
+    if logged_since 4 "$mark" "background worker raft initialization successful"; then
+        fail "raft started with $3"
+    fi
+    stop_node 4
+}
+
+"$bindir/pg_ctl" -D "$(datadir 4)" -m immediate stop >/dev/null 2>&1
+create_node 4
+rm -f "$WORKDIR/node4.log"
+configure 4 new "$TOKEN" 4
+pgdata4=$(cd "$(datadir 4)" && pwd -P)
+
+refused_data_dir "" "pgraft.data_dir is not set" "an unset pgraft.data_dir"
+logged_since 4 0 "Set pgraft.data_dir to an absolute path outside the PostgreSQL data directory" \
+    && pass "the error says what to set" || fail "the error does not say what to set"
+
+# A key/value function says the same instead of reading a file.
+start_node 4
+q 4 "CREATE EXTENSION pgraft" >/dev/null
+r=$(q 4 "SELECT pgraft.kv_get('k')" 2>&1)
+case "$r" in
+    *"pgraft.data_dir is not set"*) pass "kv_get reports the unset pgraft.data_dir" ;;
+    *) fail "kv_get with an unset pgraft.data_dir said '$r'" ;;
+esac
+stop_node 4
+
+# A node that relied on the old default has its raft state inside the data
+# directory, and is told to move it.
+mkdir "$(datadir 4)/default.etcd"
+mark=$(log_lines 4)
+refused_data_dir "" "pgraft.data_dir is not set" "an unset pgraft.data_dir with old state"
+logged_since 4 "$mark" "raft state is in \".*/default.etcd\". Stop the server, move that directory" \
+    && pass "the error says to move the old default directory" \
+    || fail "the error does not say to move the old default directory"
+[ -z "$(ls -A "$(datadir 4)/default.etcd")" ] \
+    && pass "nothing was written to the old default directory" \
+    || fail "something was written to the old default directory"
+rmdir "$(datadir 4)/default.etcd"
+
+refused_data_dir "raftstate" "pgraft.data_dir \"raftstate\" is a relative path" \
+    "a relative pgraft.data_dir"
+refused_data_dir "$(datadir 4)/raftstate" "is inside the PostgreSQL data directory" \
+    "a pgraft.data_dir inside the data directory"
+mkdir "$(datadir 4)/raftstate"
+ln -s "$(datadir 4)/raftstate" "$WORKDIR/raftlink4"
+refused_data_dir "$WORKDIR/raftlink4" "is inside the PostgreSQL data directory" \
+    "a symbolic link into the data directory"
+refused_data_dir "$WORKDIR/raftlink4/sub" "is inside the PostgreSQL data directory" \
+    "a path through a symbolic link into the data directory"
+rmdir "$(datadir 4)/raftstate"
+refused_data_dir "$WORKDIR/raftlink4" "could not resolve pgraft.data_dir" \
+    "a symbolic link that leads nowhere"
+rm -f "$WORKDIR/raftlink4"
+refused_data_dir "$(raftdir 4)/../node4/raftstate" "is inside the PostgreSQL data directory" \
+    "a path that reaches the data directory through .."
+refused_data_dir "$WORKDIR/missing4/../node4/raftstate" "could not resolve pgraft.data_dir" \
+    "a path with .. below a directory that does not exist"
+[ ! -e "$(datadir 4)/raftstate" ] && [ ! -e "$WORKDIR/missing4" ] \
+        && [ -z "$(find "$pgdata4" -name 'kv_store.dat*' -o -name 'node_*.wal' \
+                        -o -name 'pgraft_identity.json' -o -name 'cluster_state.json*')" ] \
+    && pass "no raft file was written inside the data directory" \
+    || fail "a raft file was written inside the data directory"
+
+# With a directory outside the data directory raft starts.
+echo "pgraft.data_dir = '$(raftdir 4)'" >> "$(datadir 4)/postgresql.conf"
+mark=$(log_lines 4)
+start_node 4
+wait_for 30 "raft to start on node4" logged_since 4 "$mark" \
+        "background worker raft initialization successful" \
+    && pass "raft starts with pgraft.data_dir outside the data directory" \
+    || fail "raft did not start with pgraft.data_dir outside the data directory"
+stop_node 4
 
 # ---------------------------------------------------------------------------
 log "shutting down"

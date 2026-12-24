@@ -282,6 +282,45 @@ SHOW pgraft.data_dir;
 
 ---
 
+## Raft Does Not Start: `pgraft.data_dir`
+
+### Symptom
+
+The server starts, but there is no leader and the key/value functions
+fail. The server log has one of:
+
+```
+ERROR:  pgraft: pgraft.data_dir is not set
+ERROR:  pgraft: pgraft.data_dir "raft" is a relative path
+ERROR:  pgraft: pgraft.data_dir "/pgdata/raft" is inside the PostgreSQL data directory
+ERROR:  pgraft: could not resolve pgraft.data_dir "/mnt/raft": No such file or directory
+```
+
+### Solution
+
+`pgraft.data_dir` has no default and must be an absolute path outside
+the PostgreSQL data directory, so that a base backup does not copy one
+node's raft state to another.
+
+1. **A new node:** set `pgraft.data_dir`, for example to
+   `/var/lib/pgraft`, and restart PostgreSQL.
+
+2. **A node with raft state inside the data directory** (the hint of
+   the message names the directory; before 3.0 the default was
+   `default.etcd` in the data directory): move it, do not start empty.
+```bash
+pg_ctl stop -D $PGDATA
+mv $PGDATA/default.etcd /var/lib/pgraft
+# postgresql.conf: pgraft.data_dir = '/var/lib/pgraft'
+pg_ctl start -D $PGDATA
+```
+
+3. **A path that cannot be resolved:** a symbolic link in the path
+   leads nowhere, or the path has `..` below a directory that does not
+   exist. Fix the path or create the directory.
+
+---
+
 ## Extension Won't Load
 
 ### Symptom
