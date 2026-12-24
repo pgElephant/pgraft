@@ -180,6 +180,25 @@ SELECT pgraft.kv_delete(rpad('regress_kv/', 255, 'k')) AS deleted;
  t
 (1 row)
 
+-- Nor does it matter if every character has to be escaped in JSON.
+SELECT pgraft.kv_put('regress_kv/escaped', rpad('', 1023, '"\/')) AS put;
+ put 
+-----
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_kv/escaped') = rpad('', 1023, '"\/') AS same_value;
+ same_value 
+------------
+ t
+(1 row)
+
+SELECT pgraft.kv_delete('regress_kv/escaped') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
 -- Keys that are refused.
 SELECT pgraft.kv_put('', 'x') AS put;
 WARNING:  pgraft_kv: key cannot be empty

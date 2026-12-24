@@ -143,8 +143,11 @@ messages to find the cause.
   `pgraft.kv_list_keys()`) return the state applied on the node you ask.
   On a follower that can lag behind the leader, so reads may be stale.
 - Limits: keys up to **255 bytes**, values up to **1023 bytes**, and at
-  most **1000** entries. A deleted key keeps its slot, and still counts
-  towards the 1000, until `pgraft.kv_compact()` is run.
+  most **1000** entries. A deleted key no longer counts. Key and value
+  travel in a JSON document of at most 4095 bytes. In it a control
+  character other than a tab, line break, backspace or form feed takes
+  six bytes, so a value with hundreds of these can be refused although it
+  is short enough.
 
 ## Quorum
 

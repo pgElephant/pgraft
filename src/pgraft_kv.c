@@ -36,7 +36,7 @@
 int
 pgraft_kv_replicate_put(const char *key, const char *value, const char *client_id)
 {
-	char json_data[2048];
+	char json_data[PGRAFT_APPLY_MAX_PAYLOAD + 1];
 	int result;
 	
 	/* Create JSON using json-c library */
@@ -64,7 +64,7 @@ pgraft_kv_replicate_put(const char *key, const char *value, const char *client_i
 int
 pgraft_kv_replicate_delete(const char *key, const char *client_id)
 {
-	char json_data[2048];
+	char json_data[PGRAFT_APPLY_MAX_PAYLOAD + 1];
 	int result;
 	
 	/* Create JSON using json-c library */

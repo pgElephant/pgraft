@@ -434,7 +434,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			
 		case COMMAND_KV_PUT:
 			{
-				char json_data[2048];
+				char json_data[PGRAFT_APPLY_MAX_PAYLOAD + 1];
 				
 				elog(LOG, "pgraft: processing COMMAND_KV_PUT for key=%s", cmd->kv_key);
 				
@@ -468,7 +468,7 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 			
 		case COMMAND_KV_DELETE:
 			{
-				char json_data[2048];
+				char json_data[PGRAFT_APPLY_MAX_PAYLOAD + 1];
 				
 				elog(LOG, "pgraft: processing COMMAND_KV_DELETE for key=%s", cmd->kv_key);
 				
