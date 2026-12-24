@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -176,6 +177,111 @@ func TestWALCorruptRecordIsAnError(t *testing.T) {
 
 	if _, err := NewPersistentStorage(1, dir); err == nil {
 		t.Fatal("a damaged record in the middle of the log was accepted")
+	}
+}
+
+// walOffsets returns where each record of a log starts.
+func walOffsets(t *testing.T, data []byte) []int {
+	t.Helper()
+	var offsets []int
+	for off := 0; off < len(data); {
+		offsets = append(offsets, off)
+		off += walHeaderSize + int(binary.BigEndian.Uint32(data[off:]))
+	}
+	return offsets
+}
+
+func walWithEntries(t *testing.T, n uint64) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	ps := mustOpen(t, dir)
+	if err := ps.SaveReady(raftpb.Snapshot{}, testEntries(1, n, 1), raftpb.HardState{Term: 1, Commit: n}); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+	data, err := os.ReadFile(ps.walPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// A length that is damaged so that the record seems to run to the end of the
+// file, or past it, must not pass for a torn record: what follows would be
+// lost.
+func TestWALDamagedLengthIsAnError(t *testing.T) {
+	good := walWithEntries(t, 5)
+	offsets := walOffsets(t, good)
+
+	for i, off := range offsets[:len(offsets)-1] {
+		rest := len(good) - off - walHeaderSize
+		for _, length := range []int{rest, rest + 1, walMaxRecordSize, 1<<32 - 1} {
+			data := bytes.Clone(good)
+			binary.BigEndian.PutUint32(data[off:], uint32(length))
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "node_1.wal")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := NewPersistentStorage(1, dir)
+			if err == nil {
+				t.Errorf("record %d with length %d: opened", i, length)
+			} else if want := fmt.Sprintf("a valid record follows at offset %d", offsets[i+1]); !strings.Contains(err.Error(), want) {
+				t.Errorf("record %d with length %d: error %q does not say %q", i, length, err, want)
+			}
+			if after, _ := os.ReadFile(path); !bytes.Equal(after, data) {
+				t.Errorf("record %d with length %d: the file was changed", i, length)
+			}
+		}
+	}
+}
+
+// What a crash can leave behind the last complete record is cut off.
+func TestWALTornTails(t *testing.T) {
+	good := walWithEntries(t, 5)
+	offsets := walOffsets(t, good)
+	last := good[offsets[len(offsets)-1]:]
+
+	garbage := make([]byte, 300)
+	for i := range garbage {
+		garbage[i] = byte(i*7 + 129) // the first four bytes are a huge length
+	}
+	header := func(length uint32) []byte {
+		return binary.BigEndian.AppendUint32(nil, length)
+	}
+	tails := map[string][]byte{
+		"part of the length":   {0, 0},
+		"length only":          header(50),
+		"garbage":              garbage,
+		"length and garbage":   append(header(5000), garbage...),
+		"zeros":                make([]byte, 4096),
+		"length, then zeros":   append(header(5000), make([]byte, 1000)...),
+		"full length, no data": append(header(100), make([]byte, 104)...),
+	}
+	for n := 1; n < len(last); n++ {
+		tails[fmt.Sprintf("%d bytes of a record", n)] = last[:n]
+	}
+	for name, tail := range tails {
+		records, valid, err := readWAL(append(bytes.Clone(good), tail...))
+		if err != nil || valid != int64(len(good)) || len(records) != len(offsets) {
+			t.Errorf("%s: %d records in %d bytes, error %v; want %d in %d",
+				name, len(records), valid, err, len(offsets), len(good))
+		}
+	}
+}
+
+// Looking for a record must not take time that grows with the square of the
+// size, whatever the data looks like.
+func TestFindWALRecordIsBounded(t *testing.T) {
+	const size = 4 << 20
+	data := make([]byte, size)
+	for off := 0; off+walHeaderSize < size; off += 16 {
+		binary.BigEndian.PutUint32(data[off:], size/2)
+		data[off+walHeaderSize] = walEntry
+	}
+	if off, err := findWALRecord(data, 0); err == nil {
+		t.Errorf("found %d without an error", off)
 	}
 }
 
