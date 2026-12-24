@@ -15,6 +15,10 @@ version.
   removed in the meantime was still listed and connected to, and one added
   was missing. A member added that way gets the address
   `pgraft.initial_cluster` gives it on that node (#95).
+- `pgraft.command_status` shows the client ID of `add_node` and
+  `remove_node` commands, so a membership change can be looked up by the
+  ID that its timeout warning names. The column was filled for key/value
+  commands only (#96).
 - A node refuses to start when the raft state in `pgraft.data_dir`
   belongs to another member or another cluster, as it does after the
   directory is copied from another node or after `pgraft.initial_cluster`

@@ -304,6 +304,13 @@ configure "$victim" existing "$TOKEN" 1 2 3
 r=$(q "$leader" "SELECT pgraft.add_node($victim, '127.0.0.1', $(peerport "$victim"))")
 [ "$r" = "t" ] && pass "add_node($victim) returned true" \
                || fail "add_node($victim) returned '$r'"
+# A membership change that times out names its client ID in a warning, so
+# pgraft.command_status must show the ID for these commands as well.
+r=$(q "$leader" "SELECT count(*) FROM pgraft.command_status
+                 WHERE command_type IN ('add_node', 'remove_node')
+                   AND node_id = $victim AND client_id LIKE 'pg\_%\_m%'")
+[ "$r" = 2 ] && pass "command_status shows the client ID of both membership changes" \
+             || fail "command_status shows a client ID for $r of 2 membership changes"
 start_node "$victim"
 wait_for 120 "node$victim to rejoin" kv_is "$victim" snap_9_20 r8 \
     && pass "node$victim rejoined and caught up" || fail "node$victim did not catch up"

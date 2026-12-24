@@ -1300,7 +1300,10 @@ pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
 		else
 			nulls[5] = true;
 
-		if (is_kv && cmd->kv_client_id[0] != '\0')
+		/* Membership changes carry one too; a caller looks them up by it. */
+		if ((is_kv || cmd->type == COMMAND_ADD_NODE ||
+			 cmd->type == COMMAND_REMOVE_NODE) &&
+			cmd->kv_client_id[0] != '\0')
 			values[6] = CStringGetTextDatum(cmd->kv_client_id);
 		else
 			nulls[6] = true;
