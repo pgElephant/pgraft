@@ -160,12 +160,14 @@ jobs:
         if: failure()
         run: tail -n 200 "$RUNNER_TEMP"/cluster/node*.log || true
 
-      - name: TAP test logs on failure
+      - name: Test logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: tap-logs-${{ matrix.postgresql }}
-          path: test/tmp_check/log
+          name: test-logs-${{ matrix.postgresql }}
+          path: |
+            test/tmp_check/log
+            ${{ runner.temp }}/cluster/*.log
           if-no-files-found: ignore
 
   # An unmodified Patroni, pinned in test/patroni/requirements.txt, with a

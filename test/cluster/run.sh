@@ -495,6 +495,29 @@ wait_leader() {
 # shellcheck disable=SC2329  # called through wait_for
 agreed_leader_found() { agreed=$(agreed_leader "$@"); }
 
+# wait_settled_leader TIMEOUT NODES...: like wait_leader, but the leader must
+# keep its term for 3 s, longer than the 2 s after which a node that hears
+# nothing holds an election.  A leader that was silent for about an election
+# timeout can still lose an election that began in that time, although all
+# nodes name it at first.
+wait_settled_leader() {
+    settled=""
+    wait_for "$1" "a settled leader of nodes ${*:2}" leader_settled "${@:2}" || return 1
+    echo "${settled%% *}"
+}
+# shellcheck disable=SC2329  # called through wait_for
+leader_settled() {
+    local l now
+    l=$(agreed_leader "$@") || { settled=""; return 1; }
+    now="$l $(q "$l" "SELECT pgraft.get_term()")"
+    if [ "$now" != "$settled" ]; then
+        settled=$now
+        settled_since=$(date +%s)
+    fi
+    # Whole seconds: a difference of 4 is more than 3 s.
+    [ $(( $(date +%s) - settled_since )) -ge 4 ]
+}
+
 log "work directory: $WORKDIR"
 
 # ---------------------------------------------------------------------------
@@ -1315,7 +1338,7 @@ if [ -n "$wpid" ] && kill -STOP "$wpid"; then
             fail "pgraft.command_status does not show '$cid'"
         fi
     done
-    leader=$(wait_leader 60 1 2 3) && pass "all three agree on node$leader afterwards" \
+    leader=$(wait_settled_leader 60 1 2 3) && pass "all three agree on node$leader afterwards" \
         || fail "nodes disagree on the leader after the worker resumed"
     r=$(q "$leader" "SELECT pgraft.kv_put('after_waits', 'yes')")
     [ "$r" = "t" ] && pass "kv_put with the default timeout returned true" \
