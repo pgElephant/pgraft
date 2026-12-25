@@ -29,7 +29,7 @@ esac
 # The release list is ordered newest first; take the first stable go1.N.x.
 # (Read all of it: a reader that stops early, like head, would kill the
 # writer with SIGPIPE, which pipefail turns into a failure.)
-releases=$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all')
+releases=$(curl -fsSL --retry 5 'https://go.dev/dl/?mode=json&include=all')
 version=$(grep -o "\"version\": *\"go${minor}\.[0-9]*\"" <<< "$releases" |
     sed -n '1s/.*"go\(.*\)"/\1/p')
 if [ -z "$version" ]; then
@@ -39,8 +39,10 @@ fi
 
 echo "installing Go $version for $arch (src/go.mod asks for $minor)"
 rm -rf /usr/local/go
-curl -fsSL "https://go.dev/dl/go${version}.linux-${arch}.tar.gz" |
-    tar -C /usr/local -xz
+archive=$(mktemp)
+curl -fsSL --retry 5 -o "$archive" "https://go.dev/dl/go${version}.linux-${arch}.tar.gz"
+tar -C /usr/local -xzf "$archive"
+rm -f "$archive"
 
 ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/
 go version

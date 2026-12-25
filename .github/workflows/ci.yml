@@ -29,14 +29,18 @@ jobs:
       # image; actionlint also runs it on every run: block.
       - name: Install shellcheck
         run: |
-          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz |
-            tar -xJ --strip-components=1 -C "$RUNNER_TEMP" shellcheck-v0.12.0/shellcheck
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" --strip-components=1 \
+            -C "$RUNNER_TEMP" shellcheck-v0.12.0/shellcheck
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: actionlint
         run: |
-          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
-          ./actionlint -color
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
 
       - name: shellcheck
         run: |
@@ -209,7 +213,7 @@ jobs:
         run: |
           name=etcd-v$ETCD_VERSION-linux-amd64
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o etcd.tar.gz \
+          curl -fsSL --retry 5 -o etcd.tar.gz \
             "https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/$name.tar.gz"
           echo "$ETCD_SHA256  etcd.tar.gz" | sha256sum --check --strict
           mkdir etcd
