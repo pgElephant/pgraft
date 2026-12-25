@@ -36,6 +36,7 @@ PostgreSQL by a background worker — no external agents or dependencies.
 | **Availability** | Automatic failover | A new leader within about one to three election timeouts |
 | **Integration** | Native PostgreSQL | Background-worker architecture, managed via SQL |
 | **Storage** | etcd-compatible KV store | Raft-replicated key/value storage included |
+| **Patroni** | Consensus store for Patroni | Works with unmodified Patroni, in place of etcd |
 | **Observability** | Status & metrics | Cluster status, replication stats, structured logging |
 
 ### Supported platforms
@@ -271,6 +272,31 @@ SELECT pgraft.kv_put('app/owner', 'me', 1234);                     -- leader onl
 SELECT pgraft.lease_keepalive(1234);                               -- leader only
 ```
 
+### Using pgraft with Patroni
+
+From version 3.0, pgraft can be the consensus store of a
+[Patroni](https://patroni.readthedocs.io/) cluster in place of etcd. Patroni
+is used as released, through its `etcd3` backend, with no plugin or patch.
+
+Run pgraft in three or five PostgreSQL instances of its own, not in the ones
+that Patroni manages. Set `pgraft.listen_client_urls` on each, and name them
+in Patroni's configuration:
+
+```yaml
+etcd3:
+  hosts:
+    - 10.0.0.1:2379
+    - 10.0.0.2:2379
+    - 10.0.0.3:2379
+  protocol: https
+  cacert: /etc/patroni/tls/ca.crt
+  username: patroni
+  password: example-password
+```
+
+See [Using pgraft with Patroni](https://pgelephant.github.io/pgraft/user-guide/patroni/)
+for the complete setup, including TLS, users and timing.
+
 ### Dynamic membership
 
 The initial members come from `pgraft.initial_cluster`. To add a member
@@ -477,6 +503,8 @@ See the full [troubleshooting guide](https://pgelephant.github.io/pgraft/operati
 |---|---|
 | [Getting started](https://pgelephant.github.io/pgraft/getting-started/installation/) | Installation, quick start |
 | [User guide](https://pgelephant.github.io/pgraft/user-guide/configuration/) | Configuration, SQL functions, cluster operations, tutorial |
+| [Patroni](https://pgelephant.github.io/pgraft/user-guide/patroni/) | Using pgraft as the consensus store of a Patroni cluster |
+| [etcd API](https://pgelephant.github.io/pgraft/user-guide/etcd-api/) | Endpoints, authentication, differences from etcd |
 | [Concepts](https://pgelephant.github.io/pgraft/concepts/architecture/) | Architecture, automatic replication, split-brain protection |
 | [Operations](https://pgelephant.github.io/pgraft/operations/monitoring/) | Monitoring, troubleshooting, best practices |
 | [Development](https://pgelephant.github.io/pgraft/development/building/) | Building, testing, contributing |
