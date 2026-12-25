@@ -251,6 +251,7 @@ running server.
 | `032_force_new_cluster.pl` | leadership is not transferred to a learner; `pgraft.force_new_cluster` is refused while a member answers and on a learner, and recovers a voter |
 | `033_status.pl` | message counters, the applied index after a restart, a list of more than 16 members, and the commands waiting in the queue |
 | `034_membership_idle.pl` | a learner, after a change of leader, and a voter join a cluster without writes whose snapshots are older than their addition |
+| `035_transfer_load.pl` | leadership handed over again and again while writes arrive, also right after the leader was silent for about an election timeout |
 | `040_etcd_api.pl` | the etcd API on three nodes: every request through the leader and the followers, watches, leases, clients with limits, a change of leader, and the error without a majority |
 | `041_etcd_restart.pl` | a restarted member refuses reads on the client port until it has caught up, also after a restart of all nodes without a write; a watch from the current revision after the history was dropped |
 | `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |

@@ -302,6 +302,8 @@ leader. Writes that were acknowledged before the transfer are kept.
 The function raises an error, and the leader stays as it is, when:
 
 - it is not called on the leader; the error names the current leader
+- the node lost the leadership while the function was called; see
+  [When a Silent Leader Returns](../concepts/split-brain.md#when-a-silent-leader-returns)
 - the target is not a voting member of the cluster
 - the target is not reachable: the leader has had no message from it
   within the last election timeout

@@ -123,6 +123,27 @@ Candidate B can only get: Node 4, 5 (not majority ❌)
 Impossible for both A and B to get 3+ votes!
 ```
 
+### When a Silent Leader Returns
+
+A leader can be silent for a while and then go on, for example because its
+host was overloaded or suspended. If that takes about as long as
+`pgraft.election_timeout`, a follower may just have begun an election when
+the leader returns. For a moment all nodes can still name the old leader,
+and it may even confirm a write. Then it learns of the higher term, steps
+down, and another node becomes the leader.
+
+No confirmed write is lost by this. But a client that has just asked for
+the leader can find that it is no longer the leader:
+
+- A write, or `pgraft.transfer_leadership()`, that is refused because the
+  node is not the leader was not carried out. Ask `pgraft.get_leader()`
+  again and repeat it there.
+- A write that returns `NULL` may have been carried out or not. Look it up
+  in `pgraft.command_status`, or read the key, before you repeat it.
+- A script that must know that the leadership has settled can wait until
+  `pgraft.get_leader()` and `pgraft.get_term()` have stayed the same for
+  longer than twice the election timeout.
+
 ## Network Partition Scenarios
 
 ### Scenario 1: Minority Partition
