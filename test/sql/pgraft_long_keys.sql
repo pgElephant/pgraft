@@ -58,10 +58,10 @@ SELECT revision - :rev0 AS revision, type, length(key), substr(key, 256) AS rest
        value, prev_value
   FROM pgraft.kv_watch_prefix(:'base' || 'b/', :rev0);
 -- The status of a command shows the beginning of the key, cut between two
--- characters.
+-- characters.  SQL_ASCII knows only bytes, so one more fits.
 SELECT convert_from('\xc3a9', 'UTF8') AS e_acute \gset
 SELECT pgraft.kv_put('regress_long/' || repeat(:'e_acute', 200), 'v') AS put;
-SELECT octet_length(key) AS bytes,
-       key = 'regress_long/' || repeat(:'e_acute', 119) || '...' AS shortened
+SELECT octet_length(key) - (getdatabaseencoding() = 'SQL_ASCII')::int AS bytes,
+       key LIKE 'regress_long/' || repeat(:'e_acute', 119) || '%...' AS shortened
   FROM pgraft.command_status ORDER BY command_id DESC LIMIT 1;
 SELECT deleted FROM pgraft.kv_delete_prefix('regress_long/');
