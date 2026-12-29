@@ -291,6 +291,7 @@ pgraft_worker_on_exit(int code, Datum arg)
 	strlcpy(cluster->state, "stopped", sizeof(cluster->state));
 	SpinLockRelease(&cluster->mutex);
 
+	pgraft_set_worker_latch(NULL);
 	pgraft_worker_get_state()->status = WORKER_STATUS_STOPPED;
 
 	data_dir = pgraft_data_dir();
@@ -1095,44 +1096,120 @@ pgraft_worker_save_kv(int code, Datum arg)
 }
 
 /*
- * Sleep until the latch is set or PGRAFT_WORKER_NAP_MS has passed, serving
- * requests from the client port as they arrive.
+ * Carry out the next command that a session has queued.  Returns false if
+ * there is none.
+ */
+static bool
+pgraft_worker_run_command(pgraft_worker_state_t *state)
+{
+	MemoryContext cmd_ctx = CurrentMemoryContext;
+	pgraft_command_t next;
+	pgraft_command_t *cmd = &next;
+
+	if (!pgraft_dequeue_command(cmd))
+		return false;
+
+	elog(PGRAFT_IS_KV_COMMAND_TYPE(cmd->type) ? DEBUG1 : LOG,
+		 "pgraft: worker processing command %d for node %d", cmd->type, cmd->node_id);
+
+	pgraft_add_command_to_status(cmd);
+	cmd->status = COMMAND_STATUS_PROCESSING;
+
+	/*
+	 * An ERROR raised while handling one command must not take the
+	 * worker down: that stopped raft on this node until the postmaster
+	 * restarted the worker, and a command that errors every time (a
+	 * full log, for instance) then crashed it again on every attempt.
+	 * Report the error, mark the command FAILED and carry on.
+	 */
+	PG_TRY();
+	{
+		pgraft_worker_process_command(cmd, state);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(cmd_ctx);
+		edata = CopyErrorData();
+		FlushErrorState();
+		LWLockReleaseAll();
+
+		ereport(WARNING,
+				(errmsg("pgraft: command %d failed: %s", cmd->type, edata->message)));
+
+		/* An entry that raft has been handed may still be committed. */
+		if (cmd->status != COMMAND_STATUS_COMPLETED)
+		{
+			cmd->status = COMMAND_STATUS_FAILED;
+			strlcpy(cmd->error_message, edata->message, sizeof(cmd->error_message));
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+		}
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+
+	return true;
+}
+
+/*
+ * Wait for PGRAFT_WORKER_NAP_MS, and meanwhile carry out the commands of
+ * sessions and the requests from the client port as they arrive.
  *
- * The requests are served in here, and not by returning, so that the cadence
- * of the main loop, which counts its rounds, does not depend on how many
- * there are.  Committed entries are applied first, because a request may be
- * waiting for one.  The descriptor is reset before that, so that an entry or a
- * request that comes too late for this round starts the next one.
+ * They are served in here, and not by returning, so that the cadence of the
+ * main loop, which counts its rounds, does not depend on how many there are.
+ * One command is taken at a time, and committed entries are applied and
+ * requests served before the next, so neither kind of client holds up the
+ * other.  Entries are applied first, because a request may be waiting for one.
+ *
+ * The descriptor and the latch are reset before looking for work, so that
+ * what comes too late for this round starts the next one.
  */
 static void
-pgraft_worker_nap(void)
+pgraft_worker_nap(pgraft_worker_state_t *state)
 {
 	pgsocket	wake_fd = pgraft_client_wake_fd();
 	TimestampTz end = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 												  PGRAFT_WORKER_NAP_MS);
-	long		timeout = PGRAFT_WORKER_NAP_MS;
 	int			events = WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH;
 
 	if (wake_fd != PGINVALID_SOCKET)
 		events |= WL_SOCKET_READABLE;
 
-	while (timeout > 0)
+	for (;;)
 	{
+		bool		ran_command;
+		long		timeout;
 		int			rc;
 
-		rc = WaitLatchOrSocket(MyLatch, events, wake_fd, timeout,
+		ran_command = pgraft_worker_run_command(state);
+
+		/* With a command waiting, only look whether anything else is. */
+		timeout = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), end);
+		rc = WaitLatchOrSocket(MyLatch, events, wake_fd,
+							   ran_command ? 0 : timeout,
 							   pgraft_wait_event_worker_main());
 		if (rc & WL_LATCH_SET)
-			break;
-		if (!(rc & WL_SOCKET_READABLE))
-			break;
+			ResetLatch(MyLatch);
 
-		pgraft_go_client_wake(false);
+		/*
+		 * Only one event is reported, and a set latch hides the descriptor.
+		 * With sessions setting the latch all the time, requests of the
+		 * client port would never be served, so look for them every time.
+		 */
+		if (wake_fd != PGINVALID_SOCKET)
+			pgraft_go_client_wake(false);
 		pgraft_worker_apply_committed();
-		pgraft_client_serve();
-		timeout = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), end);
+		if (wake_fd != PGINVALID_SOCKET)
+			pgraft_client_serve();
+
+		/* A signal is for the main loop, and so is a command to stop. */
+		if (InterruptPending || ConfigReloadPending ||
+			state->status == WORKER_STATUS_STOPPED)
+			break;
+		if (timeout <= 0 || (!ran_command && (rc & WL_TIMEOUT)))
+			break;
 	}
-	ResetLatch(MyLatch);
 }
 
 /* Term in which this node, as the leader, last announced the cluster ID */
@@ -1256,7 +1333,6 @@ PGDLLEXPORT void
 pgraft_main(Datum main_arg)
 {
 	pgraft_worker_state_t *state;
-	pgraft_command_t cmd;
 	int			sleep_count;
 	int			tick_result;
 	int			last_tick_result;
@@ -1286,6 +1362,7 @@ pgraft_main(Datum main_arg)
 
 	/* Withdraw what this worker published if it exits for any reason. */
 	on_shmem_exit(pgraft_worker_on_exit, (Datum) 0);
+	pgraft_set_worker_latch(MyLatch);
 	pgraft_apply_queue_attach(state);
 
 	/*
@@ -1436,50 +1513,6 @@ pgraft_main(Datum main_arg)
 			(void) pgraft_go_trigger_heartbeat();
 		}
 		
-		if (pgraft_dequeue_command(&cmd))
-		{
-			MemoryContext cmd_ctx = CurrentMemoryContext;
-
-			elog(LOG, "pgraft: worker processing command %d for node %d", cmd.type, cmd.node_id);
-
-			pgraft_add_command_to_status(&cmd);
-			cmd.status = COMMAND_STATUS_PROCESSING;
-
-			/*
-			 * An ERROR raised while handling one command must not take the
-			 * worker down: that stopped raft on this node until the postmaster
-			 * restarted the worker, and a command that errors every time (a
-			 * full log, for instance) then crashed it again on every attempt.
-			 * Report the error, mark the command FAILED and carry on.
-			 */
-			PG_TRY();
-			{
-				pgraft_worker_process_command(&cmd, state);
-			}
-			PG_CATCH();
-			{
-				ErrorData  *edata;
-
-				MemoryContextSwitchTo(cmd_ctx);
-				edata = CopyErrorData();
-				FlushErrorState();
-				LWLockReleaseAll();
-
-				ereport(WARNING,
-						(errmsg("pgraft: command %d failed: %s", cmd.type, edata->message)));
-
-				/* An entry that raft has been handed may still be committed. */
-				if (cmd.status != COMMAND_STATUS_COMPLETED)
-				{
-					cmd.status = COMMAND_STATUS_FAILED;
-					strlcpy(cmd.error_message, edata->message, sizeof(cmd.error_message));
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-				}
-				FreeErrorData(edata);
-			}
-			PG_END_TRY();
-		}
-
 		/*
 		 * Apply committed Raft entries that the Go layer has replicated to
 		 * this node.  applyEntry() in the Go library enqueues every committed
@@ -1504,9 +1537,9 @@ pgraft_main(Datum main_arg)
 		/*
 		 * Sleep on the latch rather than pg_usleep() so a shutdown request or
 		 * a newly queued command wakes us immediately instead of after the
-		 * remainder of a fixed delay.
+		 * remainder of a fixed delay.  Commands are carried out in there.
 		 */
-		pgraft_worker_nap();
+		pgraft_worker_nap(state);
 
 		sleep_count++;
 

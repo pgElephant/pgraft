@@ -410,6 +410,10 @@ This section lists what differs from 2.1.
 
 ### Fixed
 
+- A write over SQL no longer waits for the next round of the background
+  worker, which began ten times a second and took one command each time.
+  A queued command wakes the worker, which carries out all that are waiting,
+  and the session is woken when the outcome is known (#122).
 - A follower that needs a snapshot of a large store over a slow network can
   catch up. The snapshot was one raft message that had to be written within
   five seconds, and heartbeats waited behind it. It is now sent in chunks,

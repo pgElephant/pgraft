@@ -902,7 +902,9 @@ r=$(kv_entry "$lagger" cas)
     || fail "node$lagger has '$r' for the raced key, not '$cas_entry'"
 
 # The counters start again when the server does, so look before the restarts.
-stat_is_true "$lagger" "snapshots_received >= 1" \
+# They are published a little after the fact.
+wait_for 10 "node$lagger to count the snapshot" \
+    stat_is_true "$lagger" "snapshots_received >= 1" \
     && pass "node$lagger counted the snapshot it received" \
     || fail "node$lagger snapshots_received is $(stat "$lagger" snapshots_received)"
 

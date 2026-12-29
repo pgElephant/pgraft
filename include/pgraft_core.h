@@ -83,6 +83,7 @@ typedef struct
 	char		error_message[512]; /* Error message if failed */
 	bool		refused;			/* Failed as not allowed: raise an error */
 	int64_t		timestamp;			/* Command timestamp */
+	struct Latch *waiter;		/* of the session, set when the outcome is known */
 }			pgraft_command_t;
 
 /* Command queue configuration */
@@ -165,6 +166,7 @@ typedef struct
 	int			command_head;		/* Index of next command to process */
 	int			command_tail;		/* Index of next slot to write */
 	int			command_count;		/* Number of commands in queue */
+	struct Latch *worker_latch; /* set when a command is queued, or NULL */
 
 	/* Fixed-size circular buffer for command status */
 	pgraft_command_t status_commands[MAX_COMMANDS];
@@ -296,6 +298,7 @@ bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, 
 								 const char *cluster_id, const char *client_id);
 bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload, size_t payload_len, const char *client_id);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
+void		pgraft_set_worker_latch(struct Latch *latch);
 bool		pgraft_queue_is_empty(void);
 
 /* Command status functions */

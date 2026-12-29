@@ -5,6 +5,8 @@
 
 #include "postgres.h"
 #include "fmgr.h"
+#include "miscadmin.h"
+#include "storage/latch.h"
 #include "utils/builtins.h"
 #include "utils/palloc.h"
 #include "utils/timestamp.h"
@@ -38,6 +40,7 @@ pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int po
 {
 	pgraft_worker_state_t *state;
 	pgraft_command_t *cmd;
+	Latch	   *worker_latch;
 	int			command_count;
 
 	elog(LOG, "pgraft: pgraft_queue_command called with type=%d, node_id=%d, address=%s, port=%d",
@@ -93,6 +96,8 @@ pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int po
 	cmd->error_message[0] = '\0';
 	cmd->refused = false;
 	cmd->timestamp = state->next_command_id++;
+	cmd->waiter = MyLatch;
+	worker_latch = state->worker_latch;
 
 	/* Update circular buffer pointers */
 	state->command_tail = (state->command_tail + 1) % MAX_COMMANDS;
@@ -100,9 +105,26 @@ pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int po
 
 	SpinLockRelease(&state->mutex);
 
+	if (worker_latch != NULL)
+		SetLatch(worker_latch);
+
 	elog(LOG, "pgraft: command %d queued for node %d at %s:%d (count=%d)",
 		 type, node_id, address ? address : "NULL", port, command_count);
 	return true;
+}
+
+/*
+ * Publish the latch that wakes the worker for a queued command, or NULL when
+ * the worker ends.
+ */
+void
+pgraft_set_worker_latch(Latch *latch)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+
+	SpinLockAcquire(&state->mutex);
+	state->worker_latch = latch;
+	SpinLockRelease(&state->mutex);
 }
 
 /*
@@ -168,6 +190,7 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
 {
 	pgraft_worker_state_t *state;
 	pgraft_command_t *cmd;
+	Latch	   *worker_latch;
 	int			command_count;
 
 	state = pgraft_worker_get_state();
@@ -217,12 +240,17 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
 	cmd->status = COMMAND_STATUS_PENDING;
 	cmd->error_message[0] = '\0';
 	cmd->timestamp = state->next_command_id++;
+	cmd->waiter = MyLatch;
+	worker_latch = state->worker_latch;
 
 	/* Update circular buffer pointers */
 	state->command_tail = (state->command_tail + 1) % MAX_COMMANDS;
 	command_count = ++state->command_count;
 
 	SpinLockRelease(&state->mutex);
+
+	if (worker_latch != NULL)
+		SetLatch(worker_latch);
 
 	elog(DEBUG1, "pgraft: KV command %d queued (key=%s, count=%d)", type, key ? key : "NULL", command_count);
 	return true;
@@ -266,7 +294,7 @@ pgraft_add_command_to_status(pgraft_command_t *cmd)
 	SpinLockRelease(&state->mutex);
 
 	if (dropped_oldest)
-		elog(WARNING, "pgraft: status buffer is full, removed oldest entry");
+		elog(DEBUG1, "pgraft: status buffer is full, removed oldest entry");
 
 	return true;
 }
@@ -309,6 +337,7 @@ bool
 pgraft_update_command_status(int64_t timestamp, COMMAND_STATUS status, const char *error_message)
 {
 	pgraft_worker_state_t *state;
+	Latch	   *waiter = NULL;
 	int i;
 	
 	state = pgraft_worker_get_state();
@@ -328,7 +357,16 @@ pgraft_update_command_status(int64_t timestamp, COMMAND_STATUS status, const cha
 						sizeof(state->status_commands[index].error_message) - 1);
 				state->status_commands[index].error_message[sizeof(state->status_commands[index].error_message) - 1] = '\0';
 			}
+			if (status == COMMAND_STATUS_APPLIED || status == COMMAND_STATUS_FAILED)
+				waiter = state->status_commands[index].waiter;
 			SpinLockRelease(&state->mutex);
+
+			/*
+			 * If the session has stopped waiting, it or whoever has its latch
+			 * now is woken for nothing, which does no harm.
+			 */
+			if (waiter != NULL)
+				SetLatch(waiter);
 			return true;
 		}
 	}
@@ -377,6 +415,7 @@ bool
 pgraft_refuse_command(int64_t timestamp, const char *error_message)
 {
 	pgraft_worker_state_t *state;
+	Latch	   *waiter = NULL;
 	bool		found = false;
 	int			i;
 
@@ -396,11 +435,15 @@ pgraft_refuse_command(int64_t timestamp, const char *error_message)
 			cmd->refused = true;
 			strlcpy(cmd->error_message, error_message,
 					sizeof(cmd->error_message));
+			waiter = cmd->waiter;
 			found = true;
 			break;
 		}
 	}
 	SpinLockRelease(&state->mutex);
+
+	if (waiter != NULL)
+		SetLatch(waiter);
 
 	return found;
 }

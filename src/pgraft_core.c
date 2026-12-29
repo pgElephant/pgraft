@@ -718,7 +718,10 @@ pgraft_wait_for_command(const char *client_id, uint32 wait_event_info,
 			sleep_ms = Min(sleep_ms, left_ms);
 		}
 
-		/* A cancel or termination request sets the latch. */
+		/*
+		 * The worker sets the latch when the outcome is known, and so does a
+		 * cancel or termination request.
+		 */
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 						 sleep_ms,
@@ -740,6 +743,7 @@ void
 pgraft_mark_command_applied(const char *client_id)
 {
 	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	Latch	   *waiter = NULL;
 	int			i;
 
 	if (client_id == NULL || client_id[0] == '\0')
@@ -753,9 +757,15 @@ pgraft_mark_command_applied(const char *client_id)
 
 		if (PGRAFT_IS_KV_COMMAND(c) && c->status != COMMAND_STATUS_FAILED &&
 			strcmp(c->kv_client_id, client_id) == 0)
+		{
 			c->status = COMMAND_STATUS_APPLIED;
+			waiter = c->waiter;
+		}
 	}
 	SpinLockRelease(&state->mutex);
+
+	if (waiter != NULL)
+		SetLatch(waiter);
 }
 
 /*
