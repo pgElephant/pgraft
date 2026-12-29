@@ -200,6 +200,7 @@ type memberInfo struct {
 	Oldest     int      `json:"oldest,omitempty"`
 	Name       string   `json:"name,omitempty"`
 	ClientURLs []string `json:"client_urls,omitempty"`
+	Origin     string   `json:"origin,omitempty"` // see restore.go
 }
 
 // memberDirectory holds what the members have said.
@@ -369,7 +370,7 @@ func selfDescription(cfg *clientConfig) memberInfo {
 	initialClusterMutex.RLock()
 	defer initialClusterMutex.RUnlock()
 	info := memberInfo{API: supportedLatest, Oldest: featureOldest,
-		Name: memberName(initialClusterMembers, raftConfig.ID, addr)}
+		Name: memberName(initialClusterMembers, raftConfig.ID, addr), Origin: nodeOrigin}
 	if cfg != nil {
 		info.ClientURLs = cfg.advertise
 	}

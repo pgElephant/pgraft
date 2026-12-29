@@ -68,6 +68,10 @@ without a majority; and, on a raft cluster inside the test process whose
 nodes have clocks years apart, a change of leader, the loss of the majority,
 and that clients that compete for a key never hold it at the same time.
 
+`restore_test.go` covers the start of a new cluster from a snapshot file: the
+raft state a member makes from it, when the setting is refused or ignored,
+and which members exchange messages by the way their state began.
+
 `client_test.go` covers the client port: its settings, start, stop with
 connections and streams open, a second start on the same address, TLS,
 refusal of clients without a valid certificate, password or token, the
@@ -133,6 +137,8 @@ checks:
 - leases: keys attached, moved and detached, compares, revoke, a lease that
   outlasts its time to live while it is kept alive and then expires, and
   the deletes a watch reports
+- snapshot files: what the export returns and the check shows, that a file
+  is never replaced, relative paths, and the privileges both functions need
 - what the status functions and views report on a healthy node, and that
   those that report the same fact agree
 - membership: arguments that are refused, repeated calls, and a learner
@@ -293,6 +299,7 @@ running server.
 | `051_rolling_upgrade.pl` | three nodes upgraded one at a time from an older build while a client writes, with a downgrade and changes of leader on the way: the cluster version goes up after the last one, no write is lost, and an older build is refused from then on, with its own data and as a new member |
 | `052_cluster_version.pl` | a member that has never started holds the cluster version back until it is removed, and does not lower it when it is added again |
 | `060_long_keys.pl` | keys longer than 255 bytes are refused, over SQL and the client port, while a member runs a build without support for them; afterwards they are the same on every node over a snapshot, a restart and a crash, with leases, watches and a client limited to a long prefix |
+| `061_snapshot_file.pl` | a snapshot exported under load starts a new cluster on two of three nodes while a member of the old one still runs; damaged files, the old token, a node with raft state and members with another file or none are refused; a restart with the setting still on; a node added later |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
 `test/etcd/patroni_calls.py` with `python3`. To use others, for example the

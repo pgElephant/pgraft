@@ -367,6 +367,12 @@ tar -czf pgraft-backup.tar.gz $PGRAFT_DATA_DIR
 cp $PGDATA/postgresql.conf /backup/
 ```
 
+**4. Export the key/value store**, from one node, and check the file:
+```sql
+SELECT * FROM pgraft.snapshot_export('/backup/kv.snap', consistent => true);
+SELECT revision, keys FROM pgraft.snapshot_verify('/backup/kv.snap');
+```
+
 ### Disaster Recovery
 
 **Scenario: Total cluster loss**
@@ -377,6 +383,11 @@ cp $PGDATA/postgresql.conf /backup/
    same `pgraft.initial_cluster` and `pgraft.initial_cluster_state = 'new'`.
 3. **Start PostgreSQL on all nodes.** The nodes form a new cluster from
    `pgraft.initial_cluster` and elect a leader; no SQL step is needed.
+
+The key/value store of that cluster is empty. To get its contents back, start
+the cluster
+[from a snapshot file](index.md#starting-a-new-cluster-from-a-snapshot)
+instead.
 
 Do not restart a single node with an empty `pgraft.data_dir` while the
 rest of the cluster keeps its raft state: as in etcd, a member that has

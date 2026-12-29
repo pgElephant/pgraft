@@ -102,8 +102,13 @@ file.
   either: a base backup copies those too.
 - Every file pgraft writes is in `pgraft.data_dir`: the raft log and
   state, the membership, `pgraft_identity.json`, the recovery record,
-  `kv_store.dat` and `cluster_state.json`. There is no fallback
-  location, in `/tmp` or elsewhere.
+  `pgraft_origin.json`, `kv_store.dat` and `cluster_state.json`. There is
+  no fallback location, in `/tmp` or elsewhere. Only
+  `pgraft.snapshot_export()` writes elsewhere, to the path it is given.
+- `pgraft_origin.json` records that the node joined a running cluster, or
+  which snapshot file it started from. Do not edit or remove it: members
+  that started from a snapshot file exchange raft messages only with
+  members that started from the same one or joined later.
 - The directory records the cluster and member its state belongs to, in
   `pgraft_identity.json`: a digest of `pgraft.initial_cluster_token` (not
   the token itself), the member ID, the member name, and how the cluster
@@ -178,6 +183,12 @@ network takes without delay, and never more than 4 MB.
 - A member that has not announced that it supports chunks, because it runs
   an earlier build, is sent the snapshot as one message, which has to be
   written within five seconds.
+
+These snapshots are part of a node's raft state. A
+[snapshot file](../user-guide/sql-functions.md#snapshot-files) is a backup
+of the key/value store that a new cluster can start from. The store in it,
+with its history, can have at most 1 GB less 64 kB, and it can be used only
+on machines with the byte order of the one that wrote it.
 
 ## Timing
 

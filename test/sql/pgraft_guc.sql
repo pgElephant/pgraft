@@ -7,7 +7,8 @@ SELECT name, context, vartype, min_val, max_val, quote_literal(boot_val) AS boot
  WHERE name IN ('pgraft.client_cert_auth', 'pgraft.data_dir',
                 'pgraft.election_timeout', 'pgraft.force_new_cluster',
                 'pgraft.heartbeat_interval', 'pgraft.initial_cluster',
-                'pgraft.initial_cluster_state', 'pgraft.max_log_entries',
+                'pgraft.initial_cluster_state', 'pgraft.initial_snapshot',
+                'pgraft.max_log_entries',
                 'pgraft.max_request_bytes', 'pgraft.name',
                 'pgraft.peer_client_cert_auth', 'pgraft.quota_backend_bytes',
                 'pgraft.snapshot_count')

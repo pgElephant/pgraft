@@ -111,6 +111,8 @@ SELECT pgraft.transfer_leadership();
 SELECT pgraft.add_learner(4, '127.0.0.1', 7004);
 SELECT pgraft.promote_learner(4);
 SELECT pgraft.stats_reset();
+SELECT pgraft.snapshot_export('/nonexistent/snapshot');
+SELECT pgraft.snapshot_verify('/nonexistent/snapshot');
 
 RESET ROLE;
 

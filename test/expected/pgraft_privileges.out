@@ -43,7 +43,7 @@ SELECT count(*) AS consistent_reads,
    AND 'consistent' = ANY (p.proargnames);
  consistent_reads | public 
 ------------------+--------
-                9 | f
+               10 | f
 (1 row)
 
 -- All variants of a function have the same privileges.
@@ -191,6 +191,10 @@ SELECT pgraft.promote_learner(4);
 ERROR:  permission denied for function promote_learner
 SELECT pgraft.stats_reset();
 ERROR:  permission denied for function stats_reset
+SELECT pgraft.snapshot_export('/nonexistent/snapshot');
+ERROR:  permission denied for function snapshot_export
+SELECT pgraft.snapshot_verify('/nonexistent/snapshot');
+ERROR:  permission denied for function snapshot_verify
 RESET ROLE;
 -- What a grant to a role opens, to that role only.
 GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO regress_pgraft_reader;

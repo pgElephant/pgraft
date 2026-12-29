@@ -62,6 +62,18 @@ typedef struct pgraft_go_config {
 	char   *peer_cert_file;
 	char   *peer_key_file;
 	int		peer_client_cert_auth;
+
+	/*
+	 * pgraft.initial_snapshot, NULL if it is not set, and what
+	 * pgraft_restore_prepare() made of it: either an error, or the store for
+	 * the new cluster, malloc'd.
+	 */
+	char   *restore_file;
+	char   *restore_error;
+	char   *restore_digest;
+	char   *restore_image;
+	unsigned long restore_image_len;
+	unsigned long long restore_index;
 } pgraft_go_config_t;
 
 /*

@@ -61,6 +61,7 @@ extern char	   *pgraft_guc_data_dir;
 extern char	   *pgraft_guc_initial_cluster;
 extern char	   *pgraft_guc_initial_cluster_state;
 extern bool		pgraft_guc_force_new_cluster;
+extern char	   *pgraft_guc_initial_snapshot;
 extern char	   *pgraft_guc_initial_cluster_token;
 
 /* The default token up to 2.0.  Raft does not start with it. */

@@ -79,6 +79,8 @@ SELECT object
  function pgraft.member_id(text)
  function pgraft.promote_learner(integer)
  function pgraft.remove_node(integer)
+ function pgraft.snapshot_export(text,boolean)
+ function pgraft.snapshot_verify(text)
  function pgraft.stats_reset()
  function pgraft.transfer_leadership()
  function pgraft.transfer_leadership(integer)
@@ -97,7 +99,7 @@ SELECT object
  view pgraft.peer_stats
  view pgraft.stats
  view pgraft.worker_status
-(76 rows)
+(78 rows)
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside

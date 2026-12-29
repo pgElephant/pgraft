@@ -691,6 +691,52 @@ REVOKE ALL ON FUNCTION pgraft.lease_time_to_live(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.lease_list() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.lease_list() TO PUBLIC;
 
+-- ============================================================================
+-- SNAPSHOT FILES
+-- ============================================================================
+-- EXPORT operation - write this node's store, with its revisions, leases and
+-- history, to a new file on the server.  Writes go on meanwhile.  With
+-- consistent the file has every write committed anywhere in the cluster before
+-- the call.  An existing file is never replaced.  The caller also needs the
+-- privileges of pg_write_server_files.  A new cluster can be started from the
+-- file; see pgraft.initial_snapshot.
+CREATE OR REPLACE FUNCTION pgraft.snapshot_export(
+    path text,
+    consistent boolean DEFAULT false,
+    OUT revision bigint,
+    OUT keys bigint,
+    OUT leases bigint,
+    OUT bytes bigint,
+    OUT checksum text)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_snapshot_export_sql';
+
+-- VERIFY operation - read such a file from end to end and show what is in it.
+-- Raises an error if it is not a valid snapshot.  The caller also needs the
+-- privileges of pg_read_server_files.
+CREATE OR REPLACE FUNCTION pgraft.snapshot_verify(
+    path text,
+    OUT format_version integer,
+    OUT created_at timestamp with time zone,
+    OUT cluster_id bigint,
+    OUT applied_index bigint,
+    OUT revision bigint,
+    OUT oldest_revision bigint,
+    OUT keys bigint,
+    OUT leases bigint,
+    OUT events bigint,
+    OUT bytes bigint,
+    OUT checksum text)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_snapshot_verify_sql';
+
+REVOKE ALL ON FUNCTION pgraft.snapshot_export(text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.snapshot_verify(text) FROM PUBLIC;
+
 -- ---------------------------------------------------------------------------
 -- Removed functions
 --

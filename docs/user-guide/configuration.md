@@ -34,7 +34,8 @@ For a minimal working configuration, see the
 ## Cluster Membership and Networking
 
 These parameters are used by pgraft and, except for
-`pgraft.force_new_cluster`, must be set on every node.
+`pgraft.force_new_cluster` and `pgraft.initial_snapshot`, must be set on
+every node.
 
 | Parameter | Type | Default | Context |
 |-----------|------|---------|---------|
@@ -45,6 +46,7 @@ These parameters are used by pgraft and, except for
 | `pgraft.listen_peer_urls` | string | `http://localhost:2380` | postmaster |
 | `pgraft.data_dir` | string | none; must be set | postmaster |
 | `pgraft.force_new_cluster` | boolean | `off` | postmaster |
+| `pgraft.initial_snapshot` | string | empty | postmaster |
 
 `pgraft.name`
 :   This member's name. It must appear in `pgraft.initial_cluster` and be
@@ -125,6 +127,16 @@ These parameters are used by pgraft and, except for
     address, it runs once however long the setting stays on, and the
     server log warns for as long as it is on. See
     [Recovering from the Loss of a Majority](../operations/index.md#recovering-from-the-loss-of-a-majority).
+
+`pgraft.initial_snapshot`
+:   Absolute path of a file written by `pgraft.snapshot_export()`, from
+    which a new cluster starts. Set it on every member of the new cluster,
+    to copies of the same file, with an empty `pgraft.data_dir`,
+    `pgraft.initial_cluster_state = 'new'` and another
+    `pgraft.initial_cluster_token` than the old cluster had. It is refused
+    on a node that already has raft state. Remove it once the cluster runs;
+    until then it is ignored, with a warning at every start. See
+    [Starting a New Cluster from a Snapshot](../operations/index.md#starting-a-new-cluster-from-a-snapshot).
 
 ## Raft Timing and Snapshots
 
@@ -727,6 +739,11 @@ fails to start, with a message in the server log, if:
   files, is accessible to others;
 - `pgraft.force_new_cluster` is on and another member still answers at
   its peer address, or this node has no raft state to recover from;
+- `pgraft.initial_snapshot` is set and the node already has raft state or
+  a key/value store that did not come from that file, the file cannot be
+  read or is not valid, `pgraft.initial_cluster_token` is that of the
+  cluster the snapshot was taken in, `pgraft.initial_cluster_state` is
+  `existing`, or `pgraft.force_new_cluster` is on;
 - the address in `pgraft.listen_peer_urls` cannot be listened on, for
   example because another program uses the port.
 

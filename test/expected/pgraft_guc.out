@@ -7,7 +7,8 @@ SELECT name, context, vartype, min_val, max_val, quote_literal(boot_val) AS boot
  WHERE name IN ('pgraft.client_cert_auth', 'pgraft.data_dir',
                 'pgraft.election_timeout', 'pgraft.force_new_cluster',
                 'pgraft.heartbeat_interval', 'pgraft.initial_cluster',
-                'pgraft.initial_cluster_state', 'pgraft.max_log_entries',
+                'pgraft.initial_cluster_state', 'pgraft.initial_snapshot',
+                'pgraft.max_log_entries',
                 'pgraft.max_request_bytes', 'pgraft.name',
                 'pgraft.peer_client_cert_auth', 'pgraft.quota_backend_bytes',
                 'pgraft.snapshot_count')
@@ -21,13 +22,14 @@ SELECT name, context, vartype, min_val, max_val, quote_literal(boot_val) AS boot
  pgraft.heartbeat_interval    | sighup     | integer | 10      | 10000      | '100'
  pgraft.initial_cluster       | postmaster | string  |         |            | 'default=http://localhost:2380'
  pgraft.initial_cluster_state | postmaster | string  |         |            | 'new'
+ pgraft.initial_snapshot      | postmaster | string  |         |            | ''
  pgraft.max_log_entries       | sighup     | integer | 0       | 1000000    | '1000'
  pgraft.max_request_bytes     | sighup     | integer | 1024    | 67108864   | '1572864'
  pgraft.name                  | postmaster | string  |         |            | 'default'
  pgraft.peer_client_cert_auth | postmaster | bool    |         |            | 'off'
  pgraft.quota_backend_bytes   | sighup     | integer | 1048576 | 2147483647 | '2147483647'
  pgraft.snapshot_count        | sighup     | integer | 100     | 1000000    | '10000'
-(13 rows)
+(14 rows)
 
 -- A superuser cannot change these in a session either.
 SET pgraft.name = 'other';

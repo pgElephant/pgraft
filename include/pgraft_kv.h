@@ -953,4 +953,31 @@ bool		pgraft_kv_long_key_refused(const char *entry, size_t len);
 /* A key for a message, palloc'd and shortened if it is long. */
 const char *pgraft_kv_key_excerpt(const char *key);
 
+/*
+ * Images for pgraft_snapshot.c, which puts them into files.
+ *
+ * pgraft_kv_export_image() returns a malloc'd image of the store as it stands,
+ * or NULL if memory runs out.  Writers wait only while it is copied.
+ *
+ * pgraft_kv_describe_image() checks an image from end to end and says what is
+ * in it.  Returns false, after a WARNING that names "what", if it is not valid.
+ *
+ * pgraft_kv_set_image_cluster_id() gives a valid image another cluster ID.
+ */
+typedef struct pgraft_kv_image_info
+{
+	int64_t		cluster_id;
+	int64_t		applied_index;
+	int64_t		revision;
+	int64_t		compact_revision;	/* oldest revision that can be read */
+	int64_t		num_keys;
+	int64_t		num_leases;
+	int64_t		num_events;
+} pgraft_kv_image_info_t;
+
+char	   *pgraft_kv_export_image(size_t *len);
+bool		pgraft_kv_describe_image(const char *image, size_t len, const char *what,
+									 pgraft_kv_image_info_t *info);
+void		pgraft_kv_set_image_cluster_id(char *image, size_t len, int64_t cluster_id);
+
 #endif

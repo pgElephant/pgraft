@@ -34,6 +34,19 @@ This section lists what differs from 2.1.
   `pgraft.client_api_metrics` says who may request it: by default only clients
   that may make other requests, everyone with `public`, and nobody with `off`
   (#114).
+- Snapshot files of the key/value store.
+  `pgraft.snapshot_export(path)` writes the store of a running node, with
+  its revisions, leases and history, to a new file with a versioned header
+  and a SHA-256 checksum; writes wait only while the store is copied in
+  memory. `pgraft.snapshot_verify(path)` checks a file and shows its
+  revision and number of keys. Both need a grant and the privileges of
+  `pg_write_server_files` or `pg_read_server_files`. With
+  `pgraft.initial_snapshot` set on every member, a new cluster starts from
+  such a file, with an ID and a token of its own, so that members of the
+  old cluster cannot mix with it. The setting is refused on a node that has
+  raft state, and members that started from different files exchange no
+  raft messages. Leases are restored and get their full time to live
+  again (#116).
 - The JSON API of etcd v3 on the client port, for Patroni and other
   programs that use etcd's gRPC gateway: ranges, puts, deletes and
   transactions, leases, watches, the member list, the status and

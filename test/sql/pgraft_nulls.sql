@@ -31,6 +31,10 @@ SELECT pgraft.kv_put_if(NULL, 'v', 0) IS NULL AS kv_put_if_key,
        pgraft.kv_txn(NULL) IS NULL AS kv_txn,
        pgraft.kv_get_entry(NULL) IS NULL AS kv_get_entry;
 
+SELECT (pgraft.snapshot_export(NULL)).revision IS NULL AS snapshot_export,
+       (pgraft.snapshot_export('/x', NULL)).revision IS NULL AS snapshot_consistent,
+       (pgraft.snapshot_verify(NULL)).revision IS NULL AS snapshot_verify;
+
 SELECT pgraft.lease_grant(NULL) IS NULL AS lease_grant,
        pgraft.lease_grant(60, NULL) IS NULL AS lease_grant_id,
        pgraft.lease_keepalive(NULL) IS NULL AS lease_keepalive,

@@ -3809,6 +3809,47 @@ pgraft_kv_serialize_snapshot(int64_t log_index, size_t *len)
 	return image;
 }
 
+char *
+pgraft_kv_export_image(size_t *len)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	(void) pgraft_kv_attach();
+	return pgraft_kv_build_image(store, -1, len, NULL);
+}
+
+bool
+pgraft_kv_describe_image(const char *image, size_t len, const char *what,
+						 pgraft_kv_image_info_t *info)
+{
+	pgraft_kv_file_header hdr;
+
+	if (!pgraft_kv_parse_image(image, len, what, &hdr))
+		return false;
+
+	info->cluster_id = hdr.cluster_id;
+	info->applied_index = hdr.last_applied_index;
+	info->revision = hdr.revision;
+	info->compact_revision = (hdr.compact_revision > 0) ? hdr.compact_revision : hdr.revision + 1;
+	info->num_keys = hdr.num_entries;
+	info->num_leases = hdr.num_leases;
+	info->num_events = hdr.num_events;
+	return true;
+}
+
+void
+pgraft_kv_set_image_cluster_id(char *image, size_t len, int64_t cluster_id)
+{
+	int64		id = cluster_id;
+	pg_crc32c	crc;
+
+	memcpy(image + offsetof(pgraft_kv_file_header, cluster_id), &id, sizeof(id));
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, image, len - sizeof(crc));
+	FIN_CRC32C(crc);
+	memcpy(image + len - sizeof(crc), &crc, sizeof(crc));
+}
+
 /*
  * Replace the store with the image of a raft snapshot taken at log_index.
  *

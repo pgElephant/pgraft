@@ -369,9 +369,12 @@ tar -czf /backup/pgraft.tar.gz $PGRAFT_DATA_DIR
 
 # 3. Backup configuration
 cp $PGDATA/postgresql.conf /backup/
+
+# 4. Write the key/value store to a snapshot file
+psql -c "SELECT * FROM pgraft.snapshot_export('/backup/kv.snap', consistent => true)"
 ```
 
-**Restore:**
+**Restore a node** to its own earlier state:
 
 ```bash
 # 1. Stop PostgreSQL
@@ -391,6 +394,10 @@ cp /backup/postgresql.conf $PGDATA/
 # 5. Start PostgreSQL
 pg_ctl start -D $PGDATA
 ```
+
+**Restore the key/value store** by starting a new cluster from the snapshot
+file. See
+[Starting a New Cluster from a Snapshot](../operations/index.md#starting-a-new-cluster-from-a-snapshot).
 
 ## Cluster Expansion
 
@@ -461,7 +468,9 @@ pgraft.max_log_entries = 1000
 
 ### Manual Snapshot
 
-Currently automatic only. Future versions may support manual snapshots.
+The snapshots that compact the raft log are taken automatically only. To
+write the key/value store to a file, as a backup, use
+[`pgraft.snapshot_export()`](sql-functions.md#snapshot-files).
 
 ### Viewing Replication Progress
 
@@ -565,6 +574,9 @@ If all nodes crash:
 ```sql
 SELECT pgraft.get_leader();
 ```
+
+If the raft state of the nodes is lost, start a new cluster
+[from a snapshot file](../operations/index.md#starting-a-new-cluster-from-a-snapshot).
 
 ## Summary
 

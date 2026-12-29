@@ -111,6 +111,12 @@ typedef struct pgraft_go_config {
 	char   *peer_cert_file;
 	char   *peer_key_file;
 	int		peer_client_cert_auth;
+	char   *restore_file;
+	char   *restore_error;
+	char   *restore_digest;
+	char   *restore_image;
+	unsigned long restore_image_len;
+	unsigned long long restore_index;
 } pgraft_go_config;
 */
 import "C"
@@ -1757,6 +1763,24 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	connections = make(map[uint64]*ManagedConnection)
 	logInfo("DEBUG - Communication channels initialized")
 
+	// Whether a new cluster starts from a file; see restore.go.
+	wantsToJoin := config.initial_cluster_state == 0
+	restore := restoreRequest{
+		path:   C.GoString(config.restore_file),
+		failed: C.GoString(config.restore_error),
+		digest: C.GoString(config.restore_digest),
+		index:  uint64(config.restore_index),
+	}
+	restoring, err := checkRestore(dataDir, restore, wantsToJoin,
+		config.force_new_cluster != 0, recoverAppliedIndex())
+	if err != nil {
+		logError("cannot start raft: %v", err)
+		return -1
+	}
+	if restoring {
+		restore.image = C.GoBytes(unsafe.Pointer(config.restore_image), C.int(config.restore_image_len))
+	}
+
 	// Work out the member IDs, and refuse raft state that belongs to another
 	// member or cluster before anything is created in the data directory.
 	clusterMembers, thisNodeRaftID, identity, err := resolveIdentity(dataDir, clusterID, nodeName, clusterMembers)
@@ -1812,6 +1836,22 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 	}
 	raftStorage = persistentStorage
 	logInfo("Persistent storage initialized at %s with Raft ID %d", dataDir, thisNodeRaftID)
+
+	if err := startOrigin(raftStorage, clusterMembers, restore, restoring, wantsToJoin); err != nil {
+		logError("cannot start raft: %v", err)
+		return -1
+	}
+	if restoring {
+		// The snapshot names the members but not their addresses.
+		_, conf, err := raftStorage.InitialState()
+		if err == nil {
+			err = saveMembers(conf)
+		}
+		if err != nil {
+			logError("cannot save the member addresses: %v", err)
+			return -1
+		}
+	}
 
 	// Check if this is a restart by looking at persistent state
 	hardState, confState, err := raftStorage.InitialState()
@@ -6233,6 +6273,10 @@ func handleConnectionMessages(nodeID uint64, conn net.Conn) {
 			return
 		}
 
+		if !peerOrigins.receive(nodeID, conn, msg) {
+			continue
+		}
+
 		// Not raft's: what the members tell each other for their clients.
 		if msg.Type == peerClientMessage {
 			if !snapshots.take(msg.Context) {
@@ -7024,6 +7068,10 @@ func sendMessage(msg raftpb.Message) error {
 // sendOnConnection writes a message to a peer's connection, and drops the
 // connection if that fails.
 func sendOnConnection(managedConn *ManagedConnection, msg raftpb.Message) error {
+	if !isMemberDescription(msg) && !peerOrigins.admits(msg.To, managedConn.Conn) {
+		return fmt.Errorf("node %d has not shown that it belongs to this cluster", msg.To)
+	}
+
 	data, err := msg.Marshal()
 	if err != nil {
 		logError("Failed to marshal Raft message for node %d: %v", msg.To, err)

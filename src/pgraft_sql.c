@@ -39,6 +39,7 @@
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_state.h"
 #include "../include/pgraft_guc.h"
+#include "../include/pgraft_snapshot.h"
 #include "../include/pgraft_json.h"
 
 /* Function info macros for core functions */
@@ -219,7 +220,9 @@ pgraft_init_from_gucs(void)
 		}
 	}
 	
+	pgraft_restore_prepare(&config);
 	result = pgraft_go_init_with_config(&config);
+	free(config.restore_image);
 	if (result != 0)
 	{
 		elog(ERROR, "pgraft: failed to initialize raft node");

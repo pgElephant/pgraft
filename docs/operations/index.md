@@ -234,6 +234,7 @@ log_line_prefix = '%t [%p]: [%l-1] user=%u,db=%d,app=%a,client=%h '
 1. **PostgreSQL data directory** - All database data
 2. **pgraft data directory** (`pgraft.data_dir`) - Raft state and logs; restore it only to the node it came from (see [Behaviour and Limits](limits.md#raft-state-and-pgraftdata_dir))
 3. **Configuration files** - postgresql.conf
+4. **A snapshot of the key/value store** - a file from which a new cluster can be started, on any nodes
 
 ### Backup Strategy
 
@@ -246,7 +247,20 @@ tar -czf /backup/pgraft-$(date +%Y%m%d).tar.gz $PGRAFT_DATA_DIR
 
 # Configuration
 cp $PGDATA/postgresql.conf /backup/
+
+# Key/value store, from one running node
+psql -c "SELECT * FROM pgraft.snapshot_export('/backup/kv-$(date +%Y%m%d).snap', consistent => true)"
 ```
+
+The copy of `pgraft.data_dir` belongs to one node of one cluster. The
+snapshot file belongs to none: use it to undo a mistake in the store, to
+start again after every node was lost, or to copy the store to another
+cluster. `pgraft.snapshot_verify()` checks a file and shows its revision and
+number of keys. See
+[Snapshot Files](../user-guide/sql-functions.md#snapshot-files) for both
+functions and who may call them. The file holds every key and value,
+unencrypted, and a salted hash of `pgraft.initial_cluster_token`; keep it as
+private as the store.
 
 ### Recovery Procedure
 
@@ -256,6 +270,73 @@ cp $PGDATA/postgresql.conf /backup/
 4. Restore configuration
 5. Start PostgreSQL
 6. Verify cluster rejoins
+
+### Starting a New Cluster from a Snapshot
+
+The new cluster has the keys, revisions, leases and history of the
+snapshot, and nothing else of the old one: another cluster ID, a raft log
+that begins at the snapshot, and the members its own
+`pgraft.initial_cluster` lists. There can be more or fewer of them than
+before.
+
+1. Check the file and note its checksum:
+
+    ```sql
+    SELECT revision, keys, checksum FROM pgraft.snapshot_verify('/backup/kv.snap');
+    ```
+
+2. If the new cluster replaces the old one, stop the old members, and the
+   clients that use them.
+3. Copy the file to every node of the new cluster, readable by the operating
+   system user that runs PostgreSQL. Compare the checksums.
+4. On every node, stop PostgreSQL, move the contents of `pgraft.data_dir`
+   away so that it is empty, and set:
+
+    ```ini
+    pgraft.initial_snapshot = '/backup/kv.snap'
+    pgraft.initial_cluster = 'node1=http://10.0.0.1:7001,...'  # the same on every node
+    pgraft.initial_cluster_state = 'new'
+    pgraft.initial_cluster_token = 'A-NEW-RANDOM-TOKEN'        # the same on every node
+    ```
+
+5. Start PostgreSQL on every node. A leader is elected once a majority runs.
+6. Check that every node returns the same `pgraft.get_cluster_id()` and
+   `pgraft.kv_revision()`, and look for errors in the server logs.
+7. Remove `pgraft.initial_snapshot` from the configuration. It can wait for
+   the next restart: a node that has started from the file ignores the
+   setting, with a warning, also if the file is gone.
+
+**The old cluster.** The token of the old cluster is refused, so that a
+member of it that still runs, or comes back, fails authentication and cannot
+mix with the new cluster.
+
+**Refusals.** A node with raft state or a key/value store in
+`pgraft.data_dir` is not restored: raft does not start on it, the server log
+says why, and its state is left as it is. The same holds for a file that is
+damaged or was written by a machine with another byte order.
+
+**Every member needs the same file.** Each one starts from its own copy, and
+tells the others which file and which `pgraft.initial_cluster` it started
+with. Members that differ in either exchange no raft messages, and both log
+an error that names the other. The same goes for a member that was started
+without the file. If a majority agrees, it forms the cluster and the others
+stay out of it; if no majority agrees there is no leader. Empty
+`pgraft.data_dir` on the nodes that are wrong and start them again with the
+right file and list. The path of the file may differ between nodes. A node
+added to the cluster later with `pgraft.initial_cluster_state = 'existing'`
+needs no file.
+
+**Leases.** Leases are restored with their keys, whatever time has passed
+since the snapshot. The new leader gives each its full time to live again. A
+lease that no client keeps alive expires after that, and its keys are
+deleted. A lock held under a lease when the snapshot was taken is therefore
+held again for that long.
+
+**Revisions and clients.** Revisions go on from that of the snapshot. If the
+old cluster made writes after it, the new cluster uses their revisions again
+for other writes. A client of the old cluster must therefore forget what it
+knows, read the store anew and start its watches from the revision it then
+finds. The raft term starts over too.
 
 ## Recovering from the Loss of a Majority
 

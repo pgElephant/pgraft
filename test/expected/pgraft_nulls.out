@@ -50,6 +50,14 @@ SELECT pgraft.kv_put_if(NULL, 'v', 0) IS NULL AS kv_put_if_key,
  t             | t                  | t            | t      | t
 (1 row)
 
+SELECT (pgraft.snapshot_export(NULL)).revision IS NULL AS snapshot_export,
+       (pgraft.snapshot_export('/x', NULL)).revision IS NULL AS snapshot_consistent,
+       (pgraft.snapshot_verify(NULL)).revision IS NULL AS snapshot_verify;
+ snapshot_export | snapshot_consistent | snapshot_verify 
+-----------------+---------------------+-----------------
+ t               | t                   | t
+(1 row)
+
 SELECT pgraft.lease_grant(NULL) IS NULL AS lease_grant,
        pgraft.lease_grant(60, NULL) IS NULL AS lease_grant_id,
        pgraft.lease_keepalive(NULL) IS NULL AS lease_keepalive,

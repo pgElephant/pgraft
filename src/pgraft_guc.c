@@ -29,6 +29,7 @@ char	   *pgraft_guc_initial_cluster = NULL;
 char	   *pgraft_guc_initial_cluster_state = NULL;
 char	   *pgraft_guc_initial_cluster_token = NULL;
 bool		pgraft_guc_force_new_cluster = false;
+char	   *pgraft_guc_initial_snapshot = NULL;
 char	   *pgraft_guc_advertise_client_urls = NULL;
 char	   *pgraft_guc_listen_client_urls = NULL;
 char	   *pgraft_guc_listen_peer_urls = NULL;
@@ -223,6 +224,17 @@ pgraft_register_guc_variables(void)
 							 NULL,
 							 NULL,
 							 NULL);
+
+	DefineCustomStringVariable("pgraft.initial_snapshot",
+							   "File written by pgraft.snapshot_export() from which a new cluster starts",
+							   "Set it on every member of the new cluster, to copies of the same file, and remove it once the cluster runs. Refused on a node that has raft state.",
+							   &pgraft_guc_initial_snapshot,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
 
 	DefineCustomStringVariable("pgraft.initial_cluster_token",
 							   "Initial cluster token (same as etcd initial-cluster-token)",

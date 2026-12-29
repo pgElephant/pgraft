@@ -98,6 +98,12 @@ Changing the cluster or the store, for superusers and roles with a grant:
 - `pgraft.lease_revoke(bigint)`
 - `pgraft.stats_reset()`
 
+Writing and checking snapshot files, for superusers and roles with a grant
+that also have the privileges of the predefined role named here:
+
+- `pgraft.snapshot_export(text, boolean)`: `pg_write_server_files`
+- `pgraft.snapshot_verify(text)`: `pg_read_server_files`
+
 A role that reads the whole store and changes nothing needs:
 
 ```sql
@@ -1333,6 +1339,82 @@ SELECT * FROM pgraft.lease_list();
 
 ---
 
+## Snapshot Files
+
+A snapshot file holds the whole key/value store of a node at one revision:
+the keys with their revisions, the leases and the history. It is a backup
+of the store, from which a new cluster can be started; see
+[Starting a New Cluster from a Snapshot](../operations/index.md#starting-a-new-cluster-from-a-snapshot).
+
+### `pgraft.snapshot_export(path, consistent)`
+Write the store of this node to a new file on the server.
+
+```sql
+SELECT * FROM pgraft.snapshot_export('/backup/kv-20250101.snap', consistent => true);
+```
+
+**Parameters:**
+
+- `path` (text): Absolute path of the file. Its directory must exist
+- `consistent` (boolean, default `false`): wait until this node has every
+  write confirmed before the call, as described under
+  [Consistent Reads](#consistent-reads). Without it the snapshot has what
+  this node has applied, which on a follower can be behind
+
+| Column   | Type   | Description |
+|----------|--------|-------------|
+| revision | bigint | Revision of the store in the file |
+| keys     | bigint | Number of keys |
+| leases   | bigint | Number of leases |
+| bytes    | bigint | Size of the file |
+| checksum | text   | SHA-256 checksum, in hexadecimal digits |
+
+**Notes:**
+
+- Runs on any node, the leader or not
+- Writes to the store wait only while it is copied in memory, not while the
+  file is written
+- The file is written under a temporary name in the same directory, flushed
+  to disk and then renamed. An existing file is never replaced: the function
+  fails instead. A crash can leave a file whose name has `.tmp.` in it
+  behind, or an empty one with the final name; `pgraft.snapshot_verify()`
+  refuses both
+- The file is readable by the operating system user of the server only. It
+  is not encrypted, and holds every key and value
+- The store with its history can have at most 1 GB less 64 kB.
+  `pgraft.kv_compact()` drops history
+- Fails on a node that does not know the ID of its cluster yet
+
+### `pgraft.snapshot_verify(path)`
+Read a snapshot file from end to end, check it, and show what is in it.
+
+```sql
+SELECT revision, keys, created_at
+FROM pgraft.snapshot_verify('/backup/kv-20250101.snap');
+```
+
+| Column          | Type        | Description |
+|-----------------|-------------|-------------|
+| format_version  | integer     | Version of the file format |
+| created_at      | timestamptz | When the snapshot was taken, by the clock of that server |
+| cluster_id      | bigint      | ID of the cluster it was taken in |
+| applied_index   | bigint      | Raft index of the last entry in it |
+| revision        | bigint      | Revision of the store |
+| oldest_revision | bigint      | Oldest revision whose changes are in it; one more than `revision` if none are |
+| keys            | bigint      | Number of keys |
+| leases          | bigint      | Number of leases |
+| events          | bigint      | Number of changes in the history |
+| bytes           | bigint      | Size of the file |
+| checksum        | text        | SHA-256 checksum, the same that the export returned |
+
+**Notes:**
+
+- Raises an error if the file is incomplete, was changed, or has a format
+  version this release does not know
+- The checksum finds damage. It does not show who wrote the file
+
+---
+
 ## Consistent Reads
 
 A read of the key/value store returns what the node it runs on has
@@ -1716,6 +1798,7 @@ SELECT pgraft.get_applied_index();
 | Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
 | Key-Value Store      | `pgraft.kv_*` functions                                                |
 | Leases               | `pgraft.lease_*` functions                                             |
+| Snapshot Files       | `pgraft.snapshot_export`, `pgraft.snapshot_verify`                     |
 | Diagnostics          | `pgraft.get_command_status`, `pgraft.get_queue_status`, `pgraft.get_stats` |
 
 ---
