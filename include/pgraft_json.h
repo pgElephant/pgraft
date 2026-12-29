@@ -7,6 +7,7 @@
 #define PGRAFT_JSON_H
 
 #include "postgres.h"
+#include "pgraft_auth.h"
 #include "pgraft_kv.h"
 
 /* Forward declarations */
@@ -48,6 +49,9 @@ typedef struct pgraft_lease_entry
 
 char *pgraft_json_create_lease_entry(bool grant, int64_t lease_id, int64_t ttl,
 									 const char *client_id, size_t *json_len);
+char *pgraft_json_create_auth_entry(const pgraft_auth_entry_t *entry,
+									const char *client_id, size_t *json_len);
+bool pgraft_json_parse_auth_entry(const char *json_data, pgraft_auth_entry_t *entry);
 int pgraft_json_parse_lease_entry(const char *json_data, const char *type,
 								  pgraft_lease_entry_t *entry);
 

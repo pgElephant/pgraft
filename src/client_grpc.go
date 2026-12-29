@@ -9,8 +9,9 @@ package main
 // other requests stay with the JSON API.
 //
 // A call is authenticated when its header arrives, before its message is
-// read.  The limit on connections says little here, as one connection carries
-// many calls, so the calls in progress have the same limit once more.
+// read, unless a password has to be hashed for that, which its handler does.
+// The limit on connections says little here, as one connection carries many
+// calls, so the calls in progress have the same limit once more.
 // client_grpc_etcd.go has the calls themselves.
 
 import (
@@ -104,8 +105,9 @@ type grpcConn struct {
 	once    sync.Once
 	done    chan struct{} // closed with the connection
 
+	known atomic.Bool // a client has authenticated
+
 	// Only the goroutine that reads uses these.
-	known bool      // a client has authenticated
 	read  int       // bytes before that
 	setup time.Time // when the beginning of HTTP/2 has to be over, or zero
 }
@@ -122,16 +124,19 @@ func (c *grpcConn) Read(p []byte) (n int, err error) {
 		n = copy(p, c.ahead)
 		c.ahead = c.ahead[n:]
 	} else {
-		if !c.known {
+		if !c.known.Load() {
 			deadline := time.Now().Add(strangerIdleTimeout)
 			if !c.setup.IsZero() && c.setup.Before(deadline) {
 				deadline = c.setup
 			}
 			c.Conn.SetReadDeadline(deadline)
+			if c.known.Load() {
+				c.Conn.SetReadDeadline(time.Time{}) // authenticated just now
+			}
 		}
 		n, err = c.Conn.Read(p)
 	}
-	if !c.known {
+	if !c.known.Load() {
 		if c.read += n; c.read > strangerMaxBytes {
 			return 0, errors.New("too much was sent without authentication")
 		}
@@ -139,10 +144,9 @@ func (c *grpcConn) Read(p []byte) (n int, err error) {
 	return n, err
 }
 
-// authenticated is called by the goroutine that reads, for each call.
+// authenticated is called for each call of a client that has authenticated.
 func (c *grpcConn) authenticated() {
-	if !c.known {
-		c.known = true
+	if c.known.CompareAndSwap(false, true) {
 		c.Conn.SetReadDeadline(time.Time{})
 	}
 }
@@ -307,8 +311,13 @@ func (grpcHandshake) OverrideServerName(string) error           { return nil }
 
 // grpcCall is a call in progress.
 type grpcCall struct {
-	user        string
-	refused     error // the answer, if the client may not make this call
+	login   clientLogin
+	refused error // the answer, if the client may not make this call
+	place   *callPlace
+
+	// admit authenticates the client if that has been left to the handler.
+	admit func(context.Context) (clientLogin, error)
+
 	needsLeader bool
 
 	// timer ends the call at once, without a proper answer.  It runs while
@@ -321,6 +330,13 @@ type grpcCall struct {
 }
 
 type grpcCallKey struct{}
+
+// noTime is a context that has ended: what would take time is not done.
+var noTime = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
 
 // beginCall sees the header of every call before anything else of it is read.
 // It runs on the goroutine that reads the connection, and must not wait.
@@ -354,17 +370,30 @@ func (s *clientServer) beginCall(ctx context.Context, info *tap.Info) (_ context
 	}
 	method := grpcMethods[info.FullMethodName]
 	call := &grpcCall{needsLeader: first("hasleader") == "true"}
-	call.user, call.refused = s.admit(&http.Request{Header: header, TLS: conn.tls,
-		RemoteAddr: conn.RemoteAddr().String()}, conn.limited, method.public, !method.anytime)
-	if call.refused != errBadToken && !method.public {
-		conn.authenticated()
+	shown := credentialsOf(&http.Request{Header: header, TLS: conn.tls})
+	admit := func(ctx context.Context) (clientLogin, error) {
+		login, err := s.admit(ctx, shown, conn.RemoteAddr().String(), conn.limited, method.public, !method.anytime)
+		if !method.public && (err == nil || err == errNotCaughtUp) {
+			conn.authenticated()
+		}
+		return login, err
 	}
+	stranger := method.public
 	if first("origin") != "" {
-		call.refused = errWebPage
+		call.refused, stranger = errWebPage, true
+	} else {
+		call.login, call.refused = admit(noTime)
+		switch call.refused {
+		case nil, errNotCaughtUp:
+		case errBadToken:
+			stranger = true
+		default:
+			// The password has to be hashed.
+			call.admit, call.refused, stranger = admit, nil, true
+		}
 	}
 
-	release, ok := s.takeCall(method.public || call.refused == errBadToken)
-	if !ok {
+	if call.place = s.takeCall(stranger); call.place == nil {
 		s.noise.log("refused a gRPC request from %s: there are too many already "+
 			"(pgraft.client_api_max_connections)", conn.RemoteAddr())
 		return nil, s.grpcError(errTooManyRequests)
@@ -373,30 +402,43 @@ func (s *clientServer) beginCall(ctx context.Context, info *tap.Info) (_ context
 	call.timer = time.AfterFunc(s.cfg.requestTimeout, call.end)
 	context.AfterFunc(ctx, func() {
 		call.timer.Stop()
-		release()
+		call.place.release()
 	})
 	return context.WithValue(ctx, grpcCallKey{}, call), nil
 }
 
-// takeCall counts a call, unless there are as many as there may be.  Those of
-// strangers, who have not authenticated, get a quarter of the places.
-func (s *clientServer) takeCall(stranger bool) (release func(), ok bool) {
-	g, most := &s.grpc, int64(s.cfg.maxConnections)
-	release = func() {
-		g.calls.Add(-1)
-		if stranger {
-			g.strangers.Add(-1)
-		}
-	}
-	all, strangers := g.calls.Add(1), int64(0)
+// callPlace is the place of a call among those in progress.
+type callPlace struct {
+	g        *grpcSide
+	stranger atomic.Bool // the client has not authenticated
+}
+
+// takeCall counts a call, or returns nil if there are as many as there may be.
+// Those of strangers get a quarter of the places.
+func (s *clientServer) takeCall(stranger bool) *callPlace {
+	p, most := &callPlace{g: &s.grpc}, int64(s.cfg.maxConnections)
+	p.stranger.Store(stranger)
+	all, strangers := p.g.calls.Add(1), int64(0)
 	if stranger {
-		strangers = g.strangers.Add(1)
+		strangers = p.g.strangers.Add(1)
 	}
 	if all > most || strangers > max(most/4, 1) {
-		release()
-		return nil, false
+		p.release()
+		return nil
 	}
-	return release, true
+	return p
+}
+
+// authenticated makes the place that of a client that is no stranger.
+func (p *callPlace) authenticated() {
+	if p.stranger.CompareAndSwap(true, false) {
+		p.g.strangers.Add(-1)
+	}
+}
+
+func (p *callPlace) release() {
+	p.authenticated()
+	p.g.calls.Add(-1)
 }
 
 // handleCall runs the handler of a call with a context that also ends when
@@ -420,6 +462,16 @@ func (s *clientServer) handleCall(ctx context.Context, method string, stream boo
 		s.requests.count(method, result, time.Since(started), stream)
 	}()
 	call := ctx.Value(grpcCallKey{}).(*grpcCall)
+	if call.admit != nil {
+		call.timer.Stop()
+		inTime, cancel := context.WithTimeout(ctx, s.cfg.requestTimeout)
+		call.login, call.refused = call.admit(inTime)
+		cancel()
+		call.timer.Reset(s.cfg.requestTimeout)
+		if call.refused == nil {
+			call.place.authenticated()
+		}
+	}
 	if call.refused != nil {
 		return call.refused
 	}
@@ -427,7 +479,7 @@ func (s *clientServer) handleCall(ctx context.Context, method string, stream boo
 		return errNoLeader
 	}
 
-	ctx, call.fail = context.WithCancelCause(ctx)
+	ctx, call.fail = context.WithCancelCause(withLogin(ctx, call.login))
 	defer call.fail(nil)
 	unlink := context.AfterFunc(s.ctx, func() { call.fail(errServerStopped) })
 	defer unlink()

@@ -14,6 +14,7 @@
 
 #include "postgres.h"
 #include "../include/pgraft_apply.h"
+#include "../include/pgraft_auth.h"
 #include "../include/pgraft_client.h"
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_json.h"
@@ -442,6 +443,30 @@ pgraft_apply_post_txn_result(const char *client_id,
 }
 
 /*
+ * Whether a transaction may put keys on the leases it names, in whichever
+ * branch.  user is NULL for a client that is not limited by its roles; what
+ * others may do depends on their prefix, and is checked with the put.
+ */
+static bool
+pgraft_apply_may_use_leases(const char *user, const pgraft_kv_txn_t *txn)
+{
+	int			i;
+
+	if (user == NULL)
+		return true;
+	for (i = 0; i < txn->nsuccess + txn->nfailure; i++)
+	{
+		const pgraft_kv_txn_op_t *op = (i < txn->nsuccess) ?
+			&txn->success[i] : &txn->failure[i - txn->nsuccess];
+
+		if (op->type == PGRAFT_KV_TXN ? !pgraft_apply_may_use_leases(user, op->txn) :
+			(op->lease_id != 0 && !pgraft_auth_may_use_lease(user, op->lease_id)))
+			return false;
+	}
+	return true;
+}
+
+/*
  * Apply an entry that grants, revokes or expires leases, and tell the Go
  * layer, which keeps the time of every lease in case this node leads.
  *
@@ -483,6 +508,13 @@ pgraft_apply_lease_entry(uint64 raft_index, uint64 raft_term,
 	}
 	else if (strcmp(type, "lease_revoke") == 0)
 	{
+		if (!pgraft_auth_may_use_lease(pgraft_json_get_string_field(json_data, "auth_user"),
+									   entry.lease_id))
+		{
+			*reject_reason = "the lease has keys the client may not delete";
+			return PGRAFT_KV_DENIED;
+		}
+
 		/*
 		 * A client that is limited to a prefix must not delete other keys in
 		 * this way.  Only here is it certain which keys the lease has.
@@ -582,6 +614,7 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 	int op_type = -1;
 	int kv_result = PGRAFT_KV_OK;
 	int result = PGRAFT_APPLY_OK;
+	int auth_status = 0;
 	bool awaited = false;
 	pgraft_kv_txn_result_t txn_result;
 	const pgraft_kv_txn_result_t *outcome = NULL;
@@ -623,6 +656,26 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 		}
 	}
 
+	/*
+	 * What a client may do was checked before the entry was proposed.  If the
+	 * users or roles have changed since, that has to be done again.
+	 */
+	if (pgraft_auth_outdated(client_id, json_data))
+	{
+		kv_result = PGRAFT_KV_AUTH_REFUSED;
+		auth_status = PGRAFT_AUTH_CHANGED;
+		reject_reason = pgraft_auth_message(auth_status);
+		goto finish;
+	}
+
+	/* A change of the client users and roles */
+	if (type != NULL && strcmp(type, "auth") == 0)
+	{
+		kv_result = pgraft_auth_apply(json_data, (int64) raft_index,
+									  &auth_status, &reject_reason);
+		goto finish;
+	}
+
 	/* A conditional write or a transaction has its own form and its own result. */
 	if (type != NULL && strcmp(type, "kv_txn") == 0)
 	{
@@ -634,6 +687,10 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 			reject_reason = errmsg ? errmsg : "malformed transaction";
 			result = PGRAFT_APPLY_REJECTED;
 		}
+		else if (pgraft_kv_auth_revision() > 0 &&
+				 !pgraft_apply_may_use_leases(pgraft_json_get_string_field(json_data, "auth_user"),
+											  &txn))
+			kv_result = PGRAFT_KV_DENIED;
 		else
 		{
 			/* What it read is copied only where somebody waits for it. */
@@ -770,7 +827,8 @@ finish:
 			elog(DEBUG1, "pgraft: applied KV entry " UINT64_FORMAT, raft_index);
 		else if (kv_result == PGRAFT_KV_NO_LEASE ||
 				 kv_result == PGRAFT_KV_LEASE_EXISTS ||
-				 kv_result == PGRAFT_KV_DENIED)
+				 kv_result == PGRAFT_KV_DENIED ||
+				 kv_result == PGRAFT_KV_AUTH_REFUSED)
 		{
 			/*
 			 * An answer to the client rather than a bad entry: a lease may
@@ -829,6 +887,8 @@ done:
 			status = PGRAFT_CLIENT_LEASE_EXISTS;
 		else if (kv_result == PGRAFT_KV_DENIED)
 			status = PGRAFT_CLIENT_DENIED;
+		else if (kv_result == PGRAFT_KV_AUTH_REFUSED)
+			status = PGRAFT_CLIENT_AUTH + auth_status;
 		pgraft_client_post_outcome(client_id, status, reject_reason, outcome);
 	}
 

@@ -1410,6 +1410,114 @@ pgraft_json_create_lease_entry(bool grant, int64_t lease_id, int64_t ttl,
 	return result;
 }
 
+/* Add bytes as hexadecimal digits. */
+static void
+json_add_hex(json_object *obj, const char *field, const char *data, size_t len)
+{
+	static const char digits[] = "0123456789abcdef";
+	char	   *hex = palloc(len * 2 + 1);
+	size_t		i;
+
+	for (i = 0; i < len; i++)
+	{
+		hex[i * 2] = digits[(unsigned char) data[i] >> 4];
+		hex[i * 2 + 1] = digits[(unsigned char) data[i] & 0x0f];
+	}
+	hex[len * 2] = '\0';
+	json_object_object_add(obj, field, json_object_new_string(hex));
+	pfree(hex);
+}
+
+/* Read such a member.  Returns false if it is there but not valid. */
+static bool
+json_hex_member(json_object *obj, const char *field, char **data, size_t *len)
+{
+	static const char digits[] = "0123456789abcdef";
+	json_object *val;
+	const char *hex;
+	size_t		n;
+	size_t		i;
+
+	*data = NULL;
+	*len = 0;
+	if (!json_object_object_get_ex(obj, field, &val))
+		return true;
+	if (!json_object_is_type(val, json_type_string))
+		return false;
+	hex = json_object_get_string(val);
+	n = strlen(hex);
+	if (n % 2 != 0 || strspn(hex, digits) != n)
+		return false;
+
+	*len = n / 2;
+	*data = palloc0(*len + 1);
+	for (i = 0; i < n; i++)
+		(*data)[i / 2] = (char) (((unsigned char) (*data)[i / 2] << 4) |
+								 (strchr(digits, hex[i]) - digits));
+	return true;
+}
+
+/*
+ * Build the raft entry of a change to the client users and roles.  Both this
+ * and the Go layer (src/client_auth.go) make them.
+ */
+char *
+pgraft_json_create_auth_entry(const pgraft_auth_entry_t *entry,
+							  const char *client_id, size_t *json_len)
+{
+	json_object *root = json_object_new_object();
+
+	if (!root)
+		return NULL;
+
+	json_object_object_add(root, "type", json_object_new_string("auth"));
+	json_object_object_add(root, "op", json_object_new_string(entry->op));
+	if (entry->user != NULL)
+		json_object_object_add(root, "user", json_object_new_string(entry->user));
+	if (entry->role != NULL)
+		json_object_object_add(root, "role", json_object_new_string(entry->role));
+	if (entry->verifier != NULL)
+		json_object_object_add(root, "verifier", json_object_new_string(entry->verifier));
+	if (entry->perm >= 0)
+		json_object_object_add(root, "perm", json_object_new_int64(entry->perm));
+	if (entry->key != NULL)
+	{
+		json_add_hex(root, "key", entry->key, entry->key_len);
+		json_add_hex(root, "end", entry->end, entry->end_len);
+	}
+	json_object_object_add(root, "client_id",
+						   json_object_new_string(client_id ? client_id : ""));
+
+	return kv_txn_json_to_string(root, json_len);
+}
+
+/* Parse it.  Returns false if it is not well-formed; members may be missing. */
+bool
+pgraft_json_parse_auth_entry(const char *json_data, pgraft_auth_entry_t *entry)
+{
+	json_object *root = json_tokener_parse(json_data);
+	json_object *val;
+	bool		ok;
+
+	memset(entry, 0, sizeof(*entry));
+	entry->perm = -1;
+	if (root == NULL)
+		return false;
+
+	entry->op = kv_txn_string_member(root, "op");
+	entry->user = kv_txn_string_member(root, "user");
+	entry->role = kv_txn_string_member(root, "role");
+	entry->verifier = kv_txn_string_member(root, "verifier");
+	if (json_object_object_get_ex(root, "perm", &val))
+		entry->perm = json_object_get_int(val);
+	ok = entry->op != NULL &&
+		json_hex_member(root, "key", &entry->key, &entry->key_len) &&
+		json_hex_member(root, "end", &entry->end, &entry->end_len);
+
+	json_object_put(root);
+	return ok;
+}
+
 /* Get a whole-number member.  Returns false if it is missing or not one. */
 static bool
 json_int64_member(json_object *obj, const char *field, int64_t *result)

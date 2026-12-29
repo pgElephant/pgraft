@@ -39,6 +39,7 @@ var (
 	password  = flag.String("password", "", "password")
 	caFile    = flag.String("cacert", "", "file with the authority of the servers' certificates, for https")
 	control   = flag.Bool("control", false, "changes of leader can be asked for")
+	manage    = flag.Bool("auth", false, "users and roles may be enabled for a moment")
 
 	run = time.Now().UnixNano() // sets the keys apart from those of other runs
 )
@@ -64,7 +65,14 @@ func config(t *testing.T) clientv3.Config {
 
 func connect(t *testing.T) *clientv3.Client {
 	t.Helper()
-	c, err := clientv3.New(config(t))
+	return connectAs(t, *user, *password)
+}
+
+func connectAs(t *testing.T, name, password string) *clientv3.Client {
+	t.Helper()
+	cfg := config(t)
+	cfg.Username, cfg.Password = name, password
+	c, err := clientv3.New(cfg)
 	if err != nil {
 		t.Fatalf("cannot connect: %v", err)
 	}
@@ -425,6 +433,102 @@ func TestLeases(t *testing.T) {
 	}
 	_, err := c.KeepAliveOnce(soon(t), granted.ID)
 	wantError(t, "keepalive of an expired lease", err, rpctypes.ErrLeaseNotFound)
+}
+
+func TestUsersAndRoles(t *testing.T) {
+	if !*manage {
+		t.Skip("it has to be asked for with -auth")
+	}
+	c, p := connect(t), prefix(t)
+	mustUsers := must[*clientv3.AuthUserListResponse](t)
+	if r := mustUsers(c.UserList(soon(t))); len(r.Users) > 0 {
+		t.Fatalf("there are users already: %v", r.Users)
+	}
+	check := func(what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	_, err := c.AuthEnable(soon(t))
+	wantError(t, "enable without root", err, rpctypes.ErrRootUserNotExist)
+	// The client that manages them must go on working once they are enabled,
+	// so root gets no part in this but to be there.
+	_, err = c.UserAddWithOptions(soon(t), "root", "", &clientv3.UserAddOptions{NoPassword: true})
+	check("add root", err)
+	_, err = c.UserGrantRole(soon(t), "root", "root")
+	check("grant root", err)
+	t.Cleanup(func() {
+		_, err := c.AuthDisable(soon(t))
+		check("disable", err)
+		for _, name := range []string{"root", "reader"} {
+			c.UserDelete(soon(t), name)
+		}
+		c.RoleDelete(soon(t), "reader")
+	})
+
+	_, err = c.RoleAdd(soon(t), "reader")
+	check("add a role", err)
+	_, err = c.RoleAdd(soon(t), "reader")
+	wantError(t, "add it again", err, rpctypes.ErrRoleAlreadyExist)
+	_, err = c.RoleGrantPermission(soon(t), "reader", p, clientv3.GetPrefixRangeEnd(p), clientv3.PermissionType(clientv3.PermRead))
+	check("grant a permission", err)
+	_, err = c.UserAdd(soon(t), "reader", "reader-secret")
+	check("add a user", err)
+	_, err = c.UserAdd(soon(t), "reader", "reader-secret")
+	wantError(t, "add it again", err, rpctypes.ErrUserAlreadyExist)
+	_, err = c.UserGrantRole(soon(t), "nobody", "reader")
+	wantError(t, "grant to a user that is not there", err, rpctypes.ErrUserNotFound)
+	_, err = c.UserGrantRole(soon(t), "reader", "reader")
+	check("grant the role", err)
+	if r := mustUsers(c.UserList(soon(t))); strings.Join(r.Users, " ") != "reader root" {
+		t.Errorf("users: %v", r.Users)
+	}
+	role := must[*clientv3.AuthRoleGetResponse](t)(c.RoleGet(soon(t), "reader"))
+	if len(role.Perm) != 1 || string(role.Perm[0].Key) != p || role.Perm[0].PermType != clientv3.PermRead {
+		t.Errorf("permissions: %v", role.Perm)
+	}
+	_, err = c.AuthEnable(soon(t))
+	check("enable", err)
+	put(t, c, p+"a", "1")
+
+	// The members learn of it one after the other.
+	var reader *clientv3.Client
+	eventually(t, "the user can log in on every member", func() bool {
+		for _, endpoint := range strings.Split(*endpoints, ",") {
+			cfg := config(t)
+			cfg.Endpoints, cfg.Username, cfg.Password = []string{endpoint}, "reader", "reader-secret"
+			one, err := clientv3.New(cfg)
+			if err != nil {
+				return false
+			}
+			one.Close()
+		}
+		return true
+	})
+	reader = connectAs(t, "reader", "reader-secret")
+	wantPairs(t, "a permitted read", get(t, reader, p, clientv3.WithPrefix()), p, "a=1")
+	_, err = reader.Get(soon(t), "elsewhere")
+	wantError(t, "a read elsewhere", err, rpctypes.ErrPermissionDenied)
+	_, err = reader.Put(soon(t), p+"a", "2")
+	wantError(t, "a write", err, rpctypes.ErrPermissionDenied)
+	_, err = reader.UserList(soon(t))
+	wantError(t, "asking for the users", err, rpctypes.ErrPermissionDenied)
+
+	watching := reader.Watch(timeout(t, 2*callTimeout), p, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+	if r := <-watching; !r.Created {
+		t.Fatalf("watch: %+v", r)
+	}
+	_, err = c.UserRevokeRole(soon(t), "reader", "reader")
+	check("revoke the role", err)
+	r, open := <-watching
+	if open && !r.Canceled {
+		t.Errorf("a watch after the role was revoked: %+v", r)
+	}
+	eventually(t, "reads are refused", func() bool {
+		_, err := reader.Get(soon(t), p+"a")
+		return errors.Is(err, rpctypes.ErrPermissionDenied)
+	})
 }
 
 // contend has several clients take a lock in turn until they are told to

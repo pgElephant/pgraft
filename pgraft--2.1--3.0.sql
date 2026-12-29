@@ -737,6 +737,175 @@ AS 'pgraft', 'pgraft_snapshot_verify_sql';
 REVOKE ALL ON FUNCTION pgraft.snapshot_export(text, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.snapshot_verify(text) FROM PUBLIC;
 
+-- ============================================================================
+-- CLIENT USERS AND ROLES
+-- ============================================================================
+-- The users and roles of clients of the etcd API, which have nothing to do
+-- with the roles of PostgreSQL.  They are part of the replicated store, and a
+-- change takes effect on a member as soon as the member has applied it.  Only
+-- the leader accepts changes.  A change that is refused raises an ERROR.
+
+-- Have every member check its clients against the users and roles.  Needs a
+-- user root that has the role root.
+CREATE OR REPLACE FUNCTION pgraft.auth_enable()
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_enable_sql';
+
+-- Go back to the password and access files of each member.
+CREATE OR REPLACE FUNCTION pgraft.auth_disable()
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_disable_sql';
+
+-- What this node has.  revision counts the changes.
+CREATE OR REPLACE FUNCTION pgraft.auth_status(
+    OUT enabled boolean,
+    OUT revision bigint,
+    OUT users integer,
+    OUT roles integer)
+RETURNS record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_status_sql';
+
+-- Add a user without a password, who can only use a certificate.
+CREATE OR REPLACE FUNCTION pgraft.auth_user_add(name text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_user_add_sql';
+
+-- Add a user with a password, given in clear text or hashed.
+CREATE OR REPLACE FUNCTION pgraft.auth_user_add(name text, password text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_user_add_sql';
+
+-- Change a password, which ends the user's tokens, watches and keepalives.
+CREATE OR REPLACE FUNCTION pgraft.auth_user_password(name text, password text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_user_password_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.auth_user_delete(name text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_user_delete_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.auth_user_grant(name text, role text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_user_grant_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.auth_user_revoke(name text, role text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_user_revoke_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.auth_user_list(
+    OUT name text,
+    OUT has_password boolean,
+    OUT roles text[])
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_user_list_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.auth_role_add(role text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_role_add_sql';
+
+-- Delete a role, also from the users that have it.
+CREATE OR REPLACE FUNCTION pgraft.auth_role_delete(role text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_role_delete_sql';
+
+-- Let a role read, write or readwrite a key or, with prefix, every key that
+-- starts with it.
+CREATE OR REPLACE FUNCTION pgraft.auth_role_grant(
+    role text,
+    permission text,
+    key text,
+    prefix boolean DEFAULT false)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_role_grant_sql';
+
+-- The same for the keys from key on and before range_end.
+CREATE OR REPLACE FUNCTION pgraft.auth_role_grant(
+    role text,
+    permission text,
+    key text,
+    range_end text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_role_grant_range_sql';
+
+-- Take away the permission for exactly the same keys.
+CREATE OR REPLACE FUNCTION pgraft.auth_role_revoke(
+    role text,
+    key text,
+    prefix boolean DEFAULT false)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_role_revoke_sql';
+
+CREATE OR REPLACE FUNCTION pgraft.auth_role_revoke(
+    role text,
+    key text,
+    range_end text)
+RETURNS boolean
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_role_revoke_range_sql';
+
+-- One row for each permission, and one for a role that has none.  range_end
+-- is NULL for a single key, and with open_end, which stands for every key
+-- from key on.
+CREATE OR REPLACE FUNCTION pgraft.auth_role_list(
+    OUT role text,
+    OUT permission text,
+    OUT key text,
+    OUT range_end text,
+    OUT open_end boolean)
+RETURNS SETOF record
+LANGUAGE C
+STRICT
+AS 'pgraft', 'pgraft_auth_role_list_sql';
+
+REVOKE ALL ON FUNCTION pgraft.auth_enable() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_disable() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_status() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_user_add(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_user_add(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_user_password(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_user_delete(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_user_grant(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_user_revoke(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_user_list() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_role_add(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_role_delete(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_role_grant(text, text, text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_role_grant(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_role_revoke(text, text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_role_revoke(text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.auth_role_list() FROM PUBLIC;
+
 -- ---------------------------------------------------------------------------
 -- Removed functions
 --

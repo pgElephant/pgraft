@@ -9,7 +9,9 @@ use warnings FATAL => 'all';
 
 use File::Copy qw(copy);
 use File::Path qw(remove_tree);
-use PgraftCluster qw(holds_for);
+use EtcdClient qw(b64);
+use PgraftCluster qw(holds_for wait_until);
+use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 
@@ -54,6 +56,18 @@ sub start_anew
 is($cluster->fill($leader, 'early', 50), 50, 'writes before the snapshot');
 $cluster->sql_ok($leader, 'SELECT pgraft.lease_grant(3600, 11), pgraft.lease_grant(20, 12)');
 $cluster->sql_ok($leader, "SELECT pgraft.kv_put('long', 'x', 11), pgraft.kv_put('short', 'x', 12)");
+
+# Users of the client port, which the files have too.
+ok($cluster->wait_version(3), 'the cluster supports users in the store');
+$cluster->sql_ok($leader, $_)
+  foreach "SELECT pgraft.auth_user_add('root', 'root-secret'), pgraft.auth_user_grant('root', 'root')",
+  "SELECT pgraft.auth_role_add('app'), pgraft.auth_role_grant('app', 'read', 'long')",
+  "SELECT pgraft.auth_user_add('app', 'app-secret'), pgraft.auth_user_grant('app', 'app')",
+  'SELECT pgraft.auth_enable()';
+my $users = q{SELECT (SELECT s FROM pgraft.auth_status() AS s)::text ||
+	(SELECT string_agg(u::text, ' ') FROM pgraft.auth_user_list() AS u) ||
+	(SELECT string_agg(r::text, ' ') FROM pgraft.auth_role_list() AS r)};
+my $old_users = $cluster->sql_ok($leader, $users);
 
 # Under load.
 my $writer = $cluster->start_writer('load');
@@ -133,6 +147,8 @@ ok($cluster->wait_logged(2, qr/initial_snapshot refused: checksum mismatch/, $po
 ok(!$cluster->raft_running(2), 'raft does not run then');
 $cluster->stop_node(2);
 
+my $port = PostgreSQL::Test::Cluster::get_free_port();
+$cluster->set_conf(2, 'pgraft.listen_client_urls' => "http://127.0.0.1:$port");
 my %new = (
 	'pgraft.initial_snapshot' => "$backup/a",
 	'pgraft.initial_cluster_token' => 'the-new-token');
@@ -148,6 +164,14 @@ my $new_id = $cluster->sql($leader, 'SELECT pgraft.get_cluster_id()');
 isnt($new_id, $old_id, 'the cluster has another ID');
 is($cluster->sql($_, 'SELECT pgraft.get_cluster_id()'), $new_id, "node$_ has it")
   foreach 2, 3;
+
+# The users came with the file, and are in force on the client port.
+is($cluster->sql($_, $users), $old_users, "node$_ has the users and roles") foreach 2, 3;
+my $app = EtcdClient->new(port => $port, user => 'app', password => 'app-secret');
+ok(wait_until('the client port', sub { ($app->get('long') // '') eq 'x' }), 'a user of the old cluster can log in');
+ok(!$app->put('long', 'y'), 'and has only the rights it had');
+my ($status) = EtcdClient->new(port => $port)->call('/v3/kv/range', { key => b64('long') });
+is($status, 401, 'nobody else gets in');
 
 # Leases start their time again.
 is($cluster->sql($leader, 'SELECT granted_ttl, keys FROM pgraft.lease_list() WHERE lease_id = 11'),

@@ -23,6 +23,23 @@ SELECT object
 -------------------------------------------------------------------------
  function pgraft.add_learner(integer,text,integer)
  function pgraft.add_node(integer,text,integer)
+ function pgraft.auth_disable()
+ function pgraft.auth_enable()
+ function pgraft.auth_role_add(text)
+ function pgraft.auth_role_delete(text)
+ function pgraft.auth_role_grant(text,text,text,boolean)
+ function pgraft.auth_role_grant(text,text,text,text)
+ function pgraft.auth_role_list()
+ function pgraft.auth_role_revoke(text,text,boolean)
+ function pgraft.auth_role_revoke(text,text,text)
+ function pgraft.auth_status()
+ function pgraft.auth_user_add(text)
+ function pgraft.auth_user_add(text,text)
+ function pgraft.auth_user_delete(text)
+ function pgraft.auth_user_grant(text,text)
+ function pgraft.auth_user_list()
+ function pgraft.auth_user_password(text,text)
+ function pgraft.auth_user_revoke(text,text)
  function pgraft.get_applied_index()
  function pgraft.get_apply_queue_stats()
  function pgraft.get_cluster_id()
@@ -99,7 +116,7 @@ SELECT object
  view pgraft.peer_stats
  view pgraft.stats
  view pgraft.worker_status
-(78 rows)
+(95 rows)
 
 -- Nothing may be created outside the pgraft schema.
 SELECT p.oid::regprocedure::text AS outside

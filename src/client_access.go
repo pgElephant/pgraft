@@ -2,16 +2,18 @@ package main
 
 // What an authenticated client may do.
 //
-// etcd has users, roles and permissions, kept in the store and managed
-// through its API.  Here a file gives each client a limit: whether it may
-// only read, and a prefix all keys it touches must start with.  A client that
-// is not listed may do everything.  The limits are checked on the member that
-// has the client's request, before anything is sent to the leader.
+// There are two sources.  The store has users, roles and permissions like
+// etcd's, managed at run time (client_auth_store.go).  And a file gives each
+// client a limit: whether it may only read, and a prefix all keys it touches
+// must start with.  A client that is not listed may do everything.  Either way
+// the rights are checked on the member that has the client's request, before
+// anything is sent to the leader.
 //
 // What a client may do with a lease depends on the store: the lease belongs to
 // the prefix it was granted under, and a put or a revoke must not reach keys
 // outside the client's.  So the prefix goes into the raft entry of a client
-// that has one, and every node decides alike when it applies the entry.
+// that has one, and every node decides alike when it applies the entry.  For a
+// user of the store the name does, as every node has the user's roles.
 
 import (
 	"bufio"
@@ -29,17 +31,76 @@ const maxAccessFile = 1 << 20
 
 var errPermissionDenied = &apiError{code: codePermissionDenied, message: "etcdserver: permission denied"}
 
-// clientAccess is the limit of one client.  The zero value is no limit.
+// clientAccess is what one client may do.  The zero value is no limit.
 type clientAccess struct {
 	readOnly bool
 	prefix   []byte
+	rights   *userRights // of a user of the store; replaces the prefix
+
+	user     string
+	stamp    int64 // see clientLogin
+	revision int64 // of the users and roles this comes from
 }
 
+// accessOf returns what a client may do now.
 func (a *clientAuth) accessOf(user string) clientAccess {
+	return a.accessIn(a.storeState(), user)
+}
+
+func (a *clientAuth) accessIn(st *authState, user string) clientAccess {
+	access := a.limitIn(st, user)
+	access.user, access.revision = user, st.revision
+	return access
+}
+
+func (a *clientAuth) limitIn(st *authState, user string) clientAccess {
+	if st.enabled {
+		if u := st.users[user]; u != nil {
+			return clientAccess{rights: u.rights, stamp: u.stamp,
+				readOnly: !u.rights.all && len(u.rights.write) == 0}
+		}
+		if !a.inFiles(user) {
+			return clientAccess{rights: noRights, readOnly: true}
+		}
+	}
 	if access, ok := a.access[user]; ok {
 		return access
 	}
 	return a.access[anyClient]
+}
+
+// inFiles says whether a file of this member names a client.  The line for
+// everybody else names nobody.
+func (a *clientAuth) inFiles(user string) bool {
+	if _, ok := a.users[user]; ok {
+		return true
+	}
+	_, ok := a.access[user]
+	return ok && a.certificates && user != anyClient
+}
+
+// admin says whether the client may manage users and roles.
+func (a clientAccess) admin() bool {
+	if a.rights != nil {
+		return a.rights.all
+	}
+	return !a.readOnly && len(a.prefix) == 0
+}
+
+// entryAuth is what the raft entry of a client's write has about its rights:
+// the revision of the users and roles they were checked with, and the name of
+// a client that is limited by its roles.  See pgraft_auth_outdated().
+type entryAuth struct {
+	Revision int64  `json:"auth_rev,omitempty"`
+	User     string `json:"auth_user,omitempty"`
+}
+
+func (a clientAccess) entryAuth() entryAuth {
+	e := entryAuth{Revision: a.revision}
+	if a.rights != nil && !a.rights.all {
+		e.User = a.user
+	}
+	return e
 }
 
 // loadAccessFile reads "name:access[:prefix]" lines, where access is "read" or
@@ -128,8 +189,25 @@ func prefixEnd(prefix []byte) []byte {
 }
 
 // mayUse says whether the client may use a lease: one that was granted under
-// its own prefix or a longer one.  Without a prefix it may use any.
+// its own prefix or a longer one.  Without a prefix it may use any.  A user of
+// the store may use one if it may write every key the lease has or was granted
+// for, as pgraft_auth_may_use_lease() decides where an entry is applied.
 func (a clientAccess) mayUse(l *storedLease) bool {
+	if a.rights != nil {
+		for _, key := range l.keys {
+			if !a.rights.mayWrite(keySpan{key: key}) {
+				return false
+			}
+		}
+		if len(l.prefix) == 0 {
+			return true
+		}
+		end := prefixEnd(l.prefix)
+		if end == nil {
+			end = []byte{0}
+		}
+		return a.rights.mayWrite(keySpan{key: l.prefix, end: end})
+	}
 	return len(a.prefix) == 0 || (len(l.prefix) > 0 && bytes.HasPrefix(l.prefix, a.prefix))
 }
 
@@ -143,6 +221,12 @@ func (a clientAccess) entryPrefix() (*string, []byte) {
 }
 
 func (a clientAccess) checkRead(k keySpan) error {
+	if a.rights != nil {
+		if !a.rights.mayRead(k) {
+			return errPermissionDenied
+		}
+		return nil
+	}
 	if !a.covers(k) {
 		return errPermissionDenied
 	}
@@ -150,6 +234,12 @@ func (a clientAccess) checkRead(k keySpan) error {
 }
 
 func (a clientAccess) checkWrite(k keySpan) error {
+	if a.rights != nil {
+		if !a.rights.mayWrite(k) {
+			return errPermissionDenied
+		}
+		return nil
+	}
 	if a.readOnly || !a.covers(k) {
 		return errPermissionDenied
 	}

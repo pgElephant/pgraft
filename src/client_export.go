@@ -39,6 +39,22 @@ const (
 	workerLeaseExists = C.PGRAFT_CLIENT_LEASE_EXISTS
 	workerDenied      = C.PGRAFT_CLIENT_DENIED
 	workerLongKey     = C.PGRAFT_CLIENT_LONG_KEY
+	workerAuth        = C.PGRAFT_CLIENT_AUTH // plus one of the reasons below
+)
+
+// Why a change of the users and roles, or a write under them, was refused.
+const (
+	authChanged      = C.PGRAFT_AUTH_CHANGED
+	authUserExists   = C.PGRAFT_AUTH_USER_EXISTS
+	authNoUser       = C.PGRAFT_AUTH_NO_USER
+	authRoleExists   = C.PGRAFT_AUTH_ROLE_EXISTS
+	authNoRole       = C.PGRAFT_AUTH_NO_ROLE
+	authNotGranted   = C.PGRAFT_AUTH_NOT_GRANTED
+	authNoPermission = C.PGRAFT_AUTH_NO_PERMISSION
+	authNoRootUser   = C.PGRAFT_AUTH_NO_ROOT_USER
+	authNoRootRole   = C.PGRAFT_AUTH_NO_ROOT_ROLE
+	authInvalid      = C.PGRAFT_AUTH_INVALID
+	authTooLarge     = C.PGRAFT_AUTH_TOO_LARGE
 )
 
 // Results of pgraft_go_client_start.
@@ -180,6 +196,14 @@ func pgraft_go_client_report(r *C.pgraft_client_store_report) {
 		entriesApplied: uint64(r.entries_applied),
 		applyTimeUs:    uint64(r.apply_time_us),
 	})
+}
+
+// pgraft_go_auth_load replaces the users and roles that clients are checked
+// against with those the store has now.  The data is copied.
+//
+//export pgraft_go_auth_load
+func pgraft_go_auth_load(data *C.char, dataLen C.ulong) {
+	clientAuthStore.load(C.GoBytes(unsafe.Pointer(data), C.int(dataLen)))
 }
 
 // stopClientPort closes the client port for good.

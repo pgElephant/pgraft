@@ -24,6 +24,7 @@
 
 #include "libpq/pqformat.h"
 
+#include "../include/pgraft_auth.h"
 #include "../include/pgraft_client.h"
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_json.h"
@@ -248,7 +249,10 @@ pgraft_client_lease(const char *data, size_t len, StringInfo answer)
 /*
  * List the leases.
  *
- * Request: string prefix the client is limited to, or empty.
+ * Request: string prefix the client is limited to, or empty, and for a client
+ * that is limited by its roles, string user.  It is told of the leases that
+ * have keys, all of which it may write: whose a lease without keys is, is not
+ * known.
  * Answer: int64 store revision, int32 n, n int64 lease IDs.
  */
 int
@@ -259,6 +263,7 @@ pgraft_client_leases(const char *data, size_t len, StringInfo answer)
 	const char *prefix;
 	int			prefix_len;
 	int64_t		n;
+	int64_t		kept = 0;
 	int64_t		i;
 
 	begin_request(&msg, data, len);
@@ -266,6 +271,19 @@ pgraft_client_leases(const char *data, size_t len, StringInfo answer)
 	prefix = pq_getmsgbytes(&msg, prefix_len);
 	leases = pgraft_kv_lease_list(prefix_len > 0 ? prefix : NULL,
 								  (size_t) prefix_len, &n);
+	if (msg.cursor < msg.len)
+	{
+		int			user_len = pq_getmsgint(&msg, 4);
+		char	   *user = pnstrdup(pq_getmsgbytes(&msg, user_len), user_len);
+
+		for (i = 0; i < n; i++)
+		{
+			if (leases[i].num_keys > 0 &&
+				pgraft_auth_may_use_lease(user, leases[i].lease_id))
+				leases[kept++] = leases[i];
+		}
+		n = kept;
+	}
 	pq_sendint64(answer, pgraft_kv_get_revision());
 	pq_sendint32(answer, (uint32) n);
 	for (i = 0; i < n; i++)

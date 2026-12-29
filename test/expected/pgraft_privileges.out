@@ -195,6 +195,41 @@ SELECT pgraft.snapshot_export('/nonexistent/snapshot');
 ERROR:  permission denied for function snapshot_export
 SELECT pgraft.snapshot_verify('/nonexistent/snapshot');
 ERROR:  permission denied for function snapshot_verify
+-- So is everything about the client users.
+SELECT pgraft.auth_enable();
+ERROR:  permission denied for function auth_enable
+SELECT pgraft.auth_disable();
+ERROR:  permission denied for function auth_disable
+SELECT * FROM pgraft.auth_status();
+ERROR:  permission denied for function auth_status
+SELECT pgraft.auth_user_add('u');
+ERROR:  permission denied for function auth_user_add
+SELECT pgraft.auth_user_add('u', 'p');
+ERROR:  permission denied for function auth_user_add
+SELECT pgraft.auth_user_password('u', 'p');
+ERROR:  permission denied for function auth_user_password
+SELECT pgraft.auth_user_delete('u');
+ERROR:  permission denied for function auth_user_delete
+SELECT pgraft.auth_user_grant('u', 'r');
+ERROR:  permission denied for function auth_user_grant
+SELECT pgraft.auth_user_revoke('u', 'r');
+ERROR:  permission denied for function auth_user_revoke
+SELECT * FROM pgraft.auth_user_list();
+ERROR:  permission denied for function auth_user_list
+SELECT pgraft.auth_role_add('r');
+ERROR:  permission denied for function auth_role_add
+SELECT pgraft.auth_role_delete('r');
+ERROR:  permission denied for function auth_role_delete
+SELECT pgraft.auth_role_grant('r', 'read', 'k');
+ERROR:  permission denied for function auth_role_grant
+SELECT pgraft.auth_role_grant('r', 'read', 'k', 'l');
+ERROR:  permission denied for function auth_role_grant
+SELECT pgraft.auth_role_revoke('r', 'k');
+ERROR:  permission denied for function auth_role_revoke
+SELECT pgraft.auth_role_revoke('r', 'k', 'l');
+ERROR:  permission denied for function auth_role_revoke
+SELECT * FROM pgraft.auth_role_list();
+ERROR:  permission denied for function auth_role_list
 RESET ROLE;
 -- What a grant to a role opens, to that role only.
 GRANT EXECUTE ON FUNCTION pgraft.kv_get(text) TO regress_pgraft_reader;

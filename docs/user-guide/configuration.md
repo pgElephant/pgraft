@@ -450,10 +450,14 @@ The names with `client_api` belong to this port only.
 
 ### Client Authentication
 
-Without `pgraft.client_api_cert_auth` and
-`pgraft.client_api_password_file`, everyone who can connect to the port
-is served. The server log warns about that for every address that is not
-a loopback address.
+Without `pgraft.client_api_cert_auth`, `pgraft.client_api_password_file`
+and [users in the store](#users-and-roles-in-the-store), everyone who can
+connect to the port is served, and may do everything. The server log warns
+about that for every address that is not a loopback address.
+
+The files described here belong to one member and are read when it starts.
+Users in the store are the same on every member and can be changed at any
+time.
 
 With `pgraft.client_api_cert_auth` alone, every client must present a
 valid certificate, and all listen URLs must be `https://`. With
@@ -483,10 +487,10 @@ the password and `pgraft.initial_cluster_token`. A token is valid for one
 hour on every node that has the same password for the user, and ends when
 the password is changed.
 
-Users are listed in a file and are not PostgreSQL roles. The background
+Neither these users nor those in the store are PostgreSQL roles. The background
 worker has no connection to a database in which to look up a role, and a
 program that manages failover needs the port while no primary is running
-on which roles could be changed. A file also keeps the passwords out of
+on which roles could be changed. The file keeps the passwords out of
 `postgresql.conf` and `SHOW`.
 
 Passwords and tokens can be read on the network unless TLS is used. The
@@ -538,6 +542,131 @@ the same way as the password file, and is read when the server starts. A
 name that is not in the password file is an error, unless clients may have
 a certificate. The limits are applied by the member that has the client's
 connection, so use the same file on every member.
+
+### Users and Roles in the Store
+
+Users, roles and permissions can be kept in the replicated store, as in
+etcd. They are managed on any member with etcd's
+[`/v3/auth` calls](etcd-api.md#authentication), or on the leader with
+[SQL functions](sql-functions.md#client-users-and-roles), and a change takes
+effect on a member as soon as the member has applied it. No restart is needed.
+
+A user has a password, or none if it uses a certificate, and any number of
+roles. A role has permissions, each to `read`, `write` or `readwrite` one key,
+the keys with a prefix or a range of keys. The role `root` may do everything
+and need not be added.
+
+```sql
+SELECT pgraft.auth_user_add('root', 'a long random password');
+SELECT pgraft.auth_user_grant('root', 'root');
+
+SELECT pgraft.auth_role_add('patroni');
+SELECT pgraft.auth_role_grant('patroni', 'readwrite', '/service/', prefix => true);
+SELECT pgraft.auth_user_add('patroni', 'another long random password');
+SELECT pgraft.auth_user_grant('patroni', 'patroni');
+
+SELECT pgraft.auth_enable();
+```
+
+They have no effect until they are enabled. Enabling needs a user `root` that
+has the role `root`.
+
+**With the files.** While the users in the store are not enabled, only the
+files count. Without files either, clients are not authenticated. Once the
+users are enabled:
+
+- Every member asks for authentication, also one that has no password file.
+- A name that is in the store is decided by the store alone: its password,
+  and its roles. The lines for the same name in the password file and the
+  access file have no effect.
+- A name that is only in the password file of a member can still use that
+  member, within the limits of the access file.
+- A client with a certificate is accepted if the common name is a user in the
+  store, or has a line of its own in the access file. The line for `*` lets
+  nobody in. A client with any other certificate needs a password or a token.
+- Everyone else is refused.
+
+To move to users in the store, add those the clients use, enable them, and
+then remove the files. A member whose only authentication is
+`pgraft.client_api_cert_auth` still accepts no connection without a
+certificate that its authority has signed.
+
+**Who may manage them.** Users in the store with the role `root`, clients of
+the files without a limit, and, while clients are not authenticated,
+everyone who can connect. Every user can ask for its own roles and their
+permissions.
+
+**Not being locked out.** While the users are enabled, `root` cannot be
+deleted and cannot lose the role `root`. The SQL functions do not depend on
+the client users: if the password of `root` is lost, a superuser sets another
+on the leader with `pgraft.auth_user_password()`, or goes back to the files
+with `pgraft.auth_disable()`. A client in the password file without a limit
+has the same power on its member, so remove it if it should not.
+
+**When something changes.** A request is checked against the users and roles
+the member has. A write names their state in its raft entry; if another
+change came first in the log, no node applies the write, and the member checks
+the client again. So no write is carried out with a right that was taken away
+before it. A watch the client may no longer have is canceled with the reason
+`PermissionDenied`. Changing a password, deleting a user, and deleting and
+adding it again end the user's tokens, and its watches and streams of
+keepalives fail with `etcdserver: invalid auth token`. A member that is behind,
+or cut off from the others, goes on with the users it has until it learns of
+the change; reads that are not `serializable` do not succeed there.
+
+A member that has joined and not caught up yet does not know the users. It
+serves no keys, but until then `/health`, `/v3/cluster/member/list` and
+`/v3/maintenance/status` ask only for the authentication its files call for.
+
+**Passwords.** The node that receives a password hashes it with PBKDF2
+(HMAC-SHA-256, 600000 iterations) and a random salt before anything is sent to
+the other members. The raft log, the saved store, snapshots and the messages
+between members have the hash only, and no view, function or log message of
+pgraft shows even that. Protect the raft directory all the same: a weak
+password can be guessed from its hash. What remains is how the password gets
+to the server:
+
+- As with `ALTER ROLE ... PASSWORD`, the text of an SQL statement can be seen
+  in the server log with `log_statement` or `log_min_duration_statement`, or
+  if it fails (`log_min_error_statement`), in `pg_stat_activity` while it
+  runs, and in the history file of `psql`. pgraft leaves the statement out of
+  the log for the errors it raises about a change, but not for others, such as
+  a missing privilege.
+- To keep it out altogether, give the functions the hashed password, which
+  they recognize. This prints one:
+
+    ```bash
+    python3 -c 'import getpass, hashlib, os
+    s = os.urandom(16)
+    h = hashlib.pbkdf2_hmac("sha256", getpass.getpass().encode(), s, 600000)
+    print("pbkdf2-sha256$600000$%s$%s" % (s.hex(), h.hex()))'
+    ```
+
+- Over the client port it is in the request, so use TLS. The API takes every
+  password as clear text, never as a hash.
+
+A wrong password takes as long to refuse as an unknown name and gets the same
+answer. A password that a client sends with every request is hashed for the
+first one only; the member remembers a keyed digest of it in memory until the
+password changes. A member hashes at most two passwords from the client port
+at a time, on threads apart from the one that applies raft entries. Others wait
+their turn, up to `pgraft.client_api_request_timeout`. Someone who can connect
+and sends many wrong passwords can therefore delay logins, but not clients that
+have logged in.
+
+**Limits.** The name of a user or role has at most 255 bytes, and all of them
+together take up at most 4 MB. They do not count towards
+`pgraft.quota_backend_bytes`.
+
+**Older members.** Users and roles need
+[cluster version](../operations/best-practices.md#upgrading) 3. Until every
+member supports it and has connected to the leader, also in a new cluster,
+changes to them are refused.
+
+**Snapshot files.** The [snapshot files](sql-functions.md#snapshot-files) of
+the store have the users and roles in them, and a cluster started from one has
+them as well, enabled if they were. The passwords stay the same, but tokens of
+the old cluster are not valid in the new one.
 
 ### When the Port Cannot Be Opened
 

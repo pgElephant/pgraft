@@ -60,6 +60,20 @@ SELECT (SELECT count(*) FROM pgraft.kv_watch(NULL, 0)) AS kv_watch,
        (SELECT count(*) FROM pgraft.kv_watch_prefix(NULL, 0)) AS kv_watch_prefix,
        pgraft.kv_compact(NULL) IS NULL AS kv_compact;
 
+SELECT pgraft.auth_user_add(NULL) IS NULL AS user_add,
+       pgraft.auth_user_add('u', NULL) IS NULL AS user_add_password,
+       pgraft.auth_user_password('u', NULL) IS NULL AS user_password,
+       pgraft.auth_user_delete(NULL) IS NULL AS user_delete,
+       pgraft.auth_user_grant('u', NULL) IS NULL AS user_grant,
+       pgraft.auth_user_revoke(NULL, 'r') IS NULL AS user_revoke;
+
+SELECT pgraft.auth_role_add(NULL) IS NULL AS role_add,
+       pgraft.auth_role_delete(NULL) IS NULL AS role_delete,
+       pgraft.auth_role_grant('r', NULL, 'k') IS NULL AS role_grant,
+       pgraft.auth_role_grant('r', 'read', 'k', NULL::text) IS NULL AS role_grant_range,
+       pgraft.auth_role_revoke('r', NULL) IS NULL AS role_revoke,
+       pgraft.auth_role_revoke('r', 'k', NULL::text) IS NULL AS role_revoke_range;
+
 -- A node ID out of range is refused before anything else is looked at.
 SELECT pgraft.transfer_leadership(0);
 SELECT pgraft.transfer_leadership(-1);

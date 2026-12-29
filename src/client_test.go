@@ -242,8 +242,8 @@ func TestClientPasswordFile(t *testing.T) {
 		{"patroni", "se:cret ", true}, {"patroni", "se:cret", false}, {"other", "x", true},
 		{"other", "se:cret ", false}, {"nobody", "", false}, {"", "", false},
 	} {
-		if got := auth.checkPassword(c.name, c.password); got != c.want {
-			t.Errorf("checkPassword(%q, %q) = %v", c.name, c.password, got)
+		if err := auth.checkPassword(context.Background(), &authState{}, c.name, c.password); (err == nil) != c.want {
+			t.Errorf("checkPassword(%q, %q) = %v", c.name, c.password, err)
 		}
 	}
 
@@ -274,18 +274,19 @@ func TestClientTokens(t *testing.T) {
 	}
 	now := time.Unix(1800000000, 0)
 	a := load("patroni:secret\nother:x\n", "k")
-	if _, ok := a.login("patroni", "wrong", now); ok {
+	ctx, files := context.Background(), &authState{}
+	if _, err := a.login(ctx, "patroni", "wrong", now); err != errAuthFailed {
 		t.Error("logged in with a wrong password")
 	}
-	token, ok := a.login("patroni", "secret", now)
-	if !ok {
-		t.Fatal("cannot log in")
+	token, err := a.login(ctx, "patroni", "secret", now)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if name, ok := a.checkToken(token, now); !ok || name != "patroni" {
+	if name, ok := a.checkToken(files, token, now); !ok || name != "patroni" {
 		t.Errorf("token gives %q, %v", name, ok)
 	}
 	// Another member has the same cluster token and password file.
-	if _, ok := load("patroni:secret\n", "k").checkToken(token, now); !ok {
+	if _, ok := load("patroni:secret\n", "k").checkToken(files, token, now); !ok {
 		t.Error("another member refuses the token")
 	}
 	for name, other := range map[string]*clientAuth{
@@ -293,11 +294,11 @@ func TestClientTokens(t *testing.T) {
 		"in another cluster":      load("patroni:secret\n", "other"),
 		"for a removed user":      load("other:x\n", "k"),
 	} {
-		if _, ok := other.checkToken(token, now); ok {
+		if _, ok := other.checkToken(files, token, now); ok {
 			t.Errorf("the token is accepted %s", name)
 		}
 	}
-	if _, ok := a.checkToken(token, now.Add(clientTokenLifetime)); ok {
+	if _, ok := a.checkToken(files, token, now.Add(clientTokenLifetime)); ok {
 		t.Error("an expired token is accepted")
 	}
 	parts := strings.Split(token, ".")
@@ -305,7 +306,7 @@ func TestClientTokens(t *testing.T) {
 		"", "..", "x", parts[0] + "." + parts[1] + ".", parts[0] + ".9999999999." + parts[2],
 		"b3RoZXI." + parts[1] + "." + parts[2],
 	} {
-		if _, ok := a.checkToken(forged, now); ok {
+		if _, ok := a.checkToken(files, forged, now); ok {
 			t.Errorf("forged token %q is accepted", forged)
 		}
 	}
@@ -354,7 +355,7 @@ func TestClientPasswordAuthentication(t *testing.T) {
 			r.SetBasicAuth(name, password)
 			return r.Header.Get("Authorization")
 		}
-		token, _ := f.server.cfg.auth.login("patroni", "hunter2", time.Now())
+		token, _ := f.server.cfg.auth.login(context.Background(), "patroni", "hunter2", time.Now())
 		for _, c := range []struct {
 			what, authorization string
 			want                int

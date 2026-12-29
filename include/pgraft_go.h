@@ -166,6 +166,7 @@ extern int64_t pgraft_go_get_node_id(void);
  * features.go).  Only the worker's process knows the members.
  */
 #define PGRAFT_FEATURE_LONG_KEYS	2
+#define PGRAFT_FEATURE_AUTH_STORE	3
 extern bool pgraft_go_cluster_supports(int feature);
 
 extern int pgraft_go_tick(void);  /* Worker-driven tick function */
@@ -196,6 +197,12 @@ extern void pgraft_go_lease_load(const pgraft_go_lease *leases, size_t nleases);
  */
 extern int	pgraft_go_set_cluster_version(int version, int *oldest, int *latest);
 extern void pgraft_go_raise_cluster_version(void);
+
+/*
+ * The client users and roles in the store, for the Go layer to check clients
+ * against (see client_auth_store.go).  Only the worker calls this.
+ */
+extern void pgraft_go_auth_load(const char *data, size_t len);
 
 extern void cleanup_pgraft(void);
 

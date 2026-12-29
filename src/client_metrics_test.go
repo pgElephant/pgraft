@@ -187,7 +187,7 @@ func TestMetricsAccess(t *testing.T) {
 	} {
 		f := startClientServer(t, clientSettings{passwordFile: writePasswords(t, "monitoring:hunter2\n"),
 			metrics: c.access}, true)
-		token, _ := f.server.cfg.auth.login("monitoring", "hunter2", time.Now())
+		token, _ := f.server.cfg.auth.login(context.Background(), "monitoring", "hunter2", time.Now())
 		status, body := f.call("GET", "/metrics", "", "")
 		wantStatus(t, fmt.Sprintf("access %d without a password", c.access), status, body, c.without)
 		status, body = f.call("GET", "/metrics", "", token)
@@ -205,7 +205,7 @@ func TestMetricsOfRequests(t *testing.T) {
 			handle: func(context.Context, *clientRequest) (any, error) { panic("test") }},
 		clientRoute{method: "POST", path: "/v3/echo", public: true,
 			stream: func(_ context.Context, st *clientStream) error { return st.send("done") }})
-	token, _ := f.server.cfg.auth.login("monitoring", "hunter2", time.Now())
+	token, _ := f.server.cfg.auth.login(context.Background(), "monitoring", "hunter2", time.Now())
 	captureLog(t, logLevelInfo, func() {
 		f.call("GET", "/health", "", token)
 		f.call("GET", "/health", "", token)

@@ -41,7 +41,8 @@ pgraft_version_require(int feature, const char *what)
 			 errmsg("pgraft: not every member of the cluster is known to support %s", what),
 			 errdetail("This needs cluster version %d, and the cluster runs at version %d.",
 					   feature, version),
-			 errhint("The version goes up by itself once every member runs a release that supports it and is connected to the leader, where pgraft.peer_stats shows what each member supports.")));
+			 errhint("The version goes up by itself once every member runs a release that supports it and is connected to the leader, where pgraft.peer_stats shows what each member supports."),
+			 errhidestmt(true)));	/* it may have a password in it */
 }
 
 /*

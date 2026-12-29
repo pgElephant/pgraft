@@ -1,0 +1,250 @@
+--
+-- The client users and roles of the store, managed from SQL.  What they mean
+-- for a client is tested in test/t/045_etcd_auth.pl.
+--
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.is_leader() AND pgraft.get_cluster_version() >= 3;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    IF NOT pgraft.is_leader() OR pgraft.get_cluster_version() < 3 THEN
+        RAISE EXCEPTION 'the node is not ready for client users';
+    END IF;
+END
+$$;
+SELECT revision AS rev0 FROM pgraft.auth_status() \gset
+SELECT pgraft.kv_revision() AS kv0 \gset
+SELECT enabled, users, roles FROM pgraft.auth_status();
+ enabled | users | roles 
+---------+-------+-------
+ f       |     0 |     0
+(1 row)
+
+-- Without a user root that has the role root nobody could manage them.
+SELECT pgraft.auth_enable();
+ERROR:  pgraft: client users and roles not changed: root user does not exist
+SELECT pgraft.auth_user_add('root', 'regress_password') AS root;
+ root 
+------
+ t
+(1 row)
+
+SELECT pgraft.auth_enable();
+ERROR:  pgraft: client users and roles not changed: root user does not have root role
+SELECT pgraft.auth_user_grant('root', 'root') AS granted;
+ granted 
+---------
+ t
+(1 row)
+
+-- Users.
+SELECT pgraft.auth_user_add('app') AS without_password;
+ without_password 
+------------------
+ t
+(1 row)
+
+SELECT pgraft.auth_user_add('app', 'x');
+ERROR:  pgraft: client users and roles not changed: user name already exists
+SELECT pgraft.auth_user_add('');
+ERROR:  pgraft: the name of a user must be 1 to 255 bytes long
+SELECT pgraft.auth_user_add(repeat('u', 256));
+ERROR:  pgraft: the name of a user must be 1 to 255 bytes long
+SELECT pgraft.auth_user_add('empty', '');
+ERROR:  pgraft: the password must not be empty
+HINT:  Leave it out for a user that has a certificate only.
+SELECT pgraft.auth_user_password('nobody', 'x');
+ERROR:  pgraft: client users and roles not changed: user name not found
+SELECT pgraft.auth_user_grant('app', 'nothing');
+ERROR:  pgraft: client users and roles not changed: role name not found
+SELECT * FROM pgraft.auth_user_list();
+ name | has_password | roles  
+------+--------------+--------
+ app  | f            | {}
+ root | t            | {root}
+(2 rows)
+
+-- A password that is hashed already is taken as it is.
+SELECT pgraft.auth_user_password('app',
+    'pbkdf2-sha256$600000$' || repeat('0a', 16) || '$' || repeat('0b', 32)) AS hashed;
+ hashed 
+--------
+ t
+(1 row)
+
+-- Roles and their permissions.
+SELECT pgraft.auth_role_add('app') AS role;
+ role 
+------
+ t
+(1 row)
+
+SELECT pgraft.auth_role_add('app');
+ERROR:  pgraft: client users and roles not changed: role name already exists
+SELECT pgraft.auth_role_add('other') AS role;
+ role 
+------
+ t
+(1 row)
+
+SELECT pgraft.auth_role_grant('app', 'read', 'one') AS key;
+ key 
+-----
+ t
+(1 row)
+
+SELECT pgraft.auth_role_grant('app', 'readwrite', 'app/', true) AS prefix;
+ prefix 
+--------
+ t
+(1 row)
+
+SELECT pgraft.auth_role_grant('app', 'write', 'a', 'b') AS range;
+ range 
+-------
+ t
+(1 row)
+
+SELECT pgraft.auth_role_grant('app', 'read', '', prefix => true) AS everything;
+ everything 
+------------
+ t
+(1 row)
+
+SELECT pgraft.auth_role_grant('app', 'append', 'one');
+ERROR:  pgraft: unknown permission "append"
+HINT:  Use "read", "write" or "readwrite".
+SELECT pgraft.auth_role_grant('app', 'read', 'b', 'a');
+ERROR:  pgraft: the range of keys is empty
+HINT:  range_end must be after the key.
+SELECT pgraft.auth_role_grant('app', 'read', '');
+ERROR:  pgraft: the key must not be empty
+HINT:  Use prefix => true for every key.
+SELECT pgraft.auth_role_grant('nothing', 'read', 'one');
+ERROR:  pgraft: client users and roles not changed: role name not found
+SELECT * FROM pgraft.auth_role_list();
+ role  | permission | key  | range_end | open_end 
+-------+------------+------+-----------+----------
+ app   | read       |      |           | t
+ app   | write      | a    | b         | f
+ app   | readwrite  | app/ | app0      | f
+ app   | read       | one  |           | f
+ other |            |      |           | 
+(5 rows)
+
+-- A grant for the same keys replaces the one there is.
+SELECT pgraft.auth_role_grant('app', 'readwrite', 'one') AS replaced;
+ replaced 
+----------
+ t
+(1 row)
+
+SELECT pgraft.auth_role_revoke('app', 'app/');
+ERROR:  pgraft: client users and roles not changed: permission is not granted to the role
+SELECT pgraft.auth_role_revoke('app', 'app/', true) AS revoked,
+       pgraft.auth_role_revoke('app', 'a', 'b') AS range,
+       pgraft.auth_role_revoke('app', '', true) AS everything;
+ revoked | range | everything 
+---------+-------+------------
+ t       | t     | t
+(1 row)
+
+SELECT * FROM pgraft.auth_role_list();
+ role  | permission | key | range_end | open_end 
+-------+------------+-----+-----------+----------
+ app   | readwrite  | one |           | f
+ other |            |     |           | 
+(2 rows)
+
+-- Granting a role again changes nothing; a deleted one is taken from its users.
+SELECT pgraft.auth_user_grant('app', 'other') AS other,
+       pgraft.auth_user_grant('app', 'app') AS app,
+       pgraft.auth_user_grant('app', 'app') AS again;
+ other | app | again 
+-------+-----+-------
+ t     | t   | t
+(1 row)
+
+SELECT * FROM pgraft.auth_user_list();
+ name | has_password |    roles    
+------+--------------+-------------
+ app  | t            | {app,other}
+ root | t            | {root}
+(2 rows)
+
+SELECT pgraft.auth_role_delete('other') AS deleted;
+ deleted 
+---------
+ t
+(1 row)
+
+SELECT pgraft.auth_user_revoke('app', 'other');
+ERROR:  pgraft: client users and roles not changed: role is not granted to the user
+SELECT * FROM pgraft.auth_user_list();
+ name | has_password | roles  
+------+--------------+--------
+ app  | t            | {app}
+ root | t            | {root}
+(2 rows)
+
+-- While they are enabled root cannot be locked out.
+SELECT pgraft.auth_enable() AS enabled, pgraft.auth_enable() AS again;
+ enabled | again 
+---------+-------
+ t       | t
+(1 row)
+
+SELECT enabled, users, roles FROM pgraft.auth_status();
+ enabled | users | roles 
+---------+-------+-------
+ t       |     2 |     1
+(1 row)
+
+SELECT pgraft.auth_user_delete('root');
+ERROR:  pgraft: client users and roles not changed: invalid auth management
+SELECT pgraft.auth_user_revoke('root', 'root');
+ERROR:  pgraft: client users and roles not changed: invalid auth management
+SELECT pgraft.auth_role_delete('root');
+ERROR:  pgraft: client users and roles not changed: invalid auth management
+-- They do not apply to SQL, and are neither keys nor a revision of the store.
+SELECT pgraft.kv_put('regress_auth', 'v') AS put, pgraft.kv_delete('regress_auth') AS deleted;
+ put | deleted 
+-----+---------
+ t   | t
+(1 row)
+
+SELECT pgraft.kv_revision() - :kv0 AS revision;
+ revision 
+----------
+        2
+(1 row)
+
+-- No view or function shows a password, hashed or not.
+SELECT count(*) > 0 AS commands,
+       count(*) FILTER (WHERE c::text ~ 'regress_password|pbkdf2') AS passwords
+  FROM pgraft.get_command_status() AS c WHERE command_type = 'auth';
+ commands | passwords 
+----------+-----------
+ t        |         0
+(1 row)
+
+SELECT pgraft.auth_disable() AS disabled;
+ disabled 
+----------
+ t
+(1 row)
+
+SELECT pgraft.auth_user_delete('root') AS root, pgraft.auth_user_delete('app') AS app,
+       pgraft.auth_role_delete('app') AS role;
+ root | app | role 
+------+-----+------
+ t    | t   | t
+(1 row)
+
+SELECT enabled, users, roles, revision - :rev0 AS changes FROM pgraft.auth_status();
+ enabled | users | roles | changes 
+---------+-------+-------+---------
+ f       |     0 |     0 |      24
+(1 row)
+

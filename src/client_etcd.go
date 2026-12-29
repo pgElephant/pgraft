@@ -114,7 +114,7 @@ func (s *clientServer) serveAuthenticate(ctx context.Context, req *clientRequest
 	if *m.err != nil {
 		return nil, *m.err
 	}
-	return s.login(name, password)
+	return s.login(ctx, name, password)
 }
 
 type loginResponse struct {
@@ -122,25 +122,25 @@ type loginResponse struct {
 	Token  string          `json:"token"`
 }
 
-func (s *clientServer) login(name, password string) (*loginResponse, error) {
-	if s.cfg.auth.users == nil {
-		return nil, errAuthNotEnabled
-	}
-	token, ok := s.cfg.auth.login(name, password, time.Now())
-	if !ok {
-		s.noise.log("refused a client login: the user name or password is wrong")
-		return nil, errAuthFailed
+func (s *clientServer) login(ctx context.Context, name, password string) (*loginResponse, error) {
+	token, err := s.authenticateUser(ctx, name, password)
+	if err != nil {
+		return nil, err
 	}
 	return &loginResponse{s.header(nil), token}, nil
 }
 
 type authStatusResponse struct {
-	Header  *responseHeader `json:"header"`
-	Enabled bool            `json:"enabled,omitempty"`
+	Header   *responseHeader `json:"header"`
+	Enabled  bool            `json:"enabled,omitempty"`
+	Revision int64           `json:"authRevision,string,omitempty"`
 }
 
+// authStatus says whether clients can log in, be it as users of a file or of
+// the store, and how often the users and roles of the store have changed.  It
+// is what this member knows, without asking the others.
 func (s *clientServer) authStatus() *authStatusResponse {
-	return &authStatusResponse{s.header(nil), s.cfg.auth.users != nil}
+	return &authStatusResponse{s.header(nil), s.cfg.auth.passwords(), s.cfg.auth.storeState().revision}
 }
 
 func (s *clientServer) serveAuthStatus(context.Context, *clientRequest) (any, error) {
@@ -219,6 +219,9 @@ func storeError(err error) error {
 			return errLeaseExists
 		case workerDenied:
 			return errPermissionDenied
+		}
+		if refused := authErrors[e.status-workerAuth]; refused != nil {
+			return refused
 		}
 	}
 	return err
@@ -302,7 +305,8 @@ func (s *clientServer) readRange(ctx context.Context, user string, r *rangeReque
 	if err := r.check(); err != nil {
 		return nil, err
 	}
-	if err := s.cfg.auth.accessOf(user).checkRead(r.keySpan); err != nil {
+	access := s.cfg.auth.accessOf(user)
+	if err := access.checkRead(r.keySpan); err != nil {
 		return nil, err
 	}
 
@@ -319,6 +323,10 @@ func (s *clientServer) readRange(ctx context.Context, user string, r *rangeReque
 	if err != nil {
 		return nil, storeError(err)
 	}
+	err = s.stillAllowed(ctx, access, func(now clientAccess) error { return now.checkRead(r.keySpan) })
+	if err != nil {
+		return nil, err
+	}
 	answer := answerReader{data: data}
 	revision := answer.int()
 	resp := r.finish(answer.entries())
@@ -330,18 +338,19 @@ func (s *clientServer) readRange(ctx context.Context, user string, r *rangeReque
 }
 
 // carryOut puts a transaction through raft and returns what it did.  access is
-// the limit of the client, against which its leases are checked on the way.
+// what the client may do.  Its leases are checked against it on the way.
 func (s *clientServer) carryOut(ctx context.Context, access clientAccess, r *txnRequest) (*storeOutcome, error) {
-	if err := checkLongKeys(r.longestKey(), access, membersLacking); err != nil {
-		return nil, err
-	}
-	entry, err := encodeTxn(r, access)
+	data, err := s.writeAs(ctx, access, func(access clientAccess) ([]byte, error) {
+		if err := access.checkTxn(r); err != nil {
+			return nil, err
+		}
+		if err := checkLongKeys(r.longestKey(), access, membersLacking); err != nil {
+			return nil, err
+		}
+		return encodeTxn(r, access)
+	})
 	if err != nil {
 		return nil, err
-	}
-	data, err := s.raft.write(ctx, entry)
-	if err != nil {
-		return nil, storeError(err)
 	}
 	return parseOutcome(data)
 }

@@ -152,6 +152,24 @@ type leaseChange struct {
 	TTL          int64   `json:"ttl,omitempty"`
 	KeyPrefix    *string `json:"key_prefix,omitempty"`
 	KeyPrefixB64 []byte  `json:"key_prefix_b64,omitempty"`
+	entryAuth
+}
+
+// changeLease puts a grant or a revoke through raft for a client.
+func (s *clientServer) changeLease(ctx context.Context, access clientAccess, e leaseChange) error {
+	_, err := s.writeAs(ctx, access, func(access clientAccess) ([]byte, error) {
+		if access.readOnly {
+			return nil, errPermissionDenied
+		}
+		// The prefix of the client goes into the entry.
+		if err := checkLongKeys(0, access, membersLacking); err != nil {
+			return nil, err
+		}
+		e.KeyPrefix, e.KeyPrefixB64 = access.entryPrefix()
+		e.entryAuth = access.entryAuth()
+		return json.Marshal(e)
+	})
+	return err
 }
 
 // randomID draws an ID for a lease: positive, and hard to guess.
@@ -196,23 +214,14 @@ func (s *clientServer) grantLease(ctx context.Context, user string, id, ttl int6
 	case id < 0:
 		return nil, invalid("pgraft: a lease ID must be positive")
 	}
-	if err := checkLongKeys(0, access, membersLacking); err != nil {
-		return nil, err
-	}
 	ttl = max(ttl, 1) // etcd, too, raises a time to live that is too short
 	drawn := id == 0
 	for {
 		if drawn {
 			id = randomID()
 		}
-		e := leaseChange{Type: "lease_grant", LeaseID: id, TTL: ttl}
-		e.KeyPrefix, e.KeyPrefixB64 = access.entryPrefix()
-		entry, err := json.Marshal(e)
-		if err != nil {
-			return nil, err
-		}
-		_, err = s.raft.write(ctx, entry)
-		if err = storeError(err); drawn && err == errLeaseExists {
+		err := s.changeLease(ctx, access, leaseChange{Type: "lease_grant", LeaseID: id, TTL: ttl})
+		if drawn && err == errLeaseExists {
 			continue
 		}
 		if err != nil {
@@ -249,17 +258,8 @@ func (s *clientServer) revokeLease(ctx context.Context, user string, id int64) (
 	if id <= 0 {
 		return nil, errLeaseNotFound
 	}
-	if err := checkLongKeys(0, access, membersLacking); err != nil {
+	if err := s.changeLease(ctx, access, leaseChange{Type: "lease_revoke", LeaseID: id}); err != nil {
 		return nil, err
-	}
-	e := leaseChange{Type: "lease_revoke", LeaseID: id}
-	e.KeyPrefix, e.KeyPrefixB64 = access.entryPrefix()
-	entry, err := json.Marshal(e)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := s.raft.write(ctx, entry); err != nil {
-		return nil, storeError(err)
 	}
 	return &leaseRevokeResponse{s.currentHeader()}, nil
 }
@@ -291,10 +291,10 @@ func (s *clientServer) readLease(ctx context.Context, id int64, after uint64) (*
 	return l, r.err
 }
 
-// coversKeys says whether the client may touch every key of a lease.
+// coversKeys says whether the client may see every key of a lease.
 func (a clientAccess) coversKeys(l *storedLease) bool {
 	for _, key := range l.keys {
-		if !a.covers(keySpan{key: key}) {
+		if a.checkRead(keySpan{key: key}) != nil {
 			return false
 		}
 	}
@@ -341,6 +341,9 @@ func (s *clientServer) leaseTimeToLive(ctx context.Context, user string, id int6
 		return nil, err
 	}
 	access := s.cfg.auth.accessOf(user)
+	if err := checkLogin(ctx, access); err != nil {
+		return nil, err
+	}
 	if l != nil && !access.mayUse(l) {
 		return nil, errPermissionDenied
 	}
@@ -376,9 +379,25 @@ func (s *clientServer) listLeases(ctx context.Context, user string) (*leasesResp
 	if err != nil {
 		return nil, err
 	}
-	data, err := s.queue.do(ctx, workerReqLeases, appendString(nil, s.cfg.auth.accessOf(user).prefix), after)
+	access := s.cfg.auth.accessOf(user)
+	payload := appendString(nil, access.prefix)
+	if user := access.entryAuth().User; user != "" {
+		payload = appendString(payload, []byte(user))
+	}
+	data, err := s.queue.do(ctx, workerReqLeases, payload, after)
 	if err != nil {
 		return nil, storeError(err)
+	}
+	// The worker went by the roles as they are now, but not by the kind of
+	// client this has become.
+	err = s.stillAllowed(ctx, access, func(now clientAccess) error {
+		if now.entryAuth().User != access.entryAuth().User || string(now.prefix) != string(access.prefix) {
+			return errPermissionDenied
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	r := answerReader{data: data}
 	revision := r.int()
@@ -428,10 +447,13 @@ func (s *clientServer) keepAlive(ctx context.Context, user string, id int64) (in
 	// of others do not matter here: a client with a shorter prefix that
 	// attached some must not be able to take the lease from its owner.
 	access := s.cfg.auth.accessOf(user)
+	if err := checkLogin(ctx, access); err != nil {
+		return 0, err
+	}
 	if access.readOnly {
 		return 0, errPermissionDenied
 	}
-	if len(access.prefix) > 0 {
+	if len(access.prefix) > 0 || (access.rights != nil && !access.rights.all) {
 		after, err := s.readPoint(ctx, false)
 		if err != nil {
 			return 0, err

@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -130,6 +131,7 @@ func loadClientConfig(s clientSettings, clusterKey []byte) (*clientConfig, error
 		return nil, err
 	}
 	cfg.auth.certificates = s.certAuth
+	cfg.auth.store, cfg.auth.clusterKey = clientAuthStore, clusterKey
 	if s.passwordFile != "" {
 		if cfg.auth.users, err = loadPasswordFile(s.passwordFile, clusterKey); err != nil {
 			return nil, err
@@ -137,7 +139,7 @@ func loadClientConfig(s clientSettings, clusterKey []byte) (*clientConfig, error
 	}
 
 	if s.accessFile != "" {
-		if !cfg.auth.required() {
+		if !s.certAuth && cfg.auth.users == nil {
 			return nil, errors.New("pgraft.client_api_access_file is set, but clients are not " +
 				"authenticated; set pgraft.client_api_password_file or pgraft.client_api_cert_auth")
 		}
@@ -174,8 +176,8 @@ func loadClientConfig(s clientSettings, clusterKey []byte) (*clientConfig, error
 		case isLoopback(u.host):
 		case !cfg.auth.required():
 			logWarning("the client port at %s has no authentication: anyone who can connect "+
-				"to it has full access (see pgraft.client_api_password_file and "+
-				"pgraft.client_api_cert_auth)", u.text)
+				"to it has full access (see pgraft.client_api_password_file, "+
+				"pgraft.client_api_cert_auth and pgraft.auth_enable())", u.text)
 		case !u.tls:
 			logWarning("the client port at %s does not use TLS: passwords and tokens are "+
 				"sent over the network in clear text", u.text)
@@ -246,7 +248,8 @@ func loadClientTLS(s clientSettings, listen []clientURL) (*tls.Config, error) {
 // Authentication.
 //
 // Clients that do not use certificates have a user name and password, listed
-// in a file.  PostgreSQL roles are not used: the worker has no database
+// in a file or kept in the store (client_auth_store.go, which also has how the
+// two go together).  PostgreSQL roles are not used: the worker has no database
 // connection to look them up with, and a cluster manager needs the service
 // before there is a primary to manage roles on.
 //
@@ -265,6 +268,8 @@ type clientAuth struct {
 	certificates bool                  // a verified certificate is accepted
 	users        map[string]clientUser // nil without a password file
 	access       map[string]clientAccess
+	store        *authStore // users and roles of the replicated store
+	clusterKey   []byte     // for the tokens of those users
 }
 
 type clientUser struct {
@@ -295,37 +300,87 @@ func passwordDigest(password string) []byte {
 	return macOf(passwordKey, password)
 }
 
-func (a *clientAuth) required() bool {
-	return a.certificates || a.users != nil
-}
-
-// login checks a user name and password and returns a token for the user.
-func (a *clientAuth) login(name, password string, now time.Time) (string, bool) {
-	if !a.checkPassword(name, password) {
-		return "", false
+// storeState returns the users and roles of the store.
+func (a *clientAuth) storeState() *authState {
+	if a.store == nil {
+		return &authState{}
 	}
-	return a.issueToken(name, now.Add(clientTokenLifetime)), true
+	return a.store.state.Load()
 }
 
-func (a *clientAuth) checkPassword(name, password string) bool {
+func (a *clientAuth) required() bool {
+	return a.certificates || a.passwords()
+}
+
+// passwords says whether a client can use a password or a token.
+func (a *clientAuth) passwords() bool {
+	return a.users != nil || a.storeState().enabled
+}
+
+// login checks a user name and password and returns a token for the user.  The
+// error is errAuthFailed if they are wrong.
+func (a *clientAuth) login(ctx context.Context, name, password string, now time.Time) (string, error) {
+	st := a.storeState()
+	if err := a.checkPassword(ctx, st, name, password); err != nil {
+		return "", err
+	}
+	return a.issueToken(st, name, now.Add(clientTokenLifetime)), nil
+}
+
+// checkPassword returns nil, errAuthFailed, or another error if the password
+// could not be checked.
+func (a *clientAuth) checkPassword(ctx context.Context, st *authState, name, password string) error {
 	// An unknown name costs the same comparison as a known one.
 	user, known := a.users[name]
 	want := user.password
 	if !known {
 		want = make([]byte, sha256.Size)
 	}
-	return hmac.Equal(passwordDigest(password), want) && known
+	ok := hmac.Equal(passwordDigest(password), want) && known
+
+	// A name the store has is not looked up in the file.  Any failure, that
+	// of a user of the file as well, costs as much as a user of the store.
+	if st.enabled && (!ok || st.users[name] != nil) {
+		var err error
+		if ok, err = a.store.verify(ctx, st, name, password); err != nil {
+			return err
+		}
+	}
+	if !ok {
+		return errAuthFailed
+	}
+	return nil
 }
 
-func (a *clientAuth) issueToken(name string, expires time.Time) string {
+// tokenKey returns the key of a user's tokens, and false with a key nobody has
+// if there is no such user.
+func (a *clientAuth) tokenKey(st *authState, name string) ([]byte, bool) {
+	if st.enabled {
+		if u := st.users[name]; u != nil {
+			if u.password == nil {
+				return passwordKey, false
+			}
+			// The salt is new with every password, so a token ends with it.
+			return macOf(a.clusterKey, "client store token", name,
+				strconv.FormatInt(u.stamp, 10), u.password.String()), true
+		}
+	}
+	if user, ok := a.users[name]; ok {
+		return user.tokenKey, true
+	}
+	return passwordKey, false
+}
+
+func (a *clientAuth) issueToken(st *authState, name string, expires time.Time) string {
 	deadline := strconv.FormatInt(expires.Unix(), 10)
 	enc := base64.RawURLEncoding
+	key, _ := a.tokenKey(st, name)
 	return enc.EncodeToString([]byte(name)) + "." + deadline + "." +
-		enc.EncodeToString(macOf(a.users[name].tokenKey, "client", name, deadline))
+		enc.EncodeToString(macOf(key, "client", name, deadline))
 }
 
 // checkToken returns the user a valid token was issued to.
-func (a *clientAuth) checkToken(token string, now time.Time) (string, bool) {
+func (a *clientAuth) checkToken(st *authState, token string, now time.Time) (string, bool) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return "", false
@@ -338,8 +393,8 @@ func (a *clientAuth) checkToken(token string, now time.Time) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	user, known := a.users[string(name)]
-	if !known || !hmac.Equal(mac, macOf(user.tokenKey, "client", string(name), parts[1])) {
+	key, known := a.tokenKey(st, string(name))
+	if !hmac.Equal(mac, macOf(key, "client", string(name), parts[1])) || !known {
 		return "", false
 	}
 	expires, err := strconv.ParseInt(parts[1], 10, 64)
@@ -349,23 +404,58 @@ func (a *clientAuth) checkToken(token string, now time.Time) (string, bool) {
 	return string(name), true
 }
 
-// authenticate returns the name of the client that sent a request, empty if
-// no authentication is asked for, and whether the client may go on.
-func (a *clientAuth) authenticate(r *http.Request, now time.Time) (string, bool) {
-	if !a.required() {
-		return "", true
+// clientCredentials is what a client has shown, over whichever protocol.
+type clientCredentials struct {
+	certificate    string // common name of a verified certificate
+	hasCertificate bool
+	name, password string
+	hasPassword    bool
+	token          string
+}
+
+// authenticate returns the client that has these credentials, with an empty
+// name if no authentication is asked for.  The error is errBadToken if it has
+// none that are valid.
+func (a *clientAuth) authenticate(ctx context.Context, c clientCredentials, now time.Time) (clientLogin, error) {
+	st := a.storeState()
+	if !a.certificates && a.users == nil && !st.enabled {
+		return clientLogin{}, nil
 	}
-	if a.certificates && r.TLS != nil && len(r.TLS.VerifiedChains) > 0 {
-		return r.TLS.VerifiedChains[0][0].Subject.CommonName, true
+	login := func(name string) clientLogin {
+		return clientLogin{user: name, stamp: a.accessIn(st, name).stamp}
 	}
-	if a.users == nil {
-		return "", false
+	// With users in the store, a certificate for a name that neither they
+	// nor the files have counts for nothing.
+	if a.certificates && c.hasCertificate &&
+		(!st.enabled || st.users[c.certificate] != nil || a.inFiles(c.certificate)) {
+		return login(c.certificate), nil
 	}
-	if name, password, ok := r.BasicAuth(); ok {
-		return name, a.checkPassword(name, password)
+	if c.hasPassword && (a.users != nil || st.enabled) {
+		err := a.checkPassword(ctx, st, c.name, c.password)
+		if err == errAuthFailed {
+			err = errBadToken
+		}
+		if err != nil {
+			return clientLogin{}, err
+		}
+		return login(c.name), nil
 	}
+	if name, ok := a.checkToken(st, c.token, now); ok {
+		return login(name), nil
+	}
+	return clientLogin{}, errBadToken
+}
+
+// credentialsOf returns what an HTTP request has.
+func credentialsOf(r *http.Request) clientCredentials {
+	var c clientCredentials
+	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 {
+		c.certificate, c.hasCertificate = r.TLS.VerifiedChains[0][0].Subject.CommonName, true
+	}
+	c.name, c.password, c.hasPassword = r.BasicAuth()
 	// etcd's clients send the bare token.
-	return a.checkToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), now)
+	c.token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return c
 }
 
 // openPrivateFile opens a file that others must not be able to read or

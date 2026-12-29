@@ -280,8 +280,9 @@ private as the store.
 
 ### Starting a New Cluster from a Snapshot
 
-The new cluster has the keys, revisions, leases and history of the
-snapshot, and nothing else of the old one: another cluster ID, a raft log
+The new cluster has the keys, revisions, leases, history, and the
+[client users and roles](../user-guide/configuration.md#users-and-roles-in-the-store)
+of the snapshot, and nothing else of the old one: another cluster ID, a raft log
 that begins at the snapshot, and the members its own
 `pgraft.initial_cluster` lists. There can be more or fewer of them than
 before.
@@ -312,6 +313,11 @@ before.
 7. Remove `pgraft.initial_snapshot` from the configuration. It can wait for
    the next restart: a node that has started from the file ignores the
    setting, with a warning, also if the file is gone.
+
+**Client users.** If the users in the store were enabled when the snapshot was
+taken, they are in the new cluster too: clients log in with the same passwords,
+and tokens of the old cluster are refused. If nobody knows a password that
+works, set one with `pgraft.auth_user_password()` on the leader.
 
 **The old cluster.** The token of the old cluster is refused, so that a
 member of it that still runs, or comes back, fails authentication and cannot

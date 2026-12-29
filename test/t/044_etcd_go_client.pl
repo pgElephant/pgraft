@@ -57,6 +57,8 @@ foreach my $n ($cluster->nodes)
 		"node$n accepts writes");
 }
 
+ok($cluster->wait_version(3), 'the cluster supports users in the store');
+
 # What the program asks for between its steps.
 my $down;
 my %change = (
@@ -83,7 +85,7 @@ my %change = (
 my ($in, $out) = ('', '');
 my $running = IPC::Run::start(
 	[
-		$program, '-test.v', '-test.timeout=15m', '-control',
+		$program, '-test.v', '-test.timeout=15m', '-control', '-auth',
 		'-user' => 'app',
 		'-password' => 'secret',
 		'-endpoints' => join(',', map { "http://127.0.0.1:$port{$_}" } $cluster->nodes)

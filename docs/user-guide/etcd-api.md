@@ -103,13 +103,25 @@ with `/v3`; `/v3beta` and `/v3alpha` are the same.
 | `/cluster/member/list` | `linearizable` |
 | `/maintenance/status` | none |
 | `/auth/authenticate` | `name`, `password` |
-| `/auth/status` | none; `enabled` says whether there is a password file |
+| `/auth/status` | none; `enabled` says whether clients can log in, as users of a password file or of the store, and `authRevision` how often the users and roles in the store have changed. The member answers from what it knows |
+| `/auth/enable`, `/auth/disable` | none |
+| `/auth/user/add` | `name`, `password`, `options` with `no_password` |
+| `/auth/user/get`, `/auth/user/delete` | `name` |
+| `/auth/user/list` | none |
+| `/auth/user/changepw` | `name`, `password` |
+| `/auth/user/grant` | `user`, `role` |
+| `/auth/user/revoke` | `name`, `role` |
+| `/auth/role/add` | `name` |
+| `/auth/role/get`, `/auth/role/delete` | `role` |
+| `/auth/role/list` | none |
+| `/auth/role/grant` | `name`, `perm` with `permType` (`READ`, `WRITE` or `READWRITE`), `key` and `range_end` |
+| `/auth/role/revoke` | `role`, `key`, `range_end` |
 | `GET /version` (no prefix) | |
 | `GET /health` (no prefix) | `?serializable=true` |
 | `GET /metrics` (no prefix) | see [Prometheus Metrics](../operations/monitoring.md#prometheus-metrics) |
 
-Other endpoints of etcd, such as those for compaction, members, users,
-roles, snapshots and alarms, do not exist and answer with status 404. pgraft
+Other endpoints of etcd, such as those for compaction, members, snapshots
+and alarms, do not exist and answer with status 404. pgraft
 has [SQL functions](sql-functions.md) for compaction and membership.
 
 As in etcd's gateway, field names may be written `range_end` or `rangeEnd`,
@@ -162,14 +174,14 @@ client, err := clientv3.New(clientv3.Config{
 | `Lease` | `LeaseGrant`, `LeaseRevoke`, `LeaseKeepAlive`, `LeaseTimeToLive`, `LeaseLeases` |
 | `Cluster` | `MemberList` |
 | `Maintenance` | `Status` |
-| `Auth` | `Authenticate`, `AuthStatus` |
+| `Auth` | all of them |
 
 They do what the endpoints of the JSON API do, of which this page tells
 more. The other calls of these services, among them `Compact`, `Alarm`,
-`Snapshot`, those that change members and those for users and roles, answer
-`Unimplemented`. Locks and elections work as far as the client library makes
-them from the calls above, as that of Go does in its package `concurrency`;
-etcd's `Lock` and `Election` services are not there.
+`Snapshot` and those that change members, answer `Unimplemented`. Locks and
+elections work as far as the client library makes them from the calls above,
+as that of Go does in its package `concurrency`; etcd's `Lock` and
+`Election` services are not there.
 
 The protocol is recognised on each connection. On an `https://` URL the
 client asks for HTTP/2 in the TLS handshake (ALPN `h2`); one that offers
@@ -179,7 +191,9 @@ only.
 
 - A client authenticates with a certificate, or with the metadata `token`,
   as etcd's clients do, or `authorization`, which may hold a token or, after
-  `Basic`, a name and password.
+  `Basic`, a name and password. A connection is closed if it sends more than
+  64 kB before its client is authenticated, so one that wants to send large
+  messages should use a token.
 - With the metadata `hasleader: true` (`clientv3.WithRequireLeader`) a call
   is refused with `etcdserver: no leader` while the member knows none, and a
   stream ends with that error after about three seconds without one.
@@ -201,9 +215,25 @@ requests that need no authentication, and `GET /metrics` if
 `pgraft.client_api_metrics` is `public`. TLS covers every request on an
 `https://` URL.
 
-etcd's users and roles are not there. In their place
-[a file](configuration.md#limiting-what-a-client-may-do) can limit a client
+Users, roles and permissions work as in etcd: `/auth/enable` turns them on
+and needs a user `root` with the role `root`, and only a user with that role
+manages them. They can be combined with a password file, and with
+[a file](configuration.md#limiting-what-a-client-may-do) that limits a client
 to reading, or to the keys with a prefix.
+[Users and Roles in the Store](configuration.md#users-and-roles-in-the-store)
+has the rules, and what to do if nobody can log in any more.
+
+```bash
+api=http://127.0.0.1:2379/v3/auth
+curl $api/user/add -d '{"name": "root", "password": "secret"}'
+curl $api/user/grant -d '{"user": "root", "role": "root"}'
+curl $api/role/add -d '{"name": "app"}'
+# read and write every key from "app/" on and before "app0"
+curl $api/role/grant -d '{"name": "app", "perm":
+    {"permType": "READWRITE", "key": "YXBwLw==", "range_end": "YXBwMA=="}}'
+curl $api/enable -d '{}'
+curl -u root:secret $api/user/list -d '{}'
+```
 
 ## Differences from etcd
 
@@ -232,6 +262,10 @@ to reading, or to the keys with a prefix.
 - Every transaction goes through raft, also one that only reads.
 - A lease ID must be positive, and an ID that pgraft chooses is random. A
   new leader gives every lease its full time to live again, as in etcd.
+- A user whose roles limit it can use a lease only if it may write every key
+  attached to it. It may grant one if it may write any key at all, and
+  `/lease/leases` lists for it only leases that have keys.
+- A password must not be empty.
 - A client that is limited to a prefix can use only leases granted to a
   client with the same or a longer prefix; see
   [Limiting What a Client May Do](configuration.md#limiting-what-a-client-may-do).

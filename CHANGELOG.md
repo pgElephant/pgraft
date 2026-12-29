@@ -62,6 +62,16 @@ This section lists what differs from 2.1.
   changes. A checker proves that the recorded history of all operations is
   linearizable. A short run is part of CI; a seed repeats the faults of a run
   (#111).
+- Users, roles and permissions for clients of the etcd API, kept in the
+  replicated store as in etcd and changed at run time, with the `/v3/auth`
+  calls or with SQL functions such as `pgraft.auth_user_add()`,
+  `pgraft.auth_role_grant()` and `pgraft.auth_enable()`. A change takes effect
+  on every member without a restart, for tokens and running watches too.
+  Passwords are stored as salted PBKDF2 hashes. The password and access files
+  go on working, next to the users in the store or without them. They need
+  cluster version 3. The saved store, snapshots and snapshot files have a new
+  section for them, which is empty until the first change, so a cluster
+  started from a snapshot file has the users of the file (#121).
 - The JSON API of etcd v3 on the client port, for Patroni and other
   programs that use etcd's gRPC gateway: ranges, puts, deletes and
   transactions, leases, watches, the member list, the status and

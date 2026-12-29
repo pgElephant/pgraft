@@ -164,6 +164,7 @@ type entryTxn struct {
 	// The limit of the client, only in the outermost transaction.
 	KeyPrefix    *string `json:"key_prefix,omitempty"`
 	KeyPrefixB64 []byte  `json:"key_prefix_b64,omitempty"`
+	*entryAuth
 }
 
 type entrySpan struct {
@@ -270,5 +271,7 @@ func encodeTxn(r *txnRequest, access clientAccess) ([]byte, error) {
 	e := newEntryTxn(r)
 	e.Type = "kv_txn"
 	e.KeyPrefix, e.KeyPrefixB64 = access.entryPrefix()
+	auth := access.entryAuth()
+	e.entryAuth = &auth
 	return json.Marshal(e)
 }

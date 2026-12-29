@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 
+	"go.etcd.io/etcd/api/v3/authpb"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"google.golang.org/grpc"
@@ -42,7 +43,7 @@ func (s *clientServer) registerGRPC(server *grpc.Server) {
 
 // grpcUser returns the name of the client that made a call.
 func grpcUser(ctx context.Context) string {
-	return ctx.Value(grpcCallKey{}).(*grpcCall).user
+	return ctx.Value(grpcCallKey{}).(*grpcCall).login.user
 }
 
 // Requests.
@@ -448,8 +449,7 @@ func (g *grpcMaintenance) Status(ctx context.Context, _ *etcdserverpb.StatusRequ
 	return answered(g.s.memberStatus(ctx))
 }
 
-// grpcAuth has the calls to log in.  Those that manage users and roles can be
-// added here, each like Authenticate.
+// grpcAuth has the calls to log in and to manage the users and roles.
 type grpcAuth struct {
 	etcdserverpb.UnimplementedAuthServer
 	s *clientServer
@@ -460,13 +460,140 @@ func (r *loginResponse) message() *etcdserverpb.AuthenticateResponse {
 }
 
 func (r *authStatusResponse) message() *etcdserverpb.AuthStatusResponse {
-	return &etcdserverpb.AuthStatusResponse{Header: r.Header.message(), Enabled: r.Enabled}
+	return &etcdserverpb.AuthStatusResponse{Header: r.Header.message(), Enabled: r.Enabled, AuthRevision: uint64(r.Revision)}
 }
 
-func (g *grpcAuth) Authenticate(_ context.Context, m *etcdserverpb.AuthenticateRequest) (*etcdserverpb.AuthenticateResponse, error) {
-	return answered(g.s.login(m.GetName(), m.GetPassword()))
+func (g *grpcAuth) Authenticate(ctx context.Context, m *etcdserverpb.AuthenticateRequest) (*etcdserverpb.AuthenticateResponse, error) {
+	return answered(g.s.login(ctx, m.GetName(), m.GetPassword()))
 }
 
 func (g *grpcAuth) AuthStatus(context.Context, *etcdserverpb.AuthStatusRequest) (*etcdserverpb.AuthStatusResponse, error) {
 	return g.s.authStatus().message(), nil
+}
+
+// changed answers a change with a message that make puts the header into.
+func changed[M any](s *clientServer, err error, make func(*etcdserverpb.ResponseHeader) *M) (*M, error) {
+	if err != nil {
+		return nil, err
+	}
+	return make(s.currentHeader().message()), nil
+}
+
+func (g *grpcAuth) AuthEnable(ctx context.Context, _ *etcdserverpb.AuthEnableRequest) (*etcdserverpb.AuthEnableResponse, error) {
+	err := g.s.authEnable(ctx, grpcUser(ctx))
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthEnableResponse {
+		return &etcdserverpb.AuthEnableResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) AuthDisable(ctx context.Context, _ *etcdserverpb.AuthDisableRequest) (*etcdserverpb.AuthDisableResponse, error) {
+	err := g.s.authDisable(ctx, grpcUser(ctx))
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthDisableResponse {
+		return &etcdserverpb.AuthDisableResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) UserAdd(ctx context.Context, m *etcdserverpb.AuthUserAddRequest) (*etcdserverpb.AuthUserAddResponse, error) {
+	options := m.GetOptions()
+	err := g.s.authUserAdd(ctx, grpcUser(ctx), m.GetName(), m.GetPassword(), options != nil && options.NoPassword)
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthUserAddResponse {
+		return &etcdserverpb.AuthUserAddResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) UserDelete(ctx context.Context, m *etcdserverpb.AuthUserDeleteRequest) (*etcdserverpb.AuthUserDeleteResponse, error) {
+	err := g.s.authUserDelete(ctx, grpcUser(ctx), m.GetName())
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthUserDeleteResponse {
+		return &etcdserverpb.AuthUserDeleteResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) UserChangePassword(ctx context.Context, m *etcdserverpb.AuthUserChangePasswordRequest) (*etcdserverpb.AuthUserChangePasswordResponse, error) {
+	err := g.s.authUserChangePassword(ctx, grpcUser(ctx), m.GetName(), m.GetPassword())
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthUserChangePasswordResponse {
+		return &etcdserverpb.AuthUserChangePasswordResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) UserGrantRole(ctx context.Context, m *etcdserverpb.AuthUserGrantRoleRequest) (*etcdserverpb.AuthUserGrantRoleResponse, error) {
+	err := g.s.authUserGrantRole(ctx, grpcUser(ctx), m.GetUser(), m.GetRole())
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthUserGrantRoleResponse {
+		return &etcdserverpb.AuthUserGrantRoleResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) UserRevokeRole(ctx context.Context, m *etcdserverpb.AuthUserRevokeRoleRequest) (*etcdserverpb.AuthUserRevokeRoleResponse, error) {
+	err := g.s.authUserRevokeRole(ctx, grpcUser(ctx), m.GetName(), m.GetRole())
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthUserRevokeRoleResponse {
+		return &etcdserverpb.AuthUserRevokeRoleResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) RoleAdd(ctx context.Context, m *etcdserverpb.AuthRoleAddRequest) (*etcdserverpb.AuthRoleAddResponse, error) {
+	err := g.s.authRoleAdd(ctx, grpcUser(ctx), m.GetName())
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthRoleAddResponse {
+		return &etcdserverpb.AuthRoleAddResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) RoleDelete(ctx context.Context, m *etcdserverpb.AuthRoleDeleteRequest) (*etcdserverpb.AuthRoleDeleteResponse, error) {
+	err := g.s.authRoleDelete(ctx, grpcUser(ctx), m.GetRole())
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthRoleDeleteResponse {
+		return &etcdserverpb.AuthRoleDeleteResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) RoleGrantPermission(ctx context.Context, m *etcdserverpb.AuthRoleGrantPermissionRequest) (*etcdserverpb.AuthRoleGrantPermissionResponse, error) {
+	perm := m.GetPerm()
+	if perm == nil {
+		return nil, errPermNotGiven
+	}
+	err := g.s.authRoleGrantPermission(ctx, grpcUser(ctx), m.GetName(),
+		authPermission{kind: int(perm.PermType), keySpan: spanOf(perm.Key, perm.RangeEnd)})
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthRoleGrantPermissionResponse {
+		return &etcdserverpb.AuthRoleGrantPermissionResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) RoleRevokePermission(ctx context.Context, m *etcdserverpb.AuthRoleRevokePermissionRequest) (*etcdserverpb.AuthRoleRevokePermissionResponse, error) {
+	err := g.s.authRoleRevokePermission(ctx, grpcUser(ctx), m.GetRole(), spanOf(m.GetKey(), m.GetRangeEnd()))
+	return changed(g.s, err, func(h *etcdserverpb.ResponseHeader) *etcdserverpb.AuthRoleRevokePermissionResponse {
+		return &etcdserverpb.AuthRoleRevokePermissionResponse{Header: h}
+	})
+}
+
+func (g *grpcAuth) UserGet(ctx context.Context, m *etcdserverpb.AuthUserGetRequest) (*etcdserverpb.AuthUserGetResponse, error) {
+	names, err := g.s.authUserGet(ctx, grpcUser(ctx), m.GetName())
+	if err != nil {
+		return nil, err
+	}
+	return &etcdserverpb.AuthUserGetResponse{Header: g.s.currentHeader().message(), Roles: names}, nil
+}
+
+func (g *grpcAuth) UserList(ctx context.Context, _ *etcdserverpb.AuthUserListRequest) (*etcdserverpb.AuthUserListResponse, error) {
+	names, err := g.s.authUserList(ctx, grpcUser(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return &etcdserverpb.AuthUserListResponse{Header: g.s.currentHeader().message(), Users: names}, nil
+}
+
+func (g *grpcAuth) RoleList(ctx context.Context, _ *etcdserverpb.AuthRoleListRequest) (*etcdserverpb.AuthRoleListResponse, error) {
+	names, err := g.s.authRoleList(ctx, grpcUser(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return &etcdserverpb.AuthRoleListResponse{Header: g.s.currentHeader().message(), Roles: names}, nil
+}
+
+func (g *grpcAuth) RoleGet(ctx context.Context, m *etcdserverpb.AuthRoleGetRequest) (*etcdserverpb.AuthRoleGetResponse, error) {
+	perms, err := g.s.authRoleGet(ctx, grpcUser(ctx), m.GetRole())
+	if err != nil {
+		return nil, err
+	}
+	out := &etcdserverpb.AuthRoleGetResponse{Header: g.s.currentHeader().message()}
+	for _, p := range perms {
+		out.Perm = append(out.Perm, &authpb.Permission{PermType: authpb.Permission_Type(p.kind), Key: p.key, RangeEnd: p.end})
+	}
+	return out, nil
 }

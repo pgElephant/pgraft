@@ -72,6 +72,28 @@ Reading keys and values, for superusers and roles with a grant:
 - `pgraft.kv_watch_prefix(text, bigint, bigint, integer, boolean)`
 - `pgraft.lease_time_to_live(bigint)`
 
+Users and roles of [clients of the etcd API](#client-users-and-roles), for
+superusers and roles with a grant. A role that may call these can give itself
+full access over the client port:
+
+- `pgraft.auth_enable()`
+- `pgraft.auth_disable()`
+- `pgraft.auth_status()`
+- `pgraft.auth_user_add(text)`
+- `pgraft.auth_user_add(text, text)`
+- `pgraft.auth_user_password(text, text)`
+- `pgraft.auth_user_delete(text)`
+- `pgraft.auth_user_grant(text, text)`
+- `pgraft.auth_user_revoke(text, text)`
+- `pgraft.auth_user_list()`
+- `pgraft.auth_role_add(text)`
+- `pgraft.auth_role_delete(text)`
+- `pgraft.auth_role_grant(text, text, text, boolean)`
+- `pgraft.auth_role_grant(text, text, text, text)`
+- `pgraft.auth_role_revoke(text, text, boolean)`
+- `pgraft.auth_role_revoke(text, text, text)`
+- `pgraft.auth_role_list()`
+
 Changing the cluster or the store, for superusers and roles with a grant:
 
 - `pgraft.init()`
@@ -1342,8 +1364,9 @@ SELECT * FROM pgraft.lease_list();
 ## Snapshot Files
 
 A snapshot file holds the whole key/value store of a node at one revision:
-the keys with their revisions, the leases and the history. It is a backup
-of the store, from which a new cluster can be started; see
+the keys with their revisions, the leases, the history, and the
+[client users and roles](#client-users-and-roles) with their hashed passwords.
+It is a backup of the store, from which a new cluster can be started; see
 [Starting a New Cluster from a Snapshot](../operations/index.md#starting-a-new-cluster-from-a-snapshot).
 
 ### `pgraft.snapshot_export(path, consistent)`
@@ -1380,7 +1403,8 @@ SELECT * FROM pgraft.snapshot_export('/backup/kv-20250101.snap', consistent => t
   behind, or an empty one with the final name; `pgraft.snapshot_verify()`
   refuses both
 - The file is readable by the operating system user of the server only. It
-  is not encrypted, and holds every key and value
+  is not encrypted, and holds every key and value, and the hashed
+  passwords of the client users, which can be used to guess weak ones
 - The store with its history can have at most 1 GB less 64 kB.
   `pgraft.kv_compact()` drops history
 - Fails on a node that does not know the ID of its cluster yet
@@ -1412,6 +1436,47 @@ FROM pgraft.snapshot_verify('/backup/kv-20250101.snap');
 - Raises an error if the file is incomplete, was changed, or has a format
   version this release does not know
 - The checksum finds damage. It does not show who wrote the file
+
+---
+
+## Client Users and Roles
+
+Users and roles of clients of the [etcd API](etcd-api.md). They have nothing
+to do with the roles of PostgreSQL, and do not limit what SQL can do.
+[Users and Roles in the Store](configuration.md#users-and-roles-in-the-store)
+describes what they mean, how they go together with the password and access
+files, and how to keep a password out of the server log.
+
+Changes are made on the leader and are raft entries. A function returns `true`
+once this node has applied the change, and raises an error if the change is
+refused, or not confirmed within `pgraft.write_timeout`; in that case it may
+still take effect.
+
+| Function | Description |
+|----------|-------------|
+| `pgraft.auth_enable()` | Check clients against the users, on every member. Needs a user `root` with the role `root` |
+| `pgraft.auth_disable()` | Go back to the files of each member. The users are kept |
+| `pgraft.auth_user_add(name [, password])` | Add a user; without a password it can only use a certificate |
+| `pgraft.auth_user_password(name, password)` | Set another password, which ends the user's tokens, watches and keepalives |
+| `pgraft.auth_user_delete(name)` | Delete a user |
+| `pgraft.auth_user_grant(name, role)` | Give a user a role |
+| `pgraft.auth_user_revoke(name, role)` | Take it away |
+| `pgraft.auth_role_add(role)` | Add a role |
+| `pgraft.auth_role_delete(role)` | Delete a role, and take it from the users that have it |
+| `pgraft.auth_role_grant(role, permission, key [, prefix boolean])` | Allow a role to `read`, `write` or `readwrite` a key or, with `prefix`, every key that starts with it. An empty prefix is every key. Replaces the permission the role has for the same keys |
+| `pgraft.auth_role_grant(role, permission, key, range_end text)` | The same for the keys from `key` on and before `range_end` |
+| `pgraft.auth_role_revoke(role, key [, prefix boolean])`, `pgraft.auth_role_revoke(role, key, range_end text)` | Take away the permission that was granted for exactly these keys |
+
+A password may be given in clear text or hashed, in the form
+`pbkdf2-sha256$iterations$salt$hash`.
+
+These show what this node has:
+
+| Function | Columns |
+|----------|---------|
+| `pgraft.auth_status()` | `enabled`, `revision` (the number of changes so far), `users`, `roles` |
+| `pgraft.auth_user_list()` | `name`, `has_password`, `roles` |
+| `pgraft.auth_role_list()` | `role`, `permission`, `key`, `range_end` (`NULL` for a single key), `open_end` (every key from `key` on). A role without permissions has one row |
 
 ---
 
@@ -1587,7 +1652,7 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | Column        | Type    | Description |
 |---------------|---------|-------------|
 | command_id    | bigint  | Unique id of the command |
-| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, `kv_txn` (also for `kv_put_if`, `kv_delete_if` and `kv_delete_prefix`), `lease_grant`, `lease_revoke`, ... |
+| command_type  | text    | `add_node`, `remove_node`, `add_learner`, `promote_learner`, `transfer_leadership`, `kv_put`, `kv_delete`, `kv_txn` (also for `kv_put_if`, `kv_delete_if` and `kv_delete_prefix`), `lease_grant`, `lease_revoke`, `auth`, ... |
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
 | node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied; `NULL` before that if none was named) |
@@ -1799,6 +1864,7 @@ SELECT pgraft.get_applied_index();
 | Key-Value Store      | `pgraft.kv_*` functions                                                |
 | Leases               | `pgraft.lease_*` functions                                             |
 | Snapshot Files       | `pgraft.snapshot_export`, `pgraft.snapshot_verify`                     |
+| Client Users         | `pgraft.auth_*` functions                                              |
 | Diagnostics          | `pgraft.get_command_status`, `pgraft.get_queue_status`, `pgraft.get_stats` |
 
 ---

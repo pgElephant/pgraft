@@ -33,14 +33,16 @@ typedef enum
 	COMMAND_LEASE_REVOKE = 13,
 	COMMAND_ADD_LEARNER = 20,
 	COMMAND_PROMOTE_LEARNER = 21,
-	COMMAND_KV_COMPACT = 30		/* compaction of the store's history */
+	COMMAND_KV_COMPACT = 30,	/* compaction of the store's history */
+	COMMAND_AUTH = 40			/* change of the client users and roles */
 }			COMMAND_TYPE;
 
 /* Commands that carry a raft entry for the key/value store */
 #define PGRAFT_IS_KV_COMMAND_TYPE(type) \
 	((type) == COMMAND_KV_PUT || (type) == COMMAND_KV_DELETE || \
 	 (type) == COMMAND_KV_TXN || (type) == COMMAND_KV_COMPACT || \
-	 (type) == COMMAND_LEASE_GRANT || (type) == COMMAND_LEASE_REVOKE)
+	 (type) == COMMAND_LEASE_GRANT || (type) == COMMAND_LEASE_REVOKE || \
+	 (type) == COMMAND_AUTH)
 
 /* Commands that change the membership and carry the member in node_id */
 #define PGRAFT_IS_MEMBERSHIP_COMMAND(type) \

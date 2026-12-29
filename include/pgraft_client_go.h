@@ -39,6 +39,20 @@
 #define PGRAFT_CLIENT_LEASE_EXISTS	8	/* a grant of a lease there is */
 #define PGRAFT_CLIENT_DENIED		9	/* it would touch keys it may not */
 #define PGRAFT_CLIENT_LONG_KEY		10	/* a member lacks support for the key */
+#define PGRAFT_CLIENT_AUTH			40	/* plus one of the codes below */
+
+/* Why a change of the users and roles, or a write under them, was refused */
+#define PGRAFT_AUTH_CHANGED			1	/* the rights were checked before a change */
+#define PGRAFT_AUTH_USER_EXISTS		2
+#define PGRAFT_AUTH_NO_USER			3
+#define PGRAFT_AUTH_ROLE_EXISTS		4
+#define PGRAFT_AUTH_NO_ROLE			5
+#define PGRAFT_AUTH_NOT_GRANTED		6	/* the user does not have the role */
+#define PGRAFT_AUTH_NO_PERMISSION	7	/* the role has no such permission */
+#define PGRAFT_AUTH_NO_ROOT_USER	8
+#define PGRAFT_AUTH_NO_ROOT_ROLE	9
+#define PGRAFT_AUTH_INVALID			10	/* would leave nobody to manage them */
+#define PGRAFT_AUTH_TOO_LARGE		11
 
 /* One request.  data is malloc'd, followed by a NUL, and the worker frees it. */
 typedef struct pgraft_client_request

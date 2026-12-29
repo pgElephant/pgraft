@@ -101,6 +101,8 @@ typedef void (*pgraft_go_raise_cluster_version_func) (void);
 static pgraft_go_raise_cluster_version_func pgraft_go_raise_cluster_version_ptr = NULL;
 typedef void (*pgraft_go_client_report_func) (const pgraft_client_store_report *report);
 static pgraft_go_client_report_func pgraft_go_client_report_ptr = NULL;
+typedef void (*pgraft_go_auth_load_func) (const char *data, unsigned long len);
+static pgraft_go_auth_load_func pgraft_go_auth_load_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -154,6 +156,7 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_set_cluster_version_ptr = NULL;
 	pgraft_go_raise_cluster_version_ptr = NULL;
 	pgraft_go_client_report_ptr = NULL;
+	pgraft_go_auth_load_ptr = NULL;
 }
 
 /*
@@ -1114,6 +1117,22 @@ pgraft_go_raise_cluster_version(void)
 			dlsym(go_lib_handle, "pgraft_go_raise_cluster_version");
 	if (pgraft_go_raise_cluster_version_ptr != NULL)
 		pgraft_go_raise_cluster_version_ptr();
+}
+
+/*
+ * Replace the users and roles the Go layer checks clients against; data is
+ * copied.  Raises an ERROR if the library cannot take them, as it would go on
+ * with rights that have been withdrawn.
+ */
+void
+pgraft_go_auth_load(const char *data, size_t len)
+{
+	if (pgraft_go_auth_load_ptr == NULL && pgraft_go_is_loaded())
+		pgraft_go_auth_load_ptr = (pgraft_go_auth_load_func)
+			dlsym(go_lib_handle, "pgraft_go_auth_load");
+	if (pgraft_go_auth_load_ptr == NULL)
+		elog(ERROR, "pgraft: the Go library has no support for client users");
+	pgraft_go_auth_load_ptr(data, (unsigned long) len);
 }
 
 int

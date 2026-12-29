@@ -13,6 +13,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -192,6 +193,9 @@ type watchResponse struct {
 	Events          []watchEvent    `json:"events,omitempty"`
 }
 
+// watchDenied is why a watch is refused, or ended later.
+var watchDenied = "rpc error: code = PermissionDenied desc = " + errPermissionDenied.message
+
 // noWatchID is the ID in answers that belong to no watch.
 const noWatchID = -1
 
@@ -232,7 +236,8 @@ type watchStream struct {
 	reply   func(*watchResponse) error
 	watches []*watch // in the order they were created
 	nextID  int64
-	asked   bool // a progress request has not been answered
+	asked   bool  // a progress request has not been answered
+	checked int64 // revision of the users and roles the watches were checked with
 }
 
 func (s *clientServer) serveWatch(ctx context.Context, st *clientStream) error {
@@ -252,6 +257,15 @@ func serveWatches[T any](ctx context.Context, s *clientServer, user string, mess
 	progress := time.NewTicker(watchProgressInterval / 10)
 	defer progress.Stop()
 	for {
+		// The users and roles first: a change of them ends what is no
+		// longer allowed also while there is nothing to tell.
+		authChanged := s.cfg.auth.store.watch()
+		if err := w.checkAccess(ctx); err != nil {
+			return err
+		}
+		if messages == nil && len(w.watches) == 0 {
+			return nil
+		}
 		// Look at the hub first, so that no change after it is missed.
 		position, moved := s.hub.state()
 		busy, err := w.advance(ctx, position)
@@ -276,9 +290,6 @@ func serveWatches[T any](ctx context.Context, s *clientServer, user string, mess
 			if !open {
 				// The client only listens from now on.
 				messages = nil
-				if len(w.watches) == 0 {
-					return nil
-				}
 				continue
 			}
 			m, err := decode(msg)
@@ -289,6 +300,7 @@ func serveWatches[T any](ctx context.Context, s *clientServer, user string, mess
 				return err
 			}
 		case <-moved:
+		case <-authChanged:
 		case <-more:
 		case <-progress.C:
 			if err := w.notifyProgress(); err != nil {
@@ -298,6 +310,27 @@ func serveWatches[T any](ctx context.Context, s *clientServer, user string, mess
 			return ctx.Err()
 		}
 	}
+}
+
+// checkAccess ends the watches the client may not have any more, and returns an
+// error if its login has ended.  It costs little while nothing has changed.
+func (w *watchStream) checkAccess(ctx context.Context) error {
+	access := w.s.cfg.auth.accessOf(w.user)
+	if access.revision == w.checked {
+		return nil
+	}
+	if err := checkLogin(ctx, access); err != nil {
+		return err
+	}
+	w.checked = access.revision
+	for _, v := range slices.Clone(w.watches) {
+		if access.checkRead(v.span) != nil {
+			if err := w.end(v, &watchResponse{WatchID: v.id, Canceled: true, CancelReason: watchDenied}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (w *watchStream) send(r *watchResponse, revision int64) error {
@@ -394,7 +427,7 @@ func (w *watchStream) create(ctx context.Context, m *watchCreate) error {
 			CancelReason: reason}, w.s.raft.revision())
 	}
 	if w.s.cfg.auth.accessOf(w.user).checkRead(v.span) != nil {
-		return refuse("rpc error: code = PermissionDenied desc = " + errPermissionDenied.message)
+		return refuse(watchDenied)
 	}
 	if !v.span.single() && !v.span.fromKey() && string(v.span.key) >= string(v.span.end) {
 		return refuse("mvcc: watcher range is empty")
@@ -446,14 +479,21 @@ func (w *watchStream) create(ctx context.Context, m *watchCreate) error {
 	if compacted != 0 {
 		return w.end(v, &watchResponse{WatchID: v.id, Canceled: true, CompactRevision: compacted})
 	}
-	return w.tell(v, first)
+	return w.tell(ctx, v, first)
 }
 
 // tell sends a watch those changes of a batch that it is to be told about.
-func (w *watchStream) tell(v *watch, b watchBatch) error {
+func (w *watchStream) tell(ctx context.Context, v *watch, b watchBatch) error {
 	events := v.pick(b.events)
 	v.position = max(v.position, b.upto)
 	if len(events) == 0 {
+		return nil
+	}
+	// They may have been written after a change of the users and roles.
+	if err := w.checkAccess(ctx); err != nil {
+		return err
+	}
+	if !slices.Contains(w.watches, v) {
 		return nil
 	}
 	v.lastAnswered = time.Now()
@@ -466,7 +506,7 @@ func (w *watchStream) advance(ctx context.Context, position int64) (bool, error)
 	busy := false
 	// A watch may end in the course of this.
 	for _, v := range append([]*watch(nil), w.watches...) {
-		if v.position >= position {
+		if v.position >= position || !slices.Contains(w.watches, v) {
 			continue
 		}
 		b, kept := w.s.hub.after(v.position)
@@ -485,7 +525,7 @@ func (w *watchStream) advance(ctx context.Context, position int64) (bool, error)
 				continue
 			}
 		}
-		if err := w.tell(v, b); err != nil {
+		if err := w.tell(ctx, v, b); err != nil {
 			return false, err
 		}
 		if v.position < position {

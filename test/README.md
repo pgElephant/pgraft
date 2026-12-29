@@ -101,6 +101,14 @@ not implemented, authentication, TLS and the choice of the protocol, watches
 and keepalives as streams, stop with streams open, clients that send too much,
 too little or nothing, a panic in a handler, and deeply nested transactions.
 
+`client_auth_test.go` covers the client users and roles of the store: the
+password hash against published values, which keys a set of permissions covers,
+which clients get in with and without files, when a token and a remembered
+password end, a write whose rights change on the way, the requests and the raft
+entries of the `/v3/auth` calls, running watches that lose their user or role,
+and the same over gRPC, where a password that has to be hashed must not hold up
+the connection.
+
 ## Regression tests
 
 `make installcheck` runs the pg_regress suite in `test/sql` against a
@@ -144,6 +152,9 @@ checks:
   the deletes a watch reports
 - snapshot files: what the export returns and the check shows, that a file
   is never replaced, relative paths, and the privileges both functions need
+- the client users and roles: every function, what is refused, that `root`
+  cannot be locked out while they are enabled, and that no function shows a
+  password
 - what the status functions and views report on a healthy node, and that
   those that report the same fact agree
 - membership: arguments that are refused, repeated calls, and a learner
@@ -300,12 +311,13 @@ running server.
 | `041_etcd_restart.pl` | a restarted member refuses reads on the client port until it has caught up, also after a restart of all nodes without a write; a watch from the current revision after the history was dropped |
 | `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |
 | `043_metrics.pl` | `GET /metrics` agrees with the SQL views, follows `pgraft.client_api_metrics`, shows no key or password, and answers on a member without a leader that has not caught up |
-| `044_etcd_go_client.pl` | etcd's official Go client on three nodes: reads, writes, transactions, errors, watches, leases, locks and elections; writes, watches, locks and elections also while leadership is transferred and while the leader crashes; skipped if there is no `go` |
+| `044_etcd_go_client.pl` | etcd's official Go client on three nodes: reads, writes, transactions, errors, watches, leases, users and roles, locks and elections; writes, watches, locks and elections also while leadership is transferred and while the leader crashes; skipped if there is no `go` |
+| `045_etcd_auth.pl` | client users and roles of the store on three nodes: each right and its loss for a connected client, tokens and watches that end, users of the files next to them, a snapshot, a restart and a crash, a damaged section of the saved store, and no password in clear text in a log or raft file |
 | `050_upgrade_2x.pl` | nodes that start on the files of 2.x, at different points of the raft log, with and without a compacted log, a full store and damaged files, come to the same keys, values and revisions; a node of 2.x is refused |
 | `051_rolling_upgrade.pl` | three nodes upgraded one at a time from an older build while a client writes, with a downgrade and changes of leader on the way: the cluster version goes up after the last one, no write is lost, and an older build is refused from then on, with its own data and as a new member |
 | `052_cluster_version.pl` | a member that has never started holds the cluster version back until it is removed, and does not lower it when it is added again |
 | `060_long_keys.pl` | keys longer than 255 bytes are refused, over SQL and the client port, while a member runs a build without support for them; afterwards they are the same on every node over a snapshot, a restart and a crash, with leases, watches and a client limited to a long prefix |
-| `061_snapshot_file.pl` | a snapshot exported under load starts a new cluster on two of three nodes while a member of the old one still runs; damaged files, the old token, a node with raft state and members with another file or none are refused; a restart with the setting still on; a node added later |
+| `061_snapshot_file.pl` | a snapshot exported under load starts a new cluster on two of three nodes while a member of the old one still runs; damaged files, the old token, a node with raft state and members with another file or none are refused; a restart with the setting still on; the client users of the file; a node added later |
 | `070_chaos.pl` | random faults, several at a time, while clients read and write on every node; the recorded history is linearizable, and at the end all nodes hold the same data and every confirmed write; see [below](#random-faults) |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
@@ -338,6 +350,10 @@ skips the tests that need a change of leader:
 cd test/etcd/client
 go test -v . -endpoints http://127.0.0.1:2379 -user app -password secret
 ```
+
+The test of users and roles enables them for a moment. It is skipped without
+`-auth`, which is for a cluster that has none, and a client that may manage
+them, such as one of the password file without a limit.
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.

@@ -108,6 +108,10 @@ rest is the same everywhere.
 
     Both files must not be accessible to others.
 
+    Users can be kept in the store instead, and then changed without a
+    restart; see
+    [Users and Roles in the Store](configuration.md#users-and-roles-in-the-store).
+
 - **Certificates instead of a password.** Set
   `pgraft.client_api_trusted_ca_file` and `pgraft.client_api_cert_auth = on`,
   leave out the password file, and give Patroni `cert` and `key` below. The

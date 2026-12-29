@@ -48,6 +48,7 @@
 #include "../include/pgraft_stats.h"
 #include "../include/pgraft_read.h"
 #include "../include/pgraft_client.h"
+#include "../include/pgraft_auth.h"
 #include "../include/pgraft_lease.h"
 #include "../include/pgraft_version.h"
 
@@ -513,12 +514,14 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 		case COMMAND_KV_COMPACT:
 		case COMMAND_LEASE_GRANT:
 		case COMMAND_LEASE_REVOKE:
+		case COMMAND_AUTH:
 			{
 				const char *opname = (cmd->type == COMMAND_KV_PUT) ? "PUT" :
 					(cmd->type == COMMAND_KV_DELETE) ? "DELETE" :
 					(cmd->type == COMMAND_KV_TXN) ? "TXN" :
 					(cmd->type == COMMAND_KV_COMPACT) ? "COMPACT" :
-					(cmd->type == COMMAND_LEASE_GRANT) ? "LEASE GRANT" : "LEASE REVOKE";
+					(cmd->type == COMMAND_LEASE_GRANT) ? "LEASE GRANT" :
+					(cmd->type == COMMAND_LEASE_REVOKE) ? "LEASE REVOKE" : "AUTH";
 				char	   *payload;
 
 				elog(DEBUG1, "pgraft: processing KV %s for key=%s", opname, cmd->kv_key);
@@ -546,6 +549,14 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 					cmd->status = COMMAND_STATUS_FAILED;
 					strlcpy(cmd->error_message, PGRAFT_KV_LONG_KEY_REFUSAL,
 							sizeof(cmd->error_message));
+				}
+				else if (pgraft_go_is_loaded() && cmd->type == COMMAND_AUTH &&
+						 !pgraft_go_cluster_supports(PGRAFT_FEATURE_AUTH_STORE))
+				{
+					/* One that skips the entry would not enforce the rights. */
+					cmd->status = COMMAND_STATUS_FAILED;
+					snprintf(cmd->error_message, sizeof(cmd->error_message),
+							 "not every member is known to support client users in the store");
 				}
 				else if (pgraft_go_is_loaded())
 				{
@@ -639,6 +650,7 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 			pgraft_lease_load();
 			pgraft_go_lease_changed();
 			pgraft_version_load();
+			pgraft_auth_load();
 			free(slot->payload);
 			slot->payload = NULL;
 			pgraft_record_applied_index(slot->raft_index);
@@ -1321,6 +1333,9 @@ pgraft_main(Datum main_arg)
 		elog(LOG, "pgraft: background worker Go library already loaded");
 	}
 	
+	/* The client port, which is configured next, asks who its clients are. */
+	pgraft_auth_load();
+
 	/* Initialize Raft in the background worker (not in client backend) */
 	elog(LOG, "pgraft: background worker initializing raft consensus");
 	if (pgraft_init_from_gucs() != 0)

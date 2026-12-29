@@ -190,7 +190,7 @@ func newClientServer(cfg *clientConfig, queue *workerQueue, leader func() uint64
 func (s *clientServer) clientRoutes() []clientRoute {
 	return append(append([]clientRoute{
 		{method: http.MethodGet, path: "/health", handle: s.serveHealth},
-	}, s.metricsRoutes()...), s.etcdRoutes()...)
+	}, s.metricsRoutes()...), append(s.etcdRoutes(), s.authRoutes()...)...)
 }
 
 func (s *clientServer) addRoute(r clientRoute) {
@@ -396,9 +396,13 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn, _ := r.Context().Value(connectionKey{}).(*limitedConn)
-	user, err := s.admit(r, conn, route.public, route.usesStore)
+	// Checking a password can take a while, and have to wait.
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.requestTimeout)
+	login, err := s.admit(ctx, credentialsOf(r), r.RemoteAddr, conn, route.public, route.usesStore)
+	cancel()
+	rc.SetWriteDeadline(time.Now().Add(s.cfg.requestTimeout))
 	if err != nil {
-		if err == errBadToken && s.cfg.auth.users != nil {
+		if err == errBadToken && s.cfg.auth.passwords() {
 			tw.Header().Set("WWW-Authenticate", `Basic realm="pgraft"`)
 		}
 		s.sendError(tw, err)
@@ -406,36 +410,37 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !route.public {
 		rc.SetReadDeadline(time.Now().Add(s.cfg.requestTimeout))
+		r = r.WithContext(withLogin(r.Context(), login))
 	}
 	if route.stream != nil {
 		stream = true
 		s.requests.streams.Add(1)
 		defer s.requests.streams.Add(-1)
-		s.serveStream(tw, r, rc, user, route.stream)
+		s.serveStream(tw, r, rc, login.user, route.stream)
 	} else {
-		s.serveRequest(tw, r, rc, user, route)
+		s.serveRequest(tw, r, rc, login.user, route)
 	}
 }
 
-// admit authenticates the sender of a request, whose name it returns, unless
-// the request is public, and refuses what needs the store until that is there.
-// Of r only the headers, the address and the TLS state count.
-func (s *clientServer) admit(r *http.Request, conn *limitedConn, public, usesStore bool) (string, error) {
-	user := ""
+// admit authenticates the sender of a request, unless the request is public,
+// and refuses what needs the store until that is there.
+func (s *clientServer) admit(ctx context.Context, c clientCredentials, from string, conn *limitedConn,
+	public, usesStore bool) (login clientLogin, err error) {
 	if !public {
-		var ok bool
-		if user, ok = s.cfg.auth.authenticate(r, time.Now()); !ok {
-			s.noise.log("refused a client request from %s: no valid certificate, password or token", r.RemoteAddr)
-			return "", errBadToken
+		if login, err = s.cfg.auth.authenticate(ctx, c, time.Now()); err != nil {
+			if err == errBadToken {
+				s.noise.log("refused a client request from %s: no valid certificate, password or token", from)
+			}
+			return clientLogin{}, err
 		}
 		if conn != nil {
 			conn.authenticated()
 		}
 	}
 	if usesStore && !s.caughtUp.Load() {
-		return "", errNotCaughtUp
+		return login, errNotCaughtUp
 	}
-	return user, nil
+	return login, nil
 }
 
 func (s *clientServer) serveRequest(w *trackingWriter, r *http.Request, rc *http.ResponseController, user string, route clientRoute) {

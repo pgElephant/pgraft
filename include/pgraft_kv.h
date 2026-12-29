@@ -191,6 +191,17 @@ typedef struct pgraft_kv_history
 } pgraft_kv_history_t;
 
 /*
+ * The client users and roles, in the form of an image; only pgraft_auth.c
+ * looks inside.  data is invalid and len 0 while there never were any.
+ */
+typedef struct pgraft_kv_auth
+{
+	dsa_pointer data;
+	size_t		len;
+	int64_t		revision;		/* number of changes made to them */
+} pgraft_kv_auth_t;
+
+/*
  * The outcome of a transaction, kept for the backend that waits for it.
  *
  * Every node works out the same outcome when it applies the entry, but only
@@ -238,6 +249,7 @@ typedef struct pgraft_kv_store
 	pgraft_kv_history_t history;	/* Recent changes */
 
 	pgraft_kv_lease_table_t leases;
+	pgraft_kv_auth_t auth;
 
 	/* Statistics */
 	int64_t		puts;				/* Number of PUT operations */
@@ -599,6 +611,7 @@ typedef struct pgraft_kv_txn_result
 #define PGRAFT_KV_NO_LEASE			(-7)
 #define PGRAFT_KV_LEASE_EXISTS		(-8)
 #define PGRAFT_KV_DENIED			(-9)	/* a lease the client may not use */
+#define PGRAFT_KV_AUTH_REFUSED		(-10)	/* see pgraft_auth.h */
 
 /* Key/Value store functions */
 void		pgraft_kv_init_shared_memory(void);
@@ -819,6 +832,19 @@ char	   *pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn);
 int			pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id);
 int			pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 								bool want_items, pgraft_kv_txn_result_t *result);
+
+/*
+ * The client users and roles as the store keeps them, for pgraft_auth.c:
+ * their revision, a palloc'd copy or NULL if there never were any, their
+ * replacement by a committed change, and the change queued for the worker.
+ * Replacing returns PGRAFT_KV_OK, or PGRAFT_KV_NO_MEMORY with nothing changed.
+ */
+int64_t		pgraft_kv_auth_revision(void);
+char	   *pgraft_kv_get_auth(size_t *len);
+int			pgraft_kv_set_auth(const char *data, size_t len, int64_t revision,
+							   int64_t log_index);
+void		pgraft_kv_queue_auth(char *payload, size_t payload_len,
+								 const char *client_id);
 
 /*
  * Whether the store has room for a transaction, whichever branches it takes,

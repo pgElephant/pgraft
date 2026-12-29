@@ -71,6 +71,9 @@ func TestGRPCErrorsAreThoseOfEtcd(t *testing.T) {
 		rpctypes.ErrGRPCNoSpace, rpctypes.ErrGRPCLeaseNotFound, rpctypes.ErrGRPCLeaseExist, rpctypes.ErrGRPCLeaseTTLTooLarge,
 		rpctypes.ErrGRPCRequestTooLarge, rpctypes.ErrGRPCRequestTooManyRequests, rpctypes.ErrGRPCAuthFailed,
 		rpctypes.ErrGRPCPermissionDenied, rpctypes.ErrGRPCAuthNotEnabled, rpctypes.ErrGRPCInvalidAuthToken,
+		rpctypes.ErrGRPCUserEmpty, rpctypes.ErrGRPCRoleEmpty, rpctypes.ErrGRPCPermissionNotGiven, rpctypes.ErrGRPCInvalidAuthMgmt,
+		rpctypes.ErrGRPCUserNotFound, rpctypes.ErrGRPCRoleNotFound, rpctypes.ErrGRPCUserAlreadyExist, rpctypes.ErrGRPCRoleAlreadyExist,
+		rpctypes.ErrGRPCRoleNotGranted, rpctypes.ErrGRPCPermissionNotGranted, rpctypes.ErrGRPCRootUserNotExist, rpctypes.ErrGRPCRootRoleNotExist,
 		rpctypes.ErrGRPCNoLeader, rpctypes.ErrGRPCStopped, rpctypes.ErrGRPCTimeout, rpctypes.ErrGRPCTimeoutDueToLeaderFail,
 	} {
 		known[status.Convert(err).Message()] = status.Code(err)
@@ -80,7 +83,10 @@ func TestGRPCErrorsAreThoseOfEtcd(t *testing.T) {
 		errEmptyKey, errNoOperation, errValueProvided, errLeaseProvided, errTooManyOps, errDuplicateKey, errCompacted,
 		errFutureRevision, errNoSpace, errLeaseNotFound, errLeaseExists, errLeaseTTLTooLarge, errRequestTooLarge,
 		errEntryTooLarge, errTooManyRequests, errAuthFailed, errPermissionDenied, errAuthNotEnabled, errBadToken,
-		errNoLeader, errServerStopped, errRequestTimeout, errOutcomeLost,
+		errNoLeader, errServerStopped, errRequestTimeout, errOutcomeLost, errUserEmpty, errRoleEmpty, errPermNotGiven,
+		authErrors[authUserExists], authErrors[authNoUser], authErrors[authRoleExists], authErrors[authNoRole],
+		authErrors[authNotGranted], authErrors[authNoPermission], authErrors[authNoRootUser], authErrors[authNoRootRole],
+		authErrors[authInvalid],
 	} {
 		err := s.grpcError(e)
 		if code, ok := known[status.Convert(err).Message()]; !ok || code != status.Code(err) {
@@ -144,8 +150,6 @@ func TestGRPCCalls(t *testing.T) {
 
 	_, err = auth.Authenticate(ctx, &etcdserverpb.AuthenticateRequest{Name: "a", Password: "b"})
 	wantCode(t, "authentication that is not enabled", err, codes.FailedPrecondition, errAuthNotEnabled.message)
-	_, err = auth.UserAdd(ctx, &etcdserverpb.AuthUserAddRequest{Name: "a"})
-	wantCode(t, "adding a user", err, codes.Unimplemented, "")
 	_, err = kv.Compact(ctx, &etcdserverpb.CompactionRequest{Revision: 1})
 	wantCode(t, "compaction", err, codes.Unimplemented, "")
 	_, err = kv.Range(ctx, &etcdserverpb.RangeRequest{})

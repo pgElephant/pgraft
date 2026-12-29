@@ -1171,6 +1171,8 @@ pgraft_command_type_name(COMMAND_TYPE type)
 			return "lease_grant";
 		case COMMAND_LEASE_REVOKE:
 			return "lease_revoke";
+		case COMMAND_AUTH:
+			return "auth";
 		case COMMAND_TRANSFER_LEADERSHIP:
 			return "transfer_leadership";
 	}

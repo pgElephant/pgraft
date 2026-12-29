@@ -341,6 +341,13 @@ func proposeAsLeader(ctx context.Context, entry []byte) error {
 	if err := checkMembersSupport(clientMembers, getConfState(), raftConfig.ID); err != nil {
 		return err
 	}
+	if needsAuthStore(entry) {
+		if ids := membersLacking(featureAuthStore); len(ids) > 0 {
+			refusedForMembers.log("refused a write of the client port: nodes %v do not support the "+
+				"client users and roles of the store; upgrade them, or remove them from the cluster", ids)
+			return errMembersLack
+		}
+	}
 	if _, err := clientQueue.do(ctx, workerReqCheck, entry, 0); err != nil {
 		var refused *workerError
 		if !errors.As(err, &refused) {

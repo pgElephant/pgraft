@@ -114,6 +114,25 @@ SELECT pgraft.stats_reset();
 SELECT pgraft.snapshot_export('/nonexistent/snapshot');
 SELECT pgraft.snapshot_verify('/nonexistent/snapshot');
 
+-- So is everything about the client users.
+SELECT pgraft.auth_enable();
+SELECT pgraft.auth_disable();
+SELECT * FROM pgraft.auth_status();
+SELECT pgraft.auth_user_add('u');
+SELECT pgraft.auth_user_add('u', 'p');
+SELECT pgraft.auth_user_password('u', 'p');
+SELECT pgraft.auth_user_delete('u');
+SELECT pgraft.auth_user_grant('u', 'r');
+SELECT pgraft.auth_user_revoke('u', 'r');
+SELECT * FROM pgraft.auth_user_list();
+SELECT pgraft.auth_role_add('r');
+SELECT pgraft.auth_role_delete('r');
+SELECT pgraft.auth_role_grant('r', 'read', 'k');
+SELECT pgraft.auth_role_grant('r', 'read', 'k', 'l');
+SELECT pgraft.auth_role_revoke('r', 'k');
+SELECT pgraft.auth_role_revoke('r', 'k', 'l');
+SELECT * FROM pgraft.auth_role_list();
+
 RESET ROLE;
 
 -- What a grant to a role opens, to that role only.

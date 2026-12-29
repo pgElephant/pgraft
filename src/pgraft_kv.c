@@ -28,6 +28,7 @@
 #include "port/pg_crc32c.h"
 #include "mb/pg_wchar.h"
 
+#include "../include/pgraft_auth.h"
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_kv_v1.h"
 #include "../include/pgraft_version.h"
@@ -93,13 +94,16 @@ static dsa_area *kv_area = NULL;
 #define PGRAFT_KV_LEASES_MIN		64
 
 /*
- * Image header.  revision is the store revision.  Two sections can follow the
- * entries: the leases, and the history (see pgraft_kv_file_event).  Their
- * fields are zero in an image that has none, also in one written before there
- * were any.  A compact_revision of zero stands for "nothing before the next
- * revision", which is what an image without a history knows.  cluster_id is
- * 0 in an image of a node that does not know the cluster ID, and
- * cluster_version while no version has been agreed.
+ * Image header.  revision is the store revision.  Three sections can follow the
+ * entries: the leases, the history (see pgraft_kv_file_event), and the client
+ * users and roles, whose form only pgraft_auth.c knows.  The fields of the
+ * first two are zero in an image that has none, also in one written before
+ * there were any.  The last one has no field: it is what lies between the
+ * history and the checksum, which may be nothing.  A compact_revision of zero
+ * stands for "nothing before the next revision", which is what an image
+ * without a history knows.  cluster_id is 0 in an image of a node that does
+ * not know the cluster ID, and cluster_version while no version has been
+ * agreed.
  */
 typedef struct pgraft_kv_file_header
 {
@@ -3121,11 +3125,101 @@ pgraft_kv_install_history_locked(pgraft_kv_store_t *store,
 }
 
 /*
+ * Copy the client users and roles of an image into the store's memory area.
+ * Returns PGRAFT_KV_OK or PGRAFT_KV_NO_MEMORY.
+ */
+static int
+pgraft_kv_build_auth(const char *data, size_t len, pgraft_kv_auth_t *auth)
+{
+	memset(auth, 0, sizeof(*auth));
+	auth->data = InvalidDsaPointer;
+	if (len == 0)
+		return PGRAFT_KV_OK;
+
+	auth->data = dsa_allocate_extended(kv_area, len, DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	if (auth->data == InvalidDsaPointer)
+		return PGRAFT_KV_NO_MEMORY;
+	memcpy(dsa_get_address(kv_area, auth->data), data, len);
+	auth->len = len;
+	(void) pgraft_auth_check(data, len, &auth->revision);
+	return PGRAFT_KV_OK;
+}
+
+/* Replace those of the store.  Caller holds the store lock exclusively. */
+static void
+pgraft_kv_install_auth_locked(pgraft_kv_store_t *store, const pgraft_kv_auth_t *auth)
+{
+	if (store->auth.len > 0)
+		dsa_free(kv_area, store->auth.data);
+	store->auth = *auth;
+}
+
+int64_t
+pgraft_kv_auth_revision(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int64_t		revision;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	revision = store->auth.revision;
+	LWLockRelease(store->lock);
+	return revision;
+}
+
+char *
+pgraft_kv_get_auth(size_t *len)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	char	   *data = NULL;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	*len = store->auth.len;
+	if (*len > 0)
+	{
+		data = palloc(*len);
+		memcpy(data, dsa_get_address(kv_area, store->auth.data), *len);
+	}
+	LWLockRelease(store->lock);
+	return data;
+}
+
+int
+pgraft_kv_set_auth(const char *data, size_t len, int64_t revision,
+				   int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	pgraft_kv_auth_t auth;
+
+	(void) pgraft_kv_attach();
+
+	if (pgraft_kv_build_auth(data, len, &auth) != PGRAFT_KV_OK)
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("pgraft_kv: out of shared memory storing the client users and roles")));
+		pgraft_kv_shed_history();
+		return PGRAFT_KV_NO_MEMORY;
+	}
+	Assert(auth.revision == revision);
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	pgraft_kv_install_auth_locked(store, &auth);
+	pgraft_kv_advance_applied_locked(store, log_index);
+	LWLockRelease(store->lock);
+	return PGRAFT_KV_OK;
+}
+
+/*
  * Build an image of the store: a header, the entries in key order, the
- * leases, the history and a CRC of it all.  It is taken under the store lock,
- * so it is consistent.  If applied_index is not negative it is recorded as
- * the image's applied index instead of the store's own.  *changes, if not
- * NULL, receives the store's change counter as of the image.
+ * leases, the history, the client users and roles, and a CRC of it all.  It is
+ * taken under the store lock, so it is consistent.  If applied_index is not
+ * negative it is recorded as the image's applied index instead of the store's
+ * own.  *changes, if not NULL, receives the store's change counter as of the
+ * image.
  *
  * The image is malloc'd: it may be handed to the Go layer, and it may be
  * larger than palloc allows.  Returns NULL if memory runs out.
@@ -3152,7 +3246,8 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 	LWLockAcquire(store->lock, LW_SHARED);
 
 	history_bytes = pgraft_kv_image_history_bytes(store, applied_index >= 0);
-	body_len = sizeof(hdr) + (size_t) pgraft_kv_size_locked(store) + (size_t) history_bytes;
+	body_len = sizeof(hdr) + (size_t) pgraft_kv_size_locked(store) + (size_t) history_bytes +
+		store->auth.len;
 	buf = malloc(body_len + sizeof(crc));
 	if (buf == NULL)
 	{
@@ -3185,6 +3280,9 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 	}
 	p = pgraft_kv_leases_to_image(store, p, &hdr);
 	p = pgraft_kv_write_history(store, p, history_bytes, &hdr);
+	if (store->auth.len > 0)
+		memcpy(p, dsa_get_address(kv_area, store->auth.data), store->auth.len);
+	p += store->auth.len;
 	Assert((size_t) (p - buf) == body_len);
 
 	hdr.num_entries = store->num_entries;
@@ -3326,7 +3424,8 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 	const char *prev_key = NULL;
 	uint32		prev_len = 0;
 	int64		nbytes = 0;
-	int64		i;
+	int64		auth_revision;
+	int64		i = 0;
 	pg_crc32c	crc;
 	pg_crc32c	image_crc;
 
@@ -3398,7 +3497,14 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 	if (nbytes != hdr->total_bytes)
 		goto corrupt;
 	p = pgraft_kv_check_image_leases(image + sizeof(*hdr), p, end, hdr);
-	if (p == NULL || !pgraft_kv_parse_history(hdr, p, end))
+	if (p == NULL || hdr->history_section_bytes < 0 ||
+		hdr->history_section_bytes > (int64) (end - p) ||
+		!pgraft_kv_parse_history(hdr, p, p + hdr->history_section_bytes))
+		goto corrupt;
+
+	/* What remains is the users and roles. */
+	p += hdr->history_section_bytes;
+	if (!pgraft_auth_check(p, (size_t) (end - p), &auth_revision))
 		goto corrupt;
 
 	return true;
@@ -3411,17 +3517,22 @@ corrupt:
 
 /*
  * Build, in the store's memory area, the entries and index array a parsed
- * image describes, and its leases, without touching the store.  Returns
- * PGRAFT_KV_OK, with the index array in *index_dp, its size in *capacity and
- * the leases in *leases, or PGRAFT_KV_NO_MEMORY, with nothing left allocated.
+ * image describes, its leases and its users, without touching the store.
+ * Returns PGRAFT_KV_OK, with the index array in *index_dp, its size in
+ * *capacity, the leases in *leases and the users in *auth, or
+ * PGRAFT_KV_NO_MEMORY, with nothing left allocated.
  */
 static int
-pgraft_kv_build_from_image(const char *image, const pgraft_kv_file_header *hdr,
+pgraft_kv_build_from_image(const char *image, size_t len,
+						   const pgraft_kv_file_header *hdr,
 						   dsa_pointer *index_dp, int64_t *capacity,
-						   pgraft_kv_lease_table_t *leases)
+						   pgraft_kv_lease_table_t *leases, pgraft_kv_auth_t *auth)
 {
 	dsa_pointer *index;
 	const char *p = image + sizeof(*hdr);
+	const char *auth_data = p + hdr->total_bytes + hdr->lease_section_bytes +
+		hdr->history_section_bytes;
+	size_t		auth_len = (size_t) (image + len - sizeof(pg_crc32c) - auth_data);
 	int64		i;
 
 	*index_dp = pgraft_kv_new_index(hdr->num_entries, capacity);
@@ -3469,6 +3580,14 @@ pgraft_kv_build_from_image(const char *image, const pgraft_kv_file_header *hdr,
 
 	if (pgraft_kv_build_leases(image, hdr, *index_dp, leases) != PGRAFT_KV_OK)
 	{
+		pgraft_kv_free_contents(*index_dp, hdr->num_entries);
+		*index_dp = InvalidDsaPointer;
+		return PGRAFT_KV_NO_MEMORY;
+	}
+
+	if (pgraft_kv_build_auth(auth_data, auth_len, auth) != PGRAFT_KV_OK)
+	{
+		pgraft_kv_lease_free(leases);
 		pgraft_kv_free_contents(*index_dp, hdr->num_entries);
 		*index_dp = InvalidDsaPointer;
 		return PGRAFT_KV_NO_MEMORY;
@@ -3690,6 +3809,7 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 	dsa_pointer index_dp;
 	int64_t		capacity;
 	pgraft_kv_lease_table_t leases;
+	pgraft_kv_auth_t auth;
 	char	   *image;
 	const char *current;
 	char	   *converted;
@@ -3758,7 +3878,8 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 		rc = PGRAFT_KV_REJECTED;
 
 	if (rc == PGRAFT_KV_OK)
-		rc = pgraft_kv_build_from_image(current, &hdr, &index_dp, &capacity, &leases);
+		rc = pgraft_kv_build_from_image(current, nread, &hdr, &index_dp, &capacity,
+										&leases, &auth);
 	if (rc == PGRAFT_KV_OK)
 		pgraft_kv_build_history(current, &hdr, index_dp, &history);
 	free(converted);
@@ -3768,6 +3889,7 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 
 	pgraft_kv_install_locked(store, &hdr, index_dp, capacity, &leases);
 	pgraft_kv_install_history_locked(store, &history);
+	pgraft_kv_install_auth_locked(store, &auth);
 
 	/* What was just read is what is on disk. */
 	pg_atomic_write_u64(&store->saved_changes,
@@ -3877,6 +3999,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 	dsa_pointer index_dp;
 	int64_t		capacity;
 	pgraft_kv_lease_table_t leases;
+	pgraft_kv_auth_t auth;
 	char		what[64];
 	char	   *converted;
 	int64_t		current;
@@ -3905,7 +4028,8 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 		return PGRAFT_KV_REJECTED;
 	}
 
-	if (pgraft_kv_build_from_image(image, &hdr, &index_dp, &capacity, &leases) != PGRAFT_KV_OK)
+	if (pgraft_kv_build_from_image(image, len, &hdr, &index_dp, &capacity, &leases,
+								   &auth) != PGRAFT_KV_OK)
 	{
 		free(converted);
 		ereport(WARNING,
@@ -3924,6 +4048,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 	{
 		pgraft_kv_install_locked(store, &hdr, index_dp, capacity, &leases);
 		pgraft_kv_install_history_locked(store, &history);
+		pgraft_kv_install_auth_locked(store, &auth);
 	}
 	LWLockRelease(store->lock);
 
@@ -3932,6 +4057,8 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 		pgraft_kv_history_clear(&history);
 		pgraft_kv_free_contents(index_dp, hdr.num_entries);
 		pgraft_kv_lease_free(&leases);
+		if (auth.len > 0)
+			dsa_free(kv_area, auth.data);
 	}
 	else
 		ConditionVariableBroadcast(&store->revision_cv);
@@ -4043,6 +4170,11 @@ pgraft_kv_reset(void)
 	pg_atomic_write_u64(&store->revision_atomic, (uint64) store->revision);
 	pgraft_kv_free_contents(old_index, old_entries);
 	pgraft_kv_lease_free(&store->leases);
+	{
+		pgraft_kv_auth_t none = {InvalidDsaPointer, 0, 0};
+
+		pgraft_kv_install_auth_locked(store, &none);
+	}
 
 	LWLockRelease(store->lock);
 	ConditionVariableBroadcast(&store->revision_cv);
@@ -4577,6 +4709,18 @@ pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
 
 	pgraft_kv_queue_payload((COMMAND_TYPE) cmd_type, "", payload, payload_len,
 							client_id, what);
+}
+
+/*
+ * Queue a change of the client users and roles.  Its limit is one of its own,
+ * checked where the entry is applied, not pgraft.quota_backend_bytes.
+ */
+void
+pgraft_kv_queue_auth(char *payload, size_t payload_len, const char *client_id)
+{
+	pgraft_kv_check_leader();
+	pgraft_kv_queue_payload(COMMAND_AUTH, "", payload, payload_len, client_id,
+							"a change of the client users");
 }
 
 /*

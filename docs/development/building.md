@@ -157,6 +157,7 @@ object depends on it, so a Go change also recompiles the C sources.
 | `pgraft_util.c` | Utility functions |
 | `pgraft_go.c` | CGO wrapper for Go library |
 | `pgraft_client.c` | Serves requests from the client port in the worker |
+| `pgraft_auth.c`, `pgraft_auth_sql.c` | Client users and roles in the store, and their SQL functions |
 | `pgraft_client_kv.c` | Key/value requests of the client port, and the outcome of its writes |
 
 ### Header Files (`include/`)
@@ -186,6 +187,9 @@ object depends on it, so a Go change also recompiles the C sources.
 - `src/client_lease.go`, `src/client_watch.go` - Those for leases and watches
 - `src/client_message.go` - Reads, checks and builds the JSON messages
 - `src/client_access.go` - What a client may do
+- `src/client_auth_store.go` - Users and roles of the store, and passwords
+- `src/client_auth.go`, `src/client_auth_etcd.go` - Managing them, and the
+  endpoints for it
 - `src/client_worker.go` - Binary form of what goes to and from the worker
 - `src/client_write.go` - Proposes writes and waits for their outcome
 - `src/client_peer.go` - Forwards writes to the leader, and learns the
