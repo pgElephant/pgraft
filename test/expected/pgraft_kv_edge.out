@@ -61,47 +61,47 @@ SELECT pgraft.kv_put_if('', 'v', 0);
 ERROR:  pgraft_kv: invalid transaction: a key cannot be empty
 SELECT pgraft.kv_delete_if('', 0);
 ERROR:  pgraft_kv: invalid transaction: a key cannot be empty
--- The limit of 255 is in bytes: 127 characters of two bytes and one of one
--- fit, 128 characters of two bytes do not.
+-- The limit of 65536 is in bytes: 32768 characters of two bytes fit, and with
+-- one of one byte more they do not.
 SELECT convert_from('\xc3a9', 'UTF8') AS e_acute \gset
-SELECT pgraft.kv_put('x' || repeat(:'e_acute', 127), 'v') AS put;
+SELECT pgraft.kv_put(repeat(:'e_acute', 32768), 'v') AS put;
  put 
 -----
  t
 (1 row)
 
-SELECT pgraft.kv_get('x' || repeat(:'e_acute', 127)) AS value;
+SELECT pgraft.kv_get(repeat(:'e_acute', 32768)) AS value;
  value 
 -------
  v
 (1 row)
 
-SELECT pgraft.kv_delete('x' || repeat(:'e_acute', 127)) AS deleted;
+SELECT pgraft.kv_delete(repeat(:'e_acute', 32768)) AS deleted;
  deleted 
 ---------
  t
 (1 row)
 
-SELECT pgraft.kv_put(repeat(:'e_acute', 128), 'v') AS put;
-WARNING:  pgraft_kv: key too long (max 255 bytes, got 256)
+SELECT pgraft.kv_put('x' || repeat(:'e_acute', 32768), 'v') AS put;
+WARNING:  pgraft_kv: key too long (max 65536 bytes, got 65537)
  put 
 -----
  f
 (1 row)
 
-SELECT pgraft.kv_delete(repeat('k', 256)) AS deleted;
-WARNING:  pgraft_kv: key too long (max 255 bytes, got 256)
+SELECT pgraft.kv_delete(repeat('k', 65537)) AS deleted;
+WARNING:  pgraft_kv: key too long (max 65536 bytes, got 65537)
  deleted 
 ---------
  f
 (1 row)
 
-SELECT pgraft.kv_put_if(repeat('k', 256), 'v', 0);
-ERROR:  pgraft_kv: invalid transaction: a key is 256 bytes long; the limit is 255
-SELECT pgraft.kv_delete_if(repeat('k', 256), 0);
-ERROR:  pgraft_kv: invalid transaction: a key is 256 bytes long; the limit is 255
-SELECT pgraft.kv_get(repeat('k', 256)) IS NULL AS no_value,
-       pgraft.kv_exists(repeat('k', 256)) AS found;
+SELECT pgraft.kv_put_if(repeat('k', 65537), 'v', 0);
+ERROR:  pgraft_kv: invalid transaction: a key is 65537 bytes long; the limit is 65536
+SELECT pgraft.kv_delete_if(repeat('k', 65537), 0);
+ERROR:  pgraft_kv: invalid transaction: a key is 65537 bytes long; the limit is 65536
+SELECT pgraft.kv_get(repeat('k', 65537)) IS NULL AS no_value,
+       pgraft.kv_exists(repeat('k', 65537)) AS found;
  no_value | found 
 ----------+-------
  t        | f

@@ -539,6 +539,14 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 							 "Could not read the raft entry for KV %s operation", opname);
 					elog(WARNING, "pgraft: %s", cmd->error_message);
 				}
+				else if (pgraft_go_is_loaded() &&
+						 pgraft_kv_long_key_refused(payload, cmd->kv_payload_len))
+				{
+					/* Reported by the session that waits for the command. */
+					cmd->status = COMMAND_STATUS_FAILED;
+					strlcpy(cmd->error_message, PGRAFT_KV_LONG_KEY_REFUSAL,
+							sizeof(cmd->error_message));
+				}
 				else if (pgraft_go_is_loaded())
 				{
 					/* Replicate through Raft */

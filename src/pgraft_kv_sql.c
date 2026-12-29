@@ -81,7 +81,7 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 		case PGRAFT_WAIT_FAILED:
 			ereport(WARNING,
 					(errmsg("pgraft_kv: operation on key \"%s\" failed: %s",
-							key, cmd.error_message)));
+							pgraft_kv_key_excerpt(key), cmd.error_message)));
 			return KV_OUTCOME_FAILED;
 		case PGRAFT_WAIT_TIMED_OUT:
 			break;
@@ -89,7 +89,7 @@ replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char 
 
 	ereport(WARNING,
 			(errmsg("pgraft_kv: operation on key \"%s\" was not confirmed within %d ms",
-					key, pgraft_write_timeout),
+					pgraft_kv_key_excerpt(key), pgraft_write_timeout),
 			 errdetail("It may still be committed later."),
 			 errhint("Check pgraft.command_status for client_id \"%s\".",
 					 client_id)));

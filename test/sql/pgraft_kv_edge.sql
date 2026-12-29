@@ -35,18 +35,18 @@ SELECT pgraft.kv_exists('') AS found;
 SELECT pgraft.kv_delete('') AS deleted;
 SELECT pgraft.kv_put_if('', 'v', 0);
 SELECT pgraft.kv_delete_if('', 0);
--- The limit of 255 is in bytes: 127 characters of two bytes and one of one
--- fit, 128 characters of two bytes do not.
+-- The limit of 65536 is in bytes: 32768 characters of two bytes fit, and with
+-- one of one byte more they do not.
 SELECT convert_from('\xc3a9', 'UTF8') AS e_acute \gset
-SELECT pgraft.kv_put('x' || repeat(:'e_acute', 127), 'v') AS put;
-SELECT pgraft.kv_get('x' || repeat(:'e_acute', 127)) AS value;
-SELECT pgraft.kv_delete('x' || repeat(:'e_acute', 127)) AS deleted;
-SELECT pgraft.kv_put(repeat(:'e_acute', 128), 'v') AS put;
-SELECT pgraft.kv_delete(repeat('k', 256)) AS deleted;
-SELECT pgraft.kv_put_if(repeat('k', 256), 'v', 0);
-SELECT pgraft.kv_delete_if(repeat('k', 256), 0);
-SELECT pgraft.kv_get(repeat('k', 256)) IS NULL AS no_value,
-       pgraft.kv_exists(repeat('k', 256)) AS found;
+SELECT pgraft.kv_put(repeat(:'e_acute', 32768), 'v') AS put;
+SELECT pgraft.kv_get(repeat(:'e_acute', 32768)) AS value;
+SELECT pgraft.kv_delete(repeat(:'e_acute', 32768)) AS deleted;
+SELECT pgraft.kv_put('x' || repeat(:'e_acute', 32768), 'v') AS put;
+SELECT pgraft.kv_delete(repeat('k', 65537)) AS deleted;
+SELECT pgraft.kv_put_if(repeat('k', 65537), 'v', 0);
+SELECT pgraft.kv_delete_if(repeat('k', 65537), 0);
+SELECT pgraft.kv_get(repeat('k', 65537)) IS NULL AS no_value,
+       pgraft.kv_exists(repeat('k', 65537)) AS found;
 -- A key holds no newline, tab or carriage return.
 SELECT c, pgraft.kv_put('regress_edge/a' || chr(c) || 'b', 'v') AS put,
        pg_temp.outcome(format('SELECT pgraft.kv_put_if(%L, ''v'', 0)',

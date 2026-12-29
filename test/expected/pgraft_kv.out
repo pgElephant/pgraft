@@ -102,21 +102,21 @@ SELECT s.num_entries - b.num_entries AS entries,
        8 | t
 (1 row)
 
--- The longest key is 255 bytes.
-SELECT pgraft.kv_put('regress_kv/' || repeat('k', 244), 'v') AS put;
+-- The longest key is 65536 bytes.
+SELECT pgraft.kv_put('regress_kv/' || repeat('k', 65525), 'v') AS put;
  put 
 -----
  t
 (1 row)
 
-SELECT pgraft.kv_get('regress_kv/' || repeat('k', 244)) AS value;
+SELECT pgraft.kv_get('regress_kv/' || repeat('k', 65525)) AS value;
  value 
 -------
  v
 (1 row)
 
-SELECT pgraft.kv_put('regress_kv/' || repeat('k', 245), 'v') AS put;
-WARNING:  pgraft_kv: key too long (max 255 bytes, got 256)
+SELECT pgraft.kv_put('regress_kv/' || repeat('k', 65526), 'v') AS put;
+WARNING:  pgraft_kv: key too long (max 65536 bytes, got 65537)
  put 
 -----
  f

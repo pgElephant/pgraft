@@ -1110,6 +1110,20 @@ pgraft_go_append_poll(int wait_ms)
 	return pgraft_go_append_poll_ptr(wait_ms);
 }
 
+/* False also if the library cannot tell. */
+bool
+pgraft_go_cluster_supports(int feature)
+{
+	typedef int (*cluster_supports_func) (int feature);
+	cluster_supports_func func;
+
+	if (!pgraft_go_is_loaded())
+		return false;
+
+	func = (cluster_supports_func) dlsym(go_lib_handle, "pgraft_go_cluster_supports");
+	return func != NULL && func(feature) != 0;
+}
+
 /* The term in which this node may announce the cluster ID, or 0. */
 int64_t
 pgraft_go_settled_term(void)

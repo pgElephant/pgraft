@@ -22,7 +22,7 @@
 #define PGRAFT_CLIENT_REQ_HEALTH	1	/* no payload, no answer: is it alive */
 #define PGRAFT_CLIENT_REQ_RANGE		2	/* read a range */
 #define PGRAFT_CLIENT_REQ_STATUS	3	/* revision, cluster ID, size */
-#define PGRAFT_CLIENT_REQ_CHECK		4	/* is there room for a raft entry */
+#define PGRAFT_CLIENT_REQ_CHECK		4	/* may a raft entry be proposed */
 #define PGRAFT_CLIENT_REQ_EVENTS	5	/* read changes from the history */
 #define PGRAFT_CLIENT_REQ_LEASE		6	/* describe a lease */
 #define PGRAFT_CLIENT_REQ_LEASES	7	/* list the leases */
@@ -38,6 +38,7 @@
 #define PGRAFT_CLIENT_NO_LEASE		7	/* no such lease */
 #define PGRAFT_CLIENT_LEASE_EXISTS	8	/* a grant of a lease there is */
 #define PGRAFT_CLIENT_DENIED		9	/* it would touch keys it may not */
+#define PGRAFT_CLIENT_LONG_KEY		10	/* a member lacks support for the key */
 
 /* One request.  data is malloc'd, followed by a NUL, and the worker frees it. */
 typedef struct pgraft_client_request

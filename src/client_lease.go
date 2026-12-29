@@ -185,6 +185,9 @@ func (s *clientServer) serveLeaseGrant(ctx context.Context, req *clientRequest) 
 	case id < 0:
 		return nil, invalid("pgraft: a lease ID must be positive")
 	}
+	if err := checkLongKeys(0, access, membersLacking); err != nil {
+		return nil, err
+	}
 	ttl = max(ttl, 1) // etcd, too, raises a time to live that is too short
 	drawn := id == 0
 	for {
@@ -230,6 +233,9 @@ func (s *clientServer) serveLeaseRevoke(ctx context.Context, req *clientRequest)
 	}
 	if id <= 0 {
 		return nil, errLeaseNotFound
+	}
+	if err := checkLongKeys(0, access, membersLacking); err != nil {
+		return nil, err
 	}
 	e := leaseChange{Type: "lease_revoke", LeaseID: id}
 	e.KeyPrefix, e.KeyPrefixB64 = access.entryPrefix()

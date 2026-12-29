@@ -307,6 +307,9 @@ func (s *clientServer) serveRange(ctx context.Context, req *clientRequest) (any,
 // carryOut puts a transaction through raft and returns what it did.  access is
 // the limit of the client, against which its leases are checked on the way.
 func (s *clientServer) carryOut(ctx context.Context, access clientAccess, r *txnRequest) (*storeOutcome, error) {
+	if err := checkLongKeys(r.longestKey(), access, membersLacking); err != nil {
+		return nil, err
+	}
 	entry, err := encodeTxn(r, access)
 	if err != nil {
 		return nil, err

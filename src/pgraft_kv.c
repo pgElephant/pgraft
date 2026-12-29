@@ -1369,7 +1369,7 @@ pgraft_kv_put(const char *key, const char *value, int64_t lease_id,
 		ereport(WARNING,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("pgraft_kv: out of shared memory storing key \"%s\" (%zu byte value)",
-						key, value_len)));
+						pgraft_kv_key_excerpt(key), value_len)));
 		return PGRAFT_KV_NO_MEMORY;
 	}
 
@@ -4191,7 +4191,8 @@ pgraft_kv_queue_payload(COMMAND_TYPE cmd_type, const char *key, char *payload,
 	memcpy(dsa_get_address(area, payload_dp), payload, payload_len + 1);
 	pfree(payload);
 
-	if (!pgraft_queue_kv_command(cmd_type, key, payload_dp, payload_len, client_id))
+	if (!pgraft_queue_kv_command(cmd_type, pgraft_kv_key_excerpt(key),
+								 payload_dp, payload_len, client_id))
 	{
 		dsa_free(area, payload_dp);
 		elog(ERROR, "pgraft_kv: failed to queue operation for Raft replication");
@@ -4227,12 +4228,12 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 	}
 
 	(void) pgraft_kv_attach();
-	what = psprintf("key \"%s\"", key);
+	what = psprintf("key \"%s\"", pgraft_kv_key_excerpt(key));
 
 	/* The raft entry, as every node will apply it. */
 	payload = pgraft_json_create_kv_operation(op_type, key, value, lease_id, client_id, &payload_len);
 	if (payload == NULL)
-		elog(ERROR, "pgraft_kv: failed to build the raft entry for key \"%s\"", key);
+		elog(ERROR, "pgraft_kv: failed to build the raft entry for %s", what);
 
 	if (op_type == PGRAFT_KV_PUT)
 	{
@@ -4338,6 +4339,16 @@ pgraft_kv_op_allows_empty_key(const pgraft_kv_txn_op_t *op)
 	return op->span == PGRAFT_KV_SPAN_RANGE || op->span == PGRAFT_KV_SPAN_FROM_KEY;
 }
 
+/* What is wrong with the length of a key or of the end of a range, or NULL. */
+static char *
+pgraft_kv_validate_key_len(size_t key_len)
+{
+	if (key_len <= PGRAFT_KV_MAX_KEY_LEN)
+		return NULL;
+	return psprintf("a key is %zu bytes long; the limit is %d",
+					key_len, PGRAFT_KV_MAX_KEY_LEN);
+}
+
 /* What is wrong with a key of a transaction (palloc'd), or NULL. */
 static char *
 pgraft_kv_validate_key(const char *key, size_t key_len, bool allow_empty)
@@ -4345,10 +4356,10 @@ pgraft_kv_validate_key(const char *key, size_t key_len, bool allow_empty)
 	if (key_len == 0 && !allow_empty)
 		return pstrdup("a key cannot be empty");
 	if (key_len > PGRAFT_KV_MAX_KEY_LEN)
-		return psprintf("a key is %zu bytes long; the limit is %d",
-						key_len, PGRAFT_KV_MAX_KEY_LEN);
+		return pgraft_kv_validate_key_len(key_len);
 	if (strpbrk(key, "\r\n\t"))
-		return psprintf("key \"%s\" contains a newline, tab or carriage return", key);
+		return psprintf("key \"%s\" contains a newline, tab or carriage return",
+						pgraft_kv_key_excerpt(key));
 	return NULL;
 }
 
@@ -4372,6 +4383,8 @@ pgraft_kv_validate_branch(const pgraft_kv_txn_op_t *ops, int nops,
 		char	   *err = pgraft_kv_validate_key(ops[i].key, ops[i].key_len,
 												 pgraft_kv_op_allows_empty_key(&ops[i]));
 
+		if (err == NULL && ops[i].span == PGRAFT_KV_SPAN_RANGE)
+			err = pgraft_kv_validate_key_len(ops[i].range_end_len);
 		if (err != NULL)
 			return err;
 		pgraft_kv_op_range(&ops[i], &ranges[i]);
@@ -4388,9 +4401,9 @@ pgraft_kv_validate_branch(const pgraft_kv_txn_op_t *ops, int nops,
 				continue;
 			if (ops[j].span == PGRAFT_KV_SPAN_KEY)
 				return psprintf("key \"%s\" is written more than once in the \"%s\" branch",
-								ops[i].key, branch);
+								pgraft_kv_key_excerpt(ops[i].key), branch);
 			return psprintf("key \"%s\" is put and is in a range deleted in the \"%s\" branch",
-							ops[i].key, branch);
+							pgraft_kv_key_excerpt(ops[i].key), branch);
 		}
 	}
 
@@ -4425,7 +4438,7 @@ pgraft_kv_txn_validate(const pgraft_kv_txn_t *txn)
 		if (txn->compares[i].target != PGRAFT_KV_TARGET_VALUE &&
 			txn->compares[i].number < 0)
 			return psprintf("the compare of key \"%s\" is with a negative number",
-							txn->compares[i].key);
+							pgraft_kv_key_excerpt(txn->compares[i].key));
 	}
 
 	err = pgraft_kv_validate_branch(txn->success, txn->nsuccess, "success");

@@ -147,6 +147,14 @@ extern int pgraft_go_update_cluster_state(int64_t leaderID, int64_t currentTerm,
 extern int pgraft_go_start_network_server(int port);
 extern int pgraft_go_trigger_heartbeat(void);
 extern int64_t pgraft_go_get_node_id(void);
+
+/*
+ * Whether every member of the cluster has announced a feature (see
+ * features.go).  Only the worker's process knows the members.
+ */
+#define PGRAFT_FEATURE_LONG_KEYS	2
+extern bool pgraft_go_cluster_supports(int feature);
+
 extern int pgraft_go_tick(void);  /* Worker-driven tick function */
 extern int pgraft_go_apply_settings(int tick_interval, int election_timeout,
 									int heartbeat_interval, int snapshot_count);

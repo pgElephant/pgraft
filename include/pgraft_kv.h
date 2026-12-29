@@ -22,8 +22,21 @@ typedef enum pgraft_kv_op_type
 	PGRAFT_KV_TXN = 4			/* in a transaction: a nested one */
 } pgraft_kv_op_type_t;
 
-/* Longest key, in bytes.  Values are bounded by pgraft.max_request_bytes. */
-#define PGRAFT_KV_MAX_KEY_LEN	255
+/*
+ * Longest key, in bytes.  Values are bounded by pgraft.max_request_bytes, and
+ * so is a key together with its value.  At six bytes for each, the most a byte
+ * takes in the JSON of a raft entry, a key of this length still leaves most of
+ * the default of that setting free.  maxAPIKeyLen in client_message.go is the
+ * same.
+ */
+#define PGRAFT_KV_MAX_KEY_LEN	65536
+
+/*
+ * Longest key of builds without PGRAFT_FEATURE_LONG_KEYS.  An image without a
+ * longer one, in the store or its history, is the same as they write, and they
+ * can read it; they refuse one with a longer key as not valid.
+ */
+#define PGRAFT_KV_SHORT_KEY_LEN	255
 
 /*
  * One key and its value, in a single allocation in the store's dynamic
@@ -921,5 +934,18 @@ int			pgraft_kv_set_cluster_version(int version, int64_t log_index);
  */
 char	   *pgraft_kv_serialize_snapshot(int64_t log_index, size_t *len);
 int			pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len);
+
+/*
+ * Whether a raft entry, a NUL-terminated JSON document, has a key longer than
+ * PGRAFT_KV_SHORT_KEY_LEN while some member of the cluster is not known to
+ * take one.  It must then not be proposed.  Only for the background worker.
+ */
+bool		pgraft_kv_long_key_refused(const char *entry, size_t len);
+
+#define PGRAFT_KV_LONG_KEY_REFUSAL \
+	"a key is longer than 255 bytes, and not every member of the cluster is known to support that"
+
+/* A key for a message, palloc'd and shortened if it is long. */
+const char *pgraft_kv_key_excerpt(const char *key);
 
 #endif

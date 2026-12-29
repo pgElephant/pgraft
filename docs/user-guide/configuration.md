@@ -479,7 +479,7 @@ patroni:full:/service/
 *:read:public/
 ```
 
-The access is `read` or `full`. A prefix has at most 255 bytes, and the file
+The access is `read` or `full`. A prefix has at most 65536 bytes, and the file
 at most 1 MB. With a prefix, the client may use only keys
 that start with it: a range, a comparison, a delete or a watch that could
 touch any other key is refused as a whole, with

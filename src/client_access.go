@@ -66,6 +66,7 @@ func loadAccessFile(path string, known map[string]clientUser) (map[string]client
 
 	limits := make(map[string]clientAccess)
 	lines := bufio.NewScanner(bytes.NewReader(content))
+	lines.Buffer(nil, maxAccessFile+1) // a line may hold the longest prefix
 	for n := 1; lines.Scan(); n++ {
 		line := lines.Text()
 		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {

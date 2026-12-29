@@ -69,6 +69,11 @@ that it supports them. They are refused with code 14 and
 `pgraft: not every member is known to support this API`, and the server log
 of the leader names the members. Reads and keepalives go on.
 
+The same goes for keys longer than 255 bytes, the limit of earlier builds: a
+write that names one, also as the end of a range, or that comes from a client
+limited to such a prefix, is refused with code 14 while a member has not
+announced that it supports them. Other writes go on.
+
 A member announces this whenever it connects, whether or not it has a client
 port, so a new member may hold up writes for a moment when it connects for the
 first time. Each member keeps what it has heard in its raft directory.
@@ -157,7 +162,9 @@ to reading, or to the keys with a prefix.
   is refused with status 401 and code 16. etcd answers it with
   `etcdserver: user name is empty` and code 3. Tokens are valid for one hour
   and on every member.
-- A key has at most 255 bytes.
+- A key, the end of a range in a write and the prefix of a client have at
+  most 65536 bytes. A key longer than 255 bytes is refused while a member
+  [does not support it](#every-member-has-to-support-the-api).
 - `ignore_value` and `ignore_lease` of a put, and a range at a `revision`
   inside a transaction, are refused with code 12.
 - Transactions may be nested 8 deep. The 128 operations of a transaction

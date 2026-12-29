@@ -238,8 +238,8 @@ the server log for `pgraft:` messages to find the cause.
 - Requests to the client port that need the key/value store are served by
   the background worker one at a time, between its other work. While it
   waits for a write made over SQL to be committed, they wait too.
-- A key put through the client port has at most 255 bytes, a transaction at
-  most 128 operations and transactions nested at most 8 deep. A key or
+- A key put through the client port has at most 65536 bytes, as over SQL,
+  a transaction at most 128 operations and transactions nested at most 8 deep. A key or
   value that is not UTF-8 text takes a third more room of
   `pgraft.max_request_bytes`. What else differs from etcd is listed under
   [etcd API](../user-guide/etcd-api.md#differences-from-etcd).
@@ -294,8 +294,18 @@ the server log for `pgraft:` messages to find the cause.
   learners included, and fail with an error when a majority of the
   voting members cannot be reached within `pgraft.write_timeout`. See
   [Consistent reads](../user-guide/sql-functions.md#consistent-reads).
-- Keys are up to **255 bytes** long, and may not be empty or contain a
-  tab, a newline or a carriage return. Keys and values are text.
+- Keys are up to **65536 bytes** (64 kB) long, and may not be empty or
+  contain a tab, a newline or a carriage return. Keys and values are text.
+  The key is part of the raft entry, so with a small
+  `pgraft.max_request_bytes` that is the limit. The end of a range and a
+  prefix in a write have the same limit as a key.
+- A write with a key longer than 255 bytes, the limit of earlier builds, is
+  refused while a member that takes part in the cluster has not announced
+  that it supports longer ones. `pgraft.kv_put()` and `pgraft.kv_delete()`
+  then return `false` with a warning, and the other functions fail with an
+  error. Only a build that supports longer keys can read a
+  `kv_store.dat` or a snapshot with one, in the store or in the history of
+  changes; without one, both are the same as before.
 - A value is as large as fits in one raft entry of
   `pgraft.max_request_bytes` (1.5 MB by default, 64 MB at most) together
   with its key and about 100 bytes more. Quotes, backslashes and control

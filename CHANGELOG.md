@@ -103,6 +103,12 @@ This section lists what differs from 2.1.
   takes longer than `pgraft.write_timeout`, the read fails with an error
   instead of returning a value that may be out of date. Reads without the
   argument are unchanged (#79).
+- Keys may have up to 65536 bytes, over SQL and over the client port; the
+  limit was 255. The layout of `kv_store.dat` and of snapshots has not
+  changed: existing ones are read as before. A key longer than 255 bytes, also
+  as the end of a range or a prefix, is refused before it is written to the
+  raft log while a member of the cluster has not announced that it supports
+  them (#117).
 - TAP tests, run with `make tapcheck`, for clusters under failure:
   network partitions in one or both directions, crashes and membership
   changes while clients write, concurrent conditional writes while

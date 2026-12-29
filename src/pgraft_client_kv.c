@@ -274,9 +274,10 @@ pgraft_client_leases(const char *data, size_t len, StringInfo answer)
 }
 
 /*
- * Check a raft entry against what depends on the store before the leader
- * proposes it: whether there is room for it.  The request is the entry, and
- * there is no answer.
+ * Check a raft entry against the store and the members before the leader
+ * proposes it: whether there is room for it, and whether every member takes
+ * keys as long as those in it.  The request is the entry, and there is no
+ * answer.
  */
 int
 pgraft_client_check_write(const char *data, size_t len, StringInfo answer)
@@ -286,7 +287,11 @@ pgraft_client_check_write(const char *data, size_t len, StringInfo answer)
 	char	   *error = NULL;
 	bool		is_grant = type != NULL && strcmp(type, "lease_grant") == 0;
 
-	(void) len;
+	if (pgraft_kv_long_key_refused(data, len))
+	{
+		appendStringInfoString(answer, PGRAFT_KV_LONG_KEY_REFUSAL);
+		return PGRAFT_CLIENT_LONG_KEY;
+	}
 
 	if (!is_grant && (type == NULL || strcmp(type, "kv_txn") != 0))
 		return PGRAFT_CLIENT_OK;

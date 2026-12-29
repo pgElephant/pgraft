@@ -304,11 +304,11 @@ SELECT n, pg_temp.complaint(txn::jsonb) AS complaint
 (30 rows)
 
 SELECT pg_temp.complaint(jsonb_build_object('compare', jsonb_build_array(
-           jsonb_build_object('key', repeat('k', 256), 'target', 'version',
+           jsonb_build_object('key', repeat('k', 65537), 'target', 'version',
                               'cmp', '=', 'value', 0)))) AS complaint;
-                 complaint                 
--------------------------------------------
- a key is 256 bytes long; the limit is 255
+                   complaint                   
+-----------------------------------------------
+ a key is 65537 bytes long; the limit is 65536
 (1 row)
 
 -- None of them was applied in part, and nothing is left behind.

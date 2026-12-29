@@ -510,7 +510,8 @@ confirmed the operation within `pgraft.write_timeout`. A timed-out operation
 can still be applied; use the client ID shown in the warning to check
 `pgraft.command_status`. See [Waiting for a commit](#waiting-for-a-commit).
 
-The key is 1 to 255 bytes long. The value may be as large as fits, with
+The key is 1 to 65536 bytes long; one longer than 255 bytes needs the
+[support of every member](../operations/limits.md#keyvalue-store). The value may be as large as fits, with
 the key, in a raft entry of `pgraft.max_request_bytes`, and the store may
 grow to `pgraft.quota_backend_bytes`; a write beyond either limit raises an
 error and changes nothing. See
@@ -1508,7 +1509,7 @@ SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
 | status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
 | queued        | boolean | `true` while the command is still waiting in the queue |
 | node_id       | integer | Node, for membership commands and leadership transfers (the new leader, once applied; `NULL` before that if none was named) |
-| key           | text    | Key, for key/value commands; for a transaction, the first key it names. `NULL` for a role that may not execute `pgraft.kv_get(text)` |
+| key           | text    | Key, for key/value commands; for a transaction, the first key it names. A key longer than 255 bytes is cut off and ends in `...`. `NULL` for a role that may not execute `pgraft.kv_get(text)` |
 | client_id     | text    | Id of the call, named in the warning when a function that waits for its command returns `NULL` |
 | error_message | text    | Why the command failed |
 

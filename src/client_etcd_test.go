@@ -307,9 +307,8 @@ func TestEtcdPutAndDelete(t *testing.T) {
 
 	for body, want := range map[string]string{
 		`{"value":"dg=="}`: "key is not provided",
-		`{"key":"aw==","value":"dg==","ignore_value":true}`:          "value is provided",
-		`{"key":"aw==","lease":"1","ignore_lease":true}`:             "lease is provided",
-		`{"key":"` + b64(strings.Repeat("k", 256)) + `","value":""}`: "longer than 255 bytes",
+		`{"key":"aw==","value":"dg==","ignore_value":true}`: "value is provided",
+		`{"key":"aw==","lease":"1","ignore_lease":true}`:    "lease is provided",
 	} {
 		status, got := f.call("POST", "/v3/kv/put", body, "")
 		wantStatus(t, body, status, got, http.StatusBadRequest)

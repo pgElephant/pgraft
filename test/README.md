@@ -84,6 +84,9 @@ watches, also one from the current revision after the history was dropped,
 and that a member that was just started serves no reads before it has caught
 up.
 
+`client_long_keys_test.go` covers which writes count as having a key longer
+than 255 bytes, and that these are refused while a member lacks support.
+
 ## Regression tests
 
 `make installcheck` runs the pg_regress suite in `test/sql` against a
@@ -118,6 +121,8 @@ checks:
   misread; writes that exceed `pgraft.max_request_bytes` or
   `pgraft.quota_backend_bytes`, and one that exceeds
   `pgraft.write_timeout`
+- keys longer than 255 bytes, up to the limit and one byte more, in prefixes,
+  ranges, transactions, leases and watches
 - transactions: every compare, revisions, the limit of 128 operations,
   and what is said about a document that is not valid
 - leases: keys attached, moved and detached, compares, revoke, a lease that
@@ -281,6 +286,7 @@ running server.
 | `050_upgrade_2x.pl` | nodes that start on the files of 2.x, at different points of the raft log, with and without a compacted log, a full store and damaged files, come to the same keys, values and revisions; a node of 2.x is refused |
 | `051_rolling_upgrade.pl` | three nodes upgraded one at a time from an older build while a client writes, with a downgrade and changes of leader on the way: the cluster version goes up after the last one, no write is lost, and an older build is refused from then on, with its own data and as a new member |
 | `052_cluster_version.pl` | a member that has never started holds the cluster version back until it is removed, and does not lower it when it is added again |
+| `060_long_keys.pl` | keys longer than 255 bytes are refused, over SQL and the client port, while a member runs a build without support for them; afterwards they are the same on every node over a snapshot, a restart and a crash, with leases, watches and a client limited to a long prefix |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
 `test/etcd/patroni_calls.py` with `python3`. To use others, for example the

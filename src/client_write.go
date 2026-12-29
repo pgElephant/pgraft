@@ -346,8 +346,11 @@ func proposeAsLeader(ctx context.Context, entry []byte) error {
 		if !errors.As(err, &refused) {
 			return fmt.Errorf("%w: %v", errNotProposed, err)
 		}
-		if refused.status == workerNoSpace {
+		switch refused.status {
+		case workerNoSpace:
 			return errNoSpace
+		case workerLongKey:
+			return refuseLongKey(membersLacking(featureLongKeys))
 		}
 		logError("cannot check a client's write: %v", err)
 		return errInternal

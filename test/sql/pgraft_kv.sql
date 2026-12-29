@@ -49,10 +49,10 @@ SELECT s.num_entries - b.num_entries AS entries,
        s.total_bytes - b.total_bytes > 2700 AS bytes_counted
   FROM pgraft.kv_get_stats() s, kv_before b;
 
--- The longest key is 255 bytes.
-SELECT pgraft.kv_put('regress_kv/' || repeat('k', 244), 'v') AS put;
-SELECT pgraft.kv_get('regress_kv/' || repeat('k', 244)) AS value;
-SELECT pgraft.kv_put('regress_kv/' || repeat('k', 245), 'v') AS put;
+-- The longest key is 65536 bytes.
+SELECT pgraft.kv_put('regress_kv/' || repeat('k', 65525), 'v') AS put;
+SELECT pgraft.kv_get('regress_kv/' || repeat('k', 65525)) AS value;
+SELECT pgraft.kv_put('regress_kv/' || repeat('k', 65526), 'v') AS put;
 
 -- An entry larger than pgraft.max_request_bytes is refused, not truncated.
 DO $$

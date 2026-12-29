@@ -37,6 +37,7 @@ const (
 	workerNoLease     = C.PGRAFT_CLIENT_NO_LEASE
 	workerLeaseExists = C.PGRAFT_CLIENT_LEASE_EXISTS
 	workerDenied      = C.PGRAFT_CLIENT_DENIED
+	workerLongKey     = C.PGRAFT_CLIENT_LONG_KEY
 )
 
 // Results of pgraft_go_client_start.

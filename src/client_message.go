@@ -20,7 +20,7 @@ import (
 
 const (
 	// maxAPIKeyLen is PGRAFT_KV_MAX_KEY_LEN.
-	maxAPIKeyLen = 255
+	maxAPIKeyLen = 65536
 
 	// maxTxnOps is etcd's default --max-txn-ops.
 	maxTxnOps = 128
@@ -43,7 +43,7 @@ func unsupported(what string) *apiError {
 var (
 	errEmptyKey       = invalid("etcdserver: key is not provided")
 	errNoOperation    = invalid("etcdserver: key not found")
-	errKeyTooLong     = invalid("pgraft: key is longer than 255 bytes")
+	errKeyTooLong     = invalid("pgraft: key is longer than " + strconv.Itoa(maxAPIKeyLen) + " bytes")
 	errValueProvided  = invalid("etcdserver: value is provided")
 	errLeaseProvided  = invalid("etcdserver: lease is provided")
 	errTooManyOps     = invalid("etcdserver: too many operations in txn request")

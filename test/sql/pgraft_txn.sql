@@ -165,7 +165,7 @@ SELECT n, pg_temp.complaint(txn::jsonb) AS complaint
     (30, '{"compare": [{"key": "", "target": "version", "cmp": "=", "value": 1}]}')) AS d(n, txn)
  ORDER BY n;
 SELECT pg_temp.complaint(jsonb_build_object('compare', jsonb_build_array(
-           jsonb_build_object('key', repeat('k', 256), 'target', 'version',
+           jsonb_build_object('key', repeat('k', 65537), 'target', 'version',
                               'cmp', '=', 'value', 0)))) AS complaint;
 -- None of them was applied in part, and nothing is left behind.
 SELECT pgraft.kv_revision() - :rev0 AS revision, count(k) AS keys

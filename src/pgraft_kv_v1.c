@@ -148,6 +148,8 @@ pgraft_kv_v1_put_refusal(const char *key, const char *value)
 {
 	pgraft_kv_counters_t stats;
 
+	if (strlen(key) >= sizeof(((pgraft_kv_v1_entry *) 0)->key))
+		return "the key is longer than 2.x accepted";
 	if (strlen(value) >= sizeof(((pgraft_kv_v1_entry *) 0)->value))
 		return "the value is longer than 2.x accepted";
 
