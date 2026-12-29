@@ -277,6 +277,32 @@ it again. It keeps its `pgraft.data_dir`. See
 
 ---
 
+## A Node Is Too Old for the Cluster
+
+### Symptom
+
+A node stays cut off, and the logs say one of these:
+
+```
+node 2 is too old for this cluster, which runs at cluster version 4: its release of pgraft supports versions 1 to 3. Install a newer release there
+this node is too old for the cluster of node 1, which runs at cluster version 4: this release of pgraft supports versions 1 to 3. Install a newer release here
+```
+
+Or raft does not start on it, and the log says that the key/value store, or a
+raft entry, has a cluster version that this release does not support.
+
+### Solution
+
+Install the release that the other members run, and start the node again. A
+cluster cannot go back to an earlier version; see
+[Upgrading](best-practices.md#upgrading).
+
+If a feature is refused because not every member supports it, look at
+`pgraft.peer_stats` on the leader. Upgrade or start the member whose
+`latest_version` is too low or `NULL`, or that is not `active`, or remove it.
+
+---
+
 ## Data Directory Errors
 
 ### Symptom

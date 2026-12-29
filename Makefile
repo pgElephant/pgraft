@@ -2,7 +2,7 @@
 # PostgreSQL extension using etcd-io/raft for distributed consensus
 
 MODULE_big = pgraft
-OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_kv.o src/pgraft_kv_v1.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o src/pgraft_client.o src/pgraft_client_kv.o src/pgraft_watch.o src/pgraft_lease.o
+OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_kv.o src/pgraft_kv_v1.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o src/pgraft_stats.o src/pgraft_read.o src/pgraft_client.o src/pgraft_client_kv.o src/pgraft_watch.o src/pgraft_lease.o src/pgraft_version.o
 
 EXTENSION = pgraft
 DATA = pgraft--3.0.sql pgraft--1.0--2.0.sql pgraft--2.0--2.1.sql \
@@ -97,9 +97,27 @@ $(GO_RAFT_LIB): $(GO_SOURCES) src/go.mod src/go.sum include/pgraft_stats_go.h in
 # Dependencies
 $(OBJS): $(GO_RAFT_LIB)
 
+# Go libraries for the tests of rolling upgrades.  They have the current code
+# but support, and announce, only earlier cluster versions (src/features.go):
+# "previous" all but the latest, as the build before it was added did, and
+# "oldest" only the first.  They are never installed; a test loads one with
+# pgraft.go_library_path.
+OLDER_GO_LIBS = test/older/previous/pgraft_go.$(GO_RAFT_EXT) \
+	test/older/oldest/pgraft_go.$(GO_RAFT_EXT)
+
+test/older/previous/%: TEST_LATEST_VERSION = -1
+test/older/oldest/%: TEST_LATEST_VERSION = 1
+
+$(OLDER_GO_LIBS): $(GO_RAFT_LIB)
+	cd src && CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -fPIC" CGO_LDFLAGS="-shared -fPIC" \
+		go build -mod=readonly -buildmode=c-shared -trimpath \
+		-ldflags "-X main.testLatestVersion=$(TEST_LATEST_VERSION)" \
+		-o ../$@ $(notdir $(GO_SOURCES))
+
 # TAP tests: clusters of servers that the tests in test/t start themselves,
 # from the installed pgraft.  PGXS has a prove_installcheck, but only when
 # PostgreSQL was built with --enable-tap-tests, so prove is run directly.
+# They need Go, to build the libraries above.
 #   PROVE_TESTS  the test files to run (default: all)
 #   PROVE_FLAGS  flags for prove, for example "--timer -j 4"
 #   EXTRA_CONF   file appended to every postgresql.conf, to load pgraft from a
@@ -107,10 +125,11 @@ $(OBJS): $(GO_RAFT_LIB)
 # PERL5LIB is passed on as it is.
 TAP_DIR = $(CURDIR)/test/tmp_check
 
-tapcheck:
+tapcheck: $(OLDER_GO_LIBS)
 	rm -rf '$(TAP_DIR)'
 	$(MKDIR_P) '$(TAP_DIR)/log'
 	PATH="$(bindir):$$PATH" PG_REGRESS='$(top_builddir)/src/test/regress/pg_regress' \
+		PGRAFT_OLDER_GO_LIBS='$(CURDIR)/test/older' \
 		TESTDIR='$(CURDIR)/test' TESTDATADIR='$(TAP_DIR)' TESTLOGDIR='$(TAP_DIR)/log' \
 		$(or $(PROVE),prove) -I '$(top_srcdir)/src/test/perl' -I '$(CURDIR)/test/perl' \
 		$(PROVE_FLAGS) $(or $(PROVE_TESTS),test/t/*.pl)
@@ -122,7 +141,7 @@ clean-extra:
 	rm -f src/*.o
 	rm -f src/pgraft_go.dylib src/pgraft_go.so
 	rm -f src/pgraft_go.h
-	rm -rf test/tmp_check
+	rm -rf test/tmp_check test/older
 
 # Installation directory
 DESTDIR ?= 

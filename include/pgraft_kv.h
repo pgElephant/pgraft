@@ -264,6 +264,12 @@ typedef struct pgraft_kv_store
 	pg_atomic_uint64 cluster_id;
 
 	/*
+	 * The cluster version, or 0 while none has been agreed; see
+	 * pgraft_version.h.  Written under lock, and never lowered but by a reset.
+	 */
+	pg_atomic_uint64 cluster_version;
+
+	/*
 	 * changes counts modifications of the store, saved_changes is its value
 	 * in the copy on disk; the store needs saving when they differ.
 	 */
@@ -891,6 +897,13 @@ int			pgraft_kv_advance_applied_index(int64_t log_index);
 int64_t		pgraft_kv_get_cluster_id(void);
 int			pgraft_kv_set_cluster_id(int64_t cluster_id, bool settle,
 									 int64_t log_index);
+
+/*
+ * The cluster version in the store, or 0 while there is none; see
+ * pgraft_version.h, which has what most callers need.
+ */
+int			pgraft_kv_get_cluster_version(void);
+int			pgraft_kv_set_cluster_version(int version, int64_t log_index);
 
 /*
  * Raft snapshots of the store.  The image has the same layout as

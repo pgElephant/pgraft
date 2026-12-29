@@ -143,6 +143,13 @@ RETURNS bigint
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_cluster_id';
 
+-- The cluster version this node knows of.  It decides which features may be
+-- used, and goes up once every member supports a higher one.
+CREATE FUNCTION pgraft.get_cluster_version()
+RETURNS integer
+LANGUAGE C
+AS 'pgraft', 'pgraft_get_cluster_version';
+
 -- Get current leader ID
 CREATE OR REPLACE FUNCTION pgraft.get_leader()
 RETURNS bigint
@@ -911,6 +918,7 @@ REVOKE ALL ON FUNCTION pgraft.is_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_worker_state() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_version() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_cluster_id() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.get_cluster_version() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.member_id(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_leader() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgraft.get_term() FROM PUBLIC;
@@ -947,6 +955,7 @@ GRANT EXECUTE ON FUNCTION pgraft.is_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_worker_state() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_version() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_cluster_id() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.get_cluster_version() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.member_id(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_term() TO PUBLIC;
@@ -1019,7 +1028,9 @@ CREATE FUNCTION pgraft.get_peer_stats(
     OUT lag_entries bigint,
     OUT last_contact_ms bigint,
     OUT active boolean,
-    OUT is_learner boolean
+    OUT is_learner boolean,
+    OUT oldest_version integer,
+    OUT latest_version integer
 )
 RETURNS SETOF record
 LANGUAGE C

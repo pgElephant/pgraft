@@ -169,6 +169,12 @@ extern void pgraft_go_lease_granted(int64 lease_id, int64 ttl, uint64 grant_inde
 extern void pgraft_go_lease_removed(int64 lease_id, uint64 grant_index);
 extern void pgraft_go_lease_load(const pgraft_go_lease *leases, size_t nleases);
 
+/*
+ * The cluster version (see features.go).  Only the worker calls these.
+ */
+extern int	pgraft_go_set_cluster_version(int version, int *oldest, int *latest);
+extern void pgraft_go_raise_cluster_version(void);
+
 extern void cleanup_pgraft(void);
 
 /* C-side Go library management functions */

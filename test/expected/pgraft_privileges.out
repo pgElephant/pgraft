@@ -15,6 +15,7 @@ SELECT public_function
  pgraft.get_apply_queue_stats()
  pgraft.get_cluster_id()
  pgraft.get_cluster_status()
+ pgraft.get_cluster_version()
  pgraft.get_command_status()
  pgraft.get_leader()
  pgraft.get_nodes()
@@ -32,7 +33,7 @@ SELECT public_function
  pgraft.kv_revision(boolean)
  pgraft.lease_list()
  pgraft.member_id(text)
-(21 rows)
+(22 rows)
 
 -- Of the consistent reads PUBLIC has only the one of the revision.
 SELECT count(*) AS consistent_reads,

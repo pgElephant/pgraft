@@ -50,6 +50,9 @@ TLS. The TLS tests connect over the loopback interface.
 
 `handshake_test.go` checks that a peer that speaks another version of the
 peer protocol, that of 2.x for example, is refused, and what each side says.
+`version_test.go` covers the cluster version: which ranges of versions can run
+together, that an announcement changed on the way fails the handshake, when the
+leader raises the version, and when a feature may be used.
 
 `lease_test.go` covers leases: with a clock the test sets, when a lease
 expires, keepalives that are late, unconfirmed or sent to a node that no
@@ -144,6 +147,19 @@ writable.
 
 ```bash
 SUDO=sudo test/single-node.sh test/upgrade/run.sh
+```
+
+`test/upgrade/real-2x.sh` upgrades a cluster that really ran 2.x. It builds
+2.1 from its tag, installs it over the current version, writes data with three
+nodes, one of which starts from a snapshot and one of which crashes, installs
+the current version again and requires every node to have the same keys, values
+and revision. It starts its own servers. Do not run it with a PostgreSQL
+installation that is in use, as it replaces pgraft there while it runs. A
+shallow clone needs the tag first.
+
+```bash
+git fetch --depth 1 origin tag v2.1
+SUDO=sudo test/upgrade/real-2x.sh
 ```
 
 ## Cluster test
@@ -256,6 +272,8 @@ running server.
 | `041_etcd_restart.pl` | a restarted member refuses reads on the client port until it has caught up, also after a restart of all nodes without a write; a watch from the current revision after the history was dropped |
 | `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |
 | `050_upgrade_2x.pl` | nodes that start on the files of 2.x, at different points of the raft log, with and without a compacted log, a full store and damaged files, come to the same keys, values and revisions; a node of 2.x is refused |
+| `051_rolling_upgrade.pl` | three nodes upgraded one at a time from an older build while a client writes, with a downgrade and changes of leader on the way: the cluster version goes up after the last one, no write is lost, and an older build is refused from then on, with its own data and as a new member |
+| `052_cluster_version.pl` | a member that has never started holds the cluster version back until it is removed, and does not lower it when it is added again |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
 `test/etcd/patroni_calls.py` with `python3`. To use others, for example the
@@ -268,6 +286,14 @@ fails if a part is skipped.
 make tapcheck PROVE_TESTS=test/t/042_etcd_compat.pl \
     ETCD=/path/to/etcd PYTHON=/path/to/venv/bin/python
 ```
+
+The older builds are made by `make tapcheck`, which therefore needs Go. They
+are the current code, linked with `-X main.testLatestVersion=N` so that they
+support only the cluster versions up to N, or with -1 all but the latest; see
+`OLDER_GO_LIBS` in the `Makefile`. `$cluster->use_build($n, 'previous')` or
+`'oldest'` has a node use one, and `wait_version` waits for a cluster version.
+A new cluster is at version 1 until all its members have connected, so a test
+that uses what a later version adds has to wait for that.
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.

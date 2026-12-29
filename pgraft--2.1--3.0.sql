@@ -62,7 +62,9 @@ CREATE FUNCTION pgraft.get_peer_stats(
     OUT lag_entries bigint,
     OUT last_contact_ms bigint,
     OUT active boolean,
-    OUT is_learner boolean
+    OUT is_learner boolean,
+    OUT oldest_version integer,
+    OUT latest_version integer
 )
 RETURNS SETOF record
 LANGUAGE C
@@ -744,8 +746,17 @@ RETURNS bigint
 LANGUAGE C
 AS 'pgraft', 'pgraft_get_cluster_id';
 
+-- The cluster version this node knows of.  It decides which features may be
+-- used, and goes up once every member supports a higher one.
+CREATE FUNCTION pgraft.get_cluster_version()
+RETURNS integer
+LANGUAGE C
+AS 'pgraft', 'pgraft_get_cluster_version';
+
 REVOKE ALL ON FUNCTION pgraft.get_cluster_id() FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgraft.get_cluster_version() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION pgraft.get_cluster_id() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgraft.get_cluster_version() TO PUBLIC;
 
 -- "clusterID" was pgraft.initial_cluster_token, the secret with which the
 -- members authenticate each other.

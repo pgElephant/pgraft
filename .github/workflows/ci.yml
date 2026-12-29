@@ -146,11 +146,21 @@ jobs:
           WORKDIR: ${{ runner.temp }}/cluster
         run: test/cluster/run.sh
 
-      # Network partitions, crashes under load, loss of the majority, and
-      # settings that raft must refuse.
+      # Network partitions, crashes under load, loss of the majority, settings
+      # that raft must refuse, and a rolling upgrade from an older build.
       - name: TAP tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: make tapcheck PROVE_FLAGS="--timer -j 2"
+
+      # Data written by a cluster of the real release 2.1, which is built here
+      # and installed for the time of the test; so this is the last one.
+      - name: Upgrade from 2.1
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          WORKDIR: ${{ runner.temp }}/real-2x
+        run: |
+          git fetch --depth 1 origin tag v2.1
+          SUDO=sudo test/upgrade/real-2x.sh
 
       - name: Regression differences on failure
         if: failure()
@@ -168,6 +178,7 @@ jobs:
           path: |
             test/tmp_check/log
             ${{ runner.temp }}/cluster/*.log
+            ${{ runner.temp }}/real-2x/*.log
           if-no-files-found: ignore
 
   # An unmodified Patroni, pinned in test/patroni/requirements.txt, with a

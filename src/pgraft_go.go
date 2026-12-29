@@ -1303,6 +1303,7 @@ func pgraft_go_start() C.int {
 	runGoroutine(func() { readIndexes.run(node, ctx, stop, readsRequested, readsServed) })
 	runGoroutine(func() { leases.run(ctx, proposeLeaseExpiry) })
 	runGoroutine(func() { serveLeaseRequests(ctx) })
+	announceTestBuild()
 	clientMutex.Lock()
 	member := selfDescription(clientConfigured)
 	clientMutex.Unlock()
@@ -5968,21 +5969,29 @@ func refusePeer(conn net.Conn, notice []byte) {
 // pgraft.initial_cluster_token, in which each side proves that it knows the
 // token without sending it:
 //
-//	dialer   -> acceptor  magic, dialer ID, dialer nonce
-//	acceptor -> dialer    acceptor nonce, HMAC("accept", ids, nonces)
-//	dialer   -> acceptor  HMAC("dial", ids, nonces)
+//	dialer   -> acceptor  magic, dialer ID, dialer nonce, dialer versions
+//	acceptor -> dialer    acceptor nonce, acceptor versions,
+//	                      HMAC("accept", ids, nonces, versions)
+//	dialer   -> acceptor  HMAC("dial", ids, nonces, versions)
 //
 // The MACs cover both node IDs and both nonces, so a handshake cannot be
 // replayed, and the dialer also checks that it reached the node it meant to.
 // Once a connection is authenticated, every message on it must come from
 // the authenticated peer and be addressed to this node.
 //
-// The magic is followed by a version, which is that of everything the nodes
-// share: the messages, the raft entries and the snapshots.  Releases 2.x have
-// version 1.  They would drop the entries they do not know and could not load
-// a snapshot of this release, so their stores would silently fall behind.
-// Neither side therefore accepts the other.  To raft that is a node that
-// cannot be reached, which costs availability at worst.
+// The versions are the range of cluster versions each side supports and the
+// one it runs at (features.go).  The MACs cover them as they were sent, so
+// nobody on the way can make a member look older than it is.  Each side checks
+// them only when the other one is authenticated, and both then come to the
+// same result.  To raft a peer that is refused is a node that cannot be
+// reached, which costs availability at worst.
+//
+// The magic is followed by the version of the handshake itself.  Releases 2.x
+// have version 1 and announce nothing.  They would drop the raft entries they
+// do not know and could not load a snapshot of this release, so their stores
+// would silently fall behind.  Neither side therefore accepts the other.  A
+// release that shares more than this one raises the cluster version; the
+// version here has to stay, or the two could not even say what they support.
 const (
 	peerMagic      = "PGRF"
 	peerProtoVer   = 2
@@ -6004,7 +6013,8 @@ func derivePeerAuthKey(token string) []byte {
 	return sum[:]
 }
 
-func peerMAC(role string, dialer, acceptor uint64, dialerNonce, acceptorNonce []byte) []byte {
+// peerMAC covers the announcements with their lengths.
+func peerMAC(role string, dialer, acceptor uint64, dialerNonce, acceptorNonce []byte, announcements ...[]byte) []byte {
 	mac := hmac.New(sha256.New, peerAuthKey)
 	mac.Write([]byte(role))
 	var ids [16]byte
@@ -6013,7 +6023,34 @@ func peerMAC(role string, dialer, acceptor uint64, dialerNonce, acceptorNonce []
 	mac.Write(ids[:])
 	mac.Write(dialerNonce)
 	mac.Write(acceptorNonce)
+	for _, a := range announcements {
+		mac.Write(a)
+	}
 	return mac.Sum(nil)
+}
+
+// readAnnouncement reads the rest of an announcement of versions, given its
+// length as it was sent, and returns all of it.
+func readAnnouncement(conn net.Conn, length []byte) ([]byte, error) {
+	n := binary.BigEndian.Uint16(length)
+	if n > maxAnnouncementSize {
+		return nil, fmt.Errorf("malformed announcement of versions (%d bytes)", n)
+	}
+	sent := append([]byte(nil), length...)
+	sent = append(sent, make([]byte, n)...)
+	_, err := io.ReadFull(conn, sent[len(length):])
+	return sent, err
+}
+
+// admitPeer decides whether an authenticated peer can be in one cluster with
+// this node, given the announcements of both as they were sent.
+func admitPeer(peer uint64, ours versionRange, sent []byte) error {
+	theirs, err := decodeVersions(sent[2:])
+	if err != nil {
+		return fmt.Errorf("node %d: %w", peer, err)
+	}
+	clientMembers.announced(peer, theirs)
+	return checkVersions(ours, theirs, peer)
 }
 
 func newNonce() ([]byte, error) {
@@ -6030,16 +6067,20 @@ func dialHandshake(conn net.Conn, peer uint64) error {
 		return err
 	}
 
-	hello := make([]byte, 0, len(peerMagic)+1+8+peerNonceSize)
+	versions := ownVersions()
+	announced := versions.encode()
+	hello := make([]byte, 0, len(peerMagic)+1+8+peerNonceSize+len(announced))
 	hello = append(hello, peerMagic...)
 	hello = append(hello, peerProtoVer)
 	hello = binary.BigEndian.AppendUint64(hello, self)
 	hello = append(hello, nonce...)
+	hello = append(hello, announced...)
 	if _, err := conn.Write(hello); err != nil {
 		return err
 	}
 
-	reply := make([]byte, peerNonceSize+sha256.Size)
+	// The start of the reply: a nonce and the length of the announcement.
+	reply := make([]byte, peerNonceSize+2)
 	if n, err := io.ReadFull(conn, reply); err != nil {
 		if n == 0 && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)) {
 			return fmt.Errorf("node %d closed the connection during the handshake; "+
@@ -6051,13 +6092,24 @@ func dialHandshake(conn net.Conn, peer uint64) error {
 		return fmt.Errorf("node %d requires TLS, but this node does not use it "+
 			"(pgraft.cert_file and pgraft.key_file are not set here)", peer)
 	}
-	theirNonce, theirMAC := reply[:peerNonceSize], reply[peerNonceSize:]
-	if !hmac.Equal(theirMAC, peerMAC("accept", self, peer, nonce, theirNonce)) {
+	theirNonce := reply[:peerNonceSize]
+	theirs, err := readAnnouncement(conn, reply[peerNonceSize:])
+	if err != nil {
+		return err
+	}
+	theirMAC := make([]byte, sha256.Size)
+	if _, err := io.ReadFull(conn, theirMAC); err != nil {
+		return err
+	}
+	if !hmac.Equal(theirMAC, peerMAC("accept", self, peer, nonce, theirNonce, announced, theirs)) {
 		return fmt.Errorf("node %d failed authentication (wrong node, or a different pgraft.initial_cluster_token)", peer)
 	}
 
-	_, err = conn.Write(peerMAC("dial", self, peer, nonce, theirNonce))
-	return err
+	// Also to a peer that is then refused, so that it can say why in its log.
+	if _, err := conn.Write(peerMAC("dial", self, peer, nonce, theirNonce, announced, theirs)); err != nil {
+		return err
+	}
+	return admitPeer(peer, versions, theirs)
 }
 
 // acceptHandshake authenticates an incoming connection and returns the ID of
@@ -6089,12 +6141,23 @@ func acceptHandshake(conn net.Conn) (uint64, error) {
 	if peer == 0 || peer == self {
 		return 0, fmt.Errorf("invalid node ID %d", peer)
 	}
+	length := make([]byte, 2)
+	if _, err := io.ReadFull(conn, length); err != nil {
+		return 0, err
+	}
+	theirs, err := readAnnouncement(conn, length)
+	if err != nil {
+		return 0, err
+	}
 
 	nonce, err := newNonce()
 	if err != nil {
 		return 0, err
 	}
-	reply := append(append([]byte(nil), nonce...), peerMAC("accept", peer, self, theirNonce, nonce)...)
+	versions := ownVersions()
+	announced := versions.encode()
+	reply := append(append([]byte(nil), nonce...), announced...)
+	reply = append(reply, peerMAC("accept", peer, self, theirNonce, nonce, theirs, announced)...)
 	if _, err := conn.Write(reply); err != nil {
 		return 0, err
 	}
@@ -6103,10 +6166,10 @@ func acceptHandshake(conn net.Conn) (uint64, error) {
 	if _, err := io.ReadFull(conn, proof); err != nil {
 		return 0, err
 	}
-	if !hmac.Equal(proof, peerMAC("dial", peer, self, theirNonce, nonce)) {
+	if !hmac.Equal(proof, peerMAC("dial", peer, self, theirNonce, nonce, theirs, announced)) {
 		return 0, fmt.Errorf("peer claiming to be node %d failed authentication", peer)
 	}
-	return peer, nil
+	return peer, admitPeer(peer, versions, theirs)
 }
 
 // handleConnectionMessages reads frames from a peer connection until it fails.
@@ -6287,6 +6350,9 @@ func registerConn(id uint64, conn net.Conn) {
 	if old != nil && old.Conn != nil && old.Conn != conn {
 		old.Conn.Close()
 	}
+
+	// The cluster version may have been raised since the handshake.
+	dropOlderPeers(int(storedVersion.Load()))
 }
 
 // dropConn closes conn and forgets it, but only if it is still the
@@ -6566,6 +6632,9 @@ func pgraft_go_get_stats(out *C.pgraft_go_stats) (rc C.int) {
 		if p.learner {
 			cp.is_learner = 1
 		}
+		info := clientMembers.get(p.id)
+		cp.oldest_version = C.int(info.Oldest)
+		cp.latest_version = C.int(info.API)
 	}
 	return 0
 }

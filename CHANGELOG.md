@@ -15,6 +15,17 @@ This section lists what differs from 2.1.
 
 ### Added
 
+- Rolling upgrades from 3.0 to later releases. Every member announces the
+  range of cluster versions it supports in the peer handshake, where the
+  token's HMAC covers it. The leader raises the version of the cluster, with a
+  raft entry, to the highest that all members support, once it is connected
+  to all of them. The version is saved with the store, is part of snapshots
+  and never goes down; `pgraft.get_cluster_version()` returns it, and
+  `pgraft.peer_stats` has the new columns `oldest_version` and
+  `latest_version`. What a version adds is refused before that. A member that
+  does not support the cluster's version is refused, and does not start raft
+  on a store that has it; both say why in the log. Members of 2.x still
+  cannot run together with 3.0 (#118).
 - The JSON API of etcd v3 on the client port, for Patroni and other
   programs that use etcd's gRPC gateway: ranges, puts, deletes and
   transactions, leases, watches, the member list, the status and

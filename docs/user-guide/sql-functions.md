@@ -35,6 +35,7 @@ Open to every role:
 - `pgraft.get_worker_state()`
 - `pgraft.get_version()`
 - `pgraft.get_cluster_id()`
+- `pgraft.get_cluster_version()`
 - `pgraft.member_id(text)`
 - `pgraft.get_queue_status()`
 - `pgraft.get_command_status()`
@@ -457,6 +458,24 @@ A cluster upgraded from 2.x gets its ID from the first leader that runs
 3.0. The raft entry with the ID also gives the keys taken over from 2.x
 their revision, which is the same on every member. Writes wait for the ID,
 for at most `pgraft.write_timeout`.
+
+---
+
+### `pgraft.get_cluster_version()`
+Get the version the cluster runs at, as far as this node knows.
+
+```sql
+SELECT pgraft.get_cluster_version();
+```
+
+**Returns:** `integer`
+
+It decides which features may be used while members run different releases.
+A new cluster is at version 1. The leader raises the version once every member
+is connected and supports a higher one, and it never goes down. It is part of
+the replicated store, so a node that lags behind may show an earlier one. See
+[Upgrading](../operations/best-practices.md#upgrading). It is not the version
+of the extension, which `pgraft.get_version()` returns.
 
 ---
 
@@ -1543,7 +1562,8 @@ SELECT node_id, state, lag_entries, last_contact_ms FROM pgraft.peer_stats;
 
 **Returns:** one row per other member with `node_id`, `state` (`probe`,
 `replicate` or `snapshot`), `match_index`, `next_index`, `lag_entries`,
-`last_contact_ms`, `active` and `is_learner`.
+`last_contact_ms`, `active`, `is_learner`, and `oldest_version` and
+`latest_version`, the range of cluster versions the member supports.
 
 ---
 

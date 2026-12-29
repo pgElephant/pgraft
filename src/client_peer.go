@@ -12,9 +12,11 @@ package main
 //   - the leader's answer if it has not proposed such a write;
 //   - a question about a lease for the leader, and its answer (client_lease.go);
 //   - a member's name and client URLs, sent on every new connection, so that
-//     each member can list them all, and that it can apply the entries of the
-//     client port.  They are kept in the data directory, or a restarted node
-//     would not know those of a member that is down.
+//     each member can list them all.  They are kept in the data directory, or a
+//     restarted node would not know those of a member that is down.
+//
+// Which versions a member supports is announced earlier, in the handshake; see
+// features.go.
 
 import (
 	"context"
@@ -118,7 +120,7 @@ func receivePeerMessage(from uint64, data []byte) {
 			logWarning("malformed member description from node %d: %v", from, err)
 			return
 		}
-		clientMembers.learn(from, m)
+		clientMembers.describe(from, m)
 	}
 }
 
@@ -181,15 +183,14 @@ func answerPeerLease(from uint64, q leaseQuestion) {
 	}
 }
 
-// clientAPILevel stands for the entries this build can apply for the client
-// port.  Raise it when a member that lacks a new kind of entry would end up
-// with another store than the rest.
-const clientAPILevel = 1
+// clientAPILevel is the latest cluster version this release knows.
+const clientAPILevel = featureLatest
 
-// memberInfo is what a member says about itself.  An older build says
-// nothing, or has no API.
+// memberInfo is what a member says about itself.  API and Oldest are the
+// latest and the oldest cluster version it supports, as of its last handshake.
 type memberInfo struct {
 	API        int      `json:"api,omitempty"`
+	Oldest     int      `json:"oldest,omitempty"`
 	Name       string   `json:"name,omitempty"`
 	ClientURLs []string `json:"client_urls,omitempty"`
 }
@@ -223,13 +224,25 @@ func (d *memberDirectory) open(path string) {
 		return
 	}
 	for id, info := range saved {
-		d.known[id] = info
+		if _, ok := d.known[id]; !ok { // it may have connected already
+			d.known[id] = info
+		}
 	}
 }
 
 // learn records what a member says about itself.  It must not wait, as it runs
 // on the goroutine that reads the connection; save does the writing.
 func (d *memberDirectory) learn(id uint64, info memberInfo) {
+	d.record(id, info, false)
+}
+
+// describe is learn for what a member says once it is connected.  The versions
+// it supports are those of the handshake, whatever the message says.
+func (d *memberDirectory) describe(id uint64, info memberInfo) {
+	d.record(id, info, true)
+}
+
+func (d *memberDirectory) record(id uint64, info memberInfo, keepVersions bool) {
 	urls, err := parseClientURLs("client URLs", strings.Join(info.ClientURLs, ","))
 	if err != nil || len(urls) > maxMemberURLs {
 		logWarning("node %d announced client URLs that are not valid", id)
@@ -238,9 +251,26 @@ func (d *memberDirectory) learn(id uint64, info memberInfo) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if old, ok := d.known[id]; ok && reflect.DeepEqual(old, info) {
+	old, ok := d.known[id]
+	if keepVersions {
+		info.API, info.Oldest = old.API, old.Oldest
+	}
+	if ok && reflect.DeepEqual(old, info) {
 		return
 	}
+	d.known[id] = info
+	d.dirty = true
+}
+
+// announced records the versions a member has announced in the handshake.
+func (d *memberDirectory) announced(id uint64, v versionRange) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	info := d.known[id]
+	if info.API == v.latest && info.Oldest == v.oldest {
+		return
+	}
+	info.API, info.Oldest = v.latest, v.oldest
 	d.known[id] = info
 	d.dirty = true
 }
@@ -289,11 +319,16 @@ func (d *memberDirectory) get(id uint64) memberInfo {
 // A member never heard of does not count: a node that was added but has not
 // started must not stop the clients' writes.
 func (d *memberDirectory) lacking(conf raftpb.ConfState, self uint64) []uint64 {
+	return d.lackingFeature(conf, self, featureClientAPI)
+}
+
+// lackingFeature is lacking for any of the features.
+func (d *memberDirectory) lackingFeature(conf raftpb.ConfState, self uint64, feature int) []uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var ids []uint64
 	for _, id := range sortedMembers(conf) {
-		if info, ok := d.known[id]; ok && id != self && info.API < clientAPILevel {
+		if info, ok := d.known[id]; ok && id != self && info.API < feature {
 			ids = append(ids, id)
 		}
 	}
@@ -326,7 +361,8 @@ func selfDescription(cfg *clientConfig) memberInfo {
 
 	initialClusterMutex.RLock()
 	defer initialClusterMutex.RUnlock()
-	info := memberInfo{API: clientAPILevel, Name: memberName(initialClusterMembers, raftConfig.ID, addr)}
+	info := memberInfo{API: supportedLatest, Oldest: featureOldest,
+		Name: memberName(initialClusterMembers, raftConfig.ID, addr)}
 	if cfg != nil {
 		info.ClientURLs = cfg.advertise
 	}

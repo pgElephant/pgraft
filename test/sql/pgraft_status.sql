@@ -176,3 +176,15 @@ SELECT pgraft.kv_exists('regress_status') AS written;
 SELECT elections_triggered > 0 AS elections, messages_processed AS messages,
        heartbeats_sent AS heartbeats
   FROM pgraft.get_cluster_status();
+
+-- The leader raises the cluster version once every member supports a higher
+-- one.  A node by itself does so right after it has given the cluster its ID.
+DO $$
+BEGIN
+    FOR i IN 1..300 LOOP
+        EXIT WHEN pgraft.get_cluster_version() > 1;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+END
+$$;
+SELECT pgraft.get_cluster_version() > 1 AS raised;

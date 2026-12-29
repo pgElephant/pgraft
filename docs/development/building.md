@@ -152,6 +152,7 @@ object depends on it, so a Go change also recompiles the C sources.
 | `pgraft_state.c` | State management, shared memory |
 | `pgraft_kv.c` | Key-value store implementation |
 | `pgraft_kv_sql.c` | KV SQL interface |
+| `pgraft_version.c` | The cluster version in the store, and the check that this build supports it |
 | `pgraft_lease.c` | Lease SQL functions, and requests to the Go layer |
 | `pgraft_util.c` | Utility functions |
 | `pgraft_go.c` | CGO wrapper for Go library |
@@ -186,6 +187,13 @@ object depends on it, so a Go change also recompiles the C sources.
 - `src/client_write.go` - Proposes writes and waits for their outcome
 - `src/client_peer.go` - Forwards writes to the leader, and learns the
   other members' client URLs
+
+`src/features.go` has the cluster versions: what each one adds, which of them
+this build supports, and when the leader raises the version. A new kind of raft
+entry, a new message between members or anything new in a snapshot needs a new
+version at the end of that list. Whatever writes the entry checks
+`membersLacking()` first, in SQL functions `pgraft_version_require()`, and
+whatever sends the message `memberSupports()`.
 
 Goroutines run on threads PostgreSQL does not know and must not call any
 PostgreSQL function. Code that serves HTTP therefore does not import

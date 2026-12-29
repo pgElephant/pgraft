@@ -20,6 +20,7 @@
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_kv_v1.h"
 #include "../include/pgraft_go.h"
+#include "../include/pgraft_version.h"
 
 #include "executor/spi.h"
 #include "utils/snapmgr.h"
@@ -706,6 +707,15 @@ pgraft_apply_kv_operation(uint64 raft_index, uint64 raft_term, const char *json_
 		}
 		if (kv_result == PGRAFT_KV_REJECTED)
 			reject_reason = "malformed cluster ID entry";
+		goto finish;
+	}
+
+	/* Every member supports a higher cluster version. */
+	if (type != NULL && strcmp(type, "cluster_version") == 0)
+	{
+		kv_result = pgraft_version_apply(raft_index, raft_term, json_data);
+		if (kv_result == PGRAFT_KV_REJECTED)
+			reject_reason = "malformed cluster version entry";
 		goto finish;
 	}
 

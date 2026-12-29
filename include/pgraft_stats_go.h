@@ -32,6 +32,8 @@ typedef struct pgraft_go_peer_stats
 	int			state;			/* PGRAFT_PEER_STATE_* */
 	int			active;			/* heard from within an election timeout */
 	int			is_learner;
+	int			oldest_version; /* cluster versions it supports, as of its */
+	int			latest_version; /* last handshake; 0 if there was none */
 } pgraft_go_peer_stats;
 
 /*

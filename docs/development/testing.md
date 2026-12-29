@@ -9,7 +9,7 @@ Four workflows in `.github/workflows` build and test pgraft:
 
 | Workflow | Runs on | What it does |
 |---|---|---|
-| **CI** (`ci.yml`) | every push to `main` and `V*_STABLE`, every pull request | lints the workflows and shell scripts; runs the Go tests with the race detector; on PostgreSQL 15 to 18 builds pgraft and runs the regression, upgrade, three-node cluster and TAP tests, and Patroni on a pgraft store; builds and tests on macOS; builds one DEB and one RPM package and tests them installed |
+| **CI** (`ci.yml`) | every push to `main` and `V*_STABLE`, every pull request | lints the workflows and shell scripts; runs the Go tests with the race detector; on PostgreSQL 15 to 18 builds pgraft and runs the regression, upgrade, three-node cluster and TAP tests, and an upgrade of a cluster of the real release 2.1, and Patroni on a pgraft store; builds and tests on macOS; builds one DEB and one RPM package and tests them installed |
 | **Packages** (`packages.yml`) | called by CI and Release, or by hand | makes the source tarball and builds DEB packages for Ubuntu 22.04 and 24.04 and RPM packages for Enterprise Linux 8 and 9, for PostgreSQL 15 to 18 on amd64 and arm64; each package is installed in a clean container and the regression tests run against it |
 | **Release** (`release.yml`) | a pushed `vX.Y` tag, or by hand | checks that the tag, `pgraft.control`, the RPM spec and `CHANGELOG.md` agree on the version, builds every package, and attaches them with the source tarball and `SHA256SUMS` to the GitHub release |
 | **Docs** (`docs.yml`) | changes to the documentation | builds this site with `mkdocs build --strict`, and publishes it from `main` |
@@ -52,6 +52,17 @@ the store's majority.
 ```bash
 PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/patroni/run.sh
 ```
+
+## Rolling Upgrade Tests
+
+No earlier release can run together with 3.0, so the tests of rolling upgrades
+make their own older builds. `make tapcheck` builds the Go library twice more
+with the linker flag `-X main.testLatestVersion=N`: once with `-1`, which
+supports all cluster versions but the latest, and once with `1`, which supports
+only the first. They announce and accept only those versions, and are otherwise
+the current code. They stay in `test/older` and are never installed.
+`test/upgrade/real-2x.sh` builds the real release 2.1 from its tag and upgrades
+a cluster that it has written.
 
 `test/README.md` describes these and the Go, upgrade and cluster tests,
 and where to add a test.

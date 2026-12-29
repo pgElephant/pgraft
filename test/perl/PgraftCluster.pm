@@ -199,6 +199,7 @@ Create the nodes of a cluster, without starting them.  The options are
   proxy  if true, the peers talk through a PgraftProxy
   conf   hash of settings for every node, on top of the default ones
   token  pgraft.initial_cluster_token
+  build  the build every node starts with, see use_build() (default: current)
 
 =cut
 
@@ -217,6 +218,10 @@ sub new
 	# All addresses first: every node's configuration lists every member.
 	$self->_reserve($_) foreach 1 .. $count;
 	$self->_create($_, 'new', 1 .. $count) foreach 1 .. $count;
+	if ($options{build})
+	{
+		$self->use_build($_, $options{build}) foreach 1 .. $count;
+	}
 	return $self;
 }
 
@@ -386,6 +391,65 @@ sub set_conf
 	}
 	$self->pg($n)->append_conf('postgresql.conf', $text);
 	return;
+}
+
+=pod
+
+=item $cluster->use_build($n, $build)
+
+Have a node use another build of the Go library when it is next started:
+"previous", which supports all cluster versions but the latest, "oldest", which
+supports only version 1, or "current", the installed one.  "make tapcheck"
+builds the first two.
+
+=item $cluster->version($n)
+
+The cluster version a node knows of.
+
+=item $cluster->wait_version($version, @nodes)
+
+Wait until the nodes (default: all) are at a cluster version or beyond it.
+What a version adds can be used on the leader from then on.
+
+=cut
+
+sub use_build
+{
+	my ($self, $n, $build) = @_;
+	my $path = '';
+
+	if ($build ne 'current')
+	{
+		my $dir = $ENV{PGRAFT_OLDER_GO_LIBS}
+		  or croak 'PGRAFT_OLDER_GO_LIBS is not set; run the tests with "make tapcheck"';
+		($path) = grep { -e $_ } glob "$dir/$build/pgraft_go.{so,dylib}";
+		croak "there is no \"$build\" build in $dir" unless $path;
+	}
+	elsif ($ENV{EXTRA_CONF}
+		&& slurp_file($ENV{EXTRA_CONF}) =~ /^\s*pgraft\.go_library_path\s*=\s*'([^']*)'/m)
+	{
+		$path = $1;
+	}
+	$self->set_conf($n, 'pgraft.go_library_path' => $path);
+	return;
+}
+
+sub version
+{
+	my ($self, $n) = @_;
+	return $self->sql($n, 'SELECT pgraft.get_cluster_version()');
+}
+
+sub wait_version
+{
+	my ($self, $version, @nodes) = @_;
+	@nodes = $self->nodes unless @nodes;
+	return wait_until(
+		"cluster version $version on nodes @nodes",
+		sub {
+			!grep { my $found = $self->version($_); !defined $found || $found < $version }
+			  @nodes;
+		});
 }
 
 =pod

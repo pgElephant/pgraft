@@ -192,6 +192,77 @@ a path inside the data directory has to have that directory moved while
 its server is stopped for the upgrade; see
 [Behaviour and Limits](limits.md#raft-state-and-pgraftdata_dir).
 
+**Which versions can run together**
+
+What the members of a cluster share, which is the raft entries, the messages
+between them and the contents of snapshots and of `kv_store.dat`, is numbered
+by a *cluster version*. Each release supports a range of them and announces it
+in the handshake of every peer connection. The cluster runs at one version,
+which `pgraft.get_cluster_version()` returns.
+
+| Release | Cluster versions |
+|---|---|
+| 2.x | none: it cannot run together with any other release |
+| 3.0 | 1 to 4 |
+
+| Cluster version | What it adds |
+|---|---|
+| 1 | the store, leases, watches and client port of 3.0 |
+| 2 | keys longer than 255 bytes |
+| 3 | users and roles in the replicated store |
+| 4 | snapshots sent in chunks |
+
+Two releases can run together if both support the version the cluster runs
+at. A node that does not is refused by the others, and the log on both sides
+names the cluster version and the versions the older release supports.
+
+The leader raises the version by itself, to the highest that every member
+supports, learners included. It never goes down. For that the leader has to
+be connected to all members: one that is stopped, or that was added and has
+never started, holds the version back, because nobody knows which release it
+will come with. Start it, or remove it from the cluster. Until the version has
+been raised, what a later version adds to the store is refused, with an error
+that says that not every member supports it; everything else works. How a
+snapshot is sent depends only on the two members concerned.
+
+```sql
+SELECT pgraft.get_cluster_version();
+
+-- On the leader: what every other member supports
+SELECT node_id, oldest_version, latest_version FROM pgraft.peer_stats;
+```
+
+**Upgrading from 3.0 to a later release**
+
+Nodes from 3.0 on are upgraded one at a time, and the cluster takes writes
+meanwhile. The followers come first and the leader last. On each node:
+
+1. Check that every other node is up and that `pgraft.peer_stats` on the
+   leader shows no lag: while a node is down, a cluster of three cannot lose
+   another one.
+2. On the leader, hand over with `SELECT pgraft.transfer_leadership();`.
+3. Stop PostgreSQL, install the new release and start PostgreSQL.
+4. Wait until the node has caught up, and go on with the next one.
+
+When the last node has been upgraded the cluster version goes up. Then run
+`ALTER EXTENSION pgraft UPDATE` in each database that has the extension.
+
+**A downgrade is possible until the cluster version goes up**, that is, as
+long as one member still runs the old release. Stop the node, install the old
+release and start it again. So upgrade the last node only once you are sure
+that you want to stay with the new release. After that an older release that
+does not support the version does not start raft on the node's
+`pgraft.data_dir`, changes nothing there, and logs:
+
+```
+pgraft: the key/value store has cluster version 4, which this release of pgraft does not support
+```
+
+Install the newer release again and the node goes on. The only way back is
+then to stop all nodes and restore a backup of `pgraft.data_dir`, taken before
+the upgrade, on every one of them, which loses what was written since. If two
+releases support the same latest version, the way back stays open.
+
 **Upgrading from 2.x to 3.0**
 
 All nodes have to be stopped at the same time. A node of 2.x and a node of

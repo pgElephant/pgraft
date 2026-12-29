@@ -180,6 +180,7 @@ progress of the other members, so the view is empty on every other node.
 | `last_contact_ms` | Milliseconds since a raft message last arrived from the member; `NULL` if none has arrived since this node started |
 | `active` | Whether a message arrived within the last election timeout |
 | `is_learner` | Whether the member is a non-voting learner |
+| `oldest_version`, `latest_version` | The [cluster versions](best-practices.md#upgrading) that the member's release supports, as it announced when it last connected; `NULL` if it never has |
 
 ```sql
 -- Replication lag of every follower, run on the leader

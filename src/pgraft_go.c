@@ -95,6 +95,10 @@ static pgraft_go_client_awaits_func pgraft_go_client_awaits_ptr = NULL;
 typedef void (*pgraft_go_client_outcome_func) (const char *client_id, int status,
 											   const char *data, unsigned long len);
 static pgraft_go_client_outcome_func pgraft_go_client_outcome_ptr = NULL;
+typedef int (*pgraft_go_set_cluster_version_func) (int version, int *oldest, int *latest);
+static pgraft_go_set_cluster_version_func pgraft_go_set_cluster_version_ptr = NULL;
+typedef void (*pgraft_go_raise_cluster_version_func) (void);
+static pgraft_go_raise_cluster_version_func pgraft_go_raise_cluster_version_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -145,6 +149,8 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_lease_load_ptr = NULL;
 	pgraft_go_client_awaits_ptr = NULL;
 	pgraft_go_client_outcome_ptr = NULL;
+	pgraft_go_set_cluster_version_ptr = NULL;
+	pgraft_go_raise_cluster_version_ptr = NULL;
 }
 
 /*
@@ -1052,6 +1058,38 @@ void
 pgraft_go_client_outcome(const char *client_id, int status, const char *data, size_t len)
 {
 	pgraft_go_client_outcome_ptr(client_id, status, data, (unsigned long) len);
+}
+
+/*
+ * Tell the Go layer the cluster version of the store.  Returns 0, or -1 if the
+ * library does not support that version, and the versions it does support.
+ * Raises an ERROR if it has no such function.
+ */
+int
+pgraft_go_set_cluster_version(int version, int *oldest, int *latest)
+{
+	if (!pgraft_go_is_loaded())
+		elog(ERROR, "pgraft: go library not loaded");
+	if (pgraft_go_set_cluster_version_ptr == NULL)
+		pgraft_go_set_cluster_version_ptr = (pgraft_go_set_cluster_version_func)
+			dlsym(go_lib_handle, "pgraft_go_set_cluster_version");
+	if (pgraft_go_set_cluster_version_ptr == NULL)
+		elog(ERROR, "pgraft: the Go library has no support for cluster versions");
+
+	return pgraft_go_set_cluster_version_ptr(version, oldest, latest);
+}
+
+/* Propose a higher cluster version if this node leads and all support it. */
+void
+pgraft_go_raise_cluster_version(void)
+{
+	if (!pgraft_go_is_loaded())
+		return;
+	if (pgraft_go_raise_cluster_version_ptr == NULL)
+		pgraft_go_raise_cluster_version_ptr = (pgraft_go_raise_cluster_version_func)
+			dlsym(go_lib_handle, "pgraft_go_raise_cluster_version");
+	if (pgraft_go_raise_cluster_version_ptr != NULL)
+		pgraft_go_raise_cluster_version_ptr();
 }
 
 int

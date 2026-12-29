@@ -215,6 +215,14 @@ need them.
 
 The [changelog](CHANGELOG.md) lists every change in 2.0.
 
+### Upgrading from 3.0
+
+From 3.0 on, nodes are upgraded one at a time while the cluster takes writes.
+New features that the older release does not know are refused until every node
+has been upgraded, and until then a downgrade is possible. The
+[best-practices guide](docs/operations/best-practices.md#upgrading) says which
+versions can run together.
+
 ### Upgrading from 2.x
 
 **Stop every node, install 3.0 on all of them, then start them again.** Nodes

@@ -36,7 +36,9 @@ SELECT attname, format_type(atttypid, atttypmod)
  last_contact_ms | bigint
  active          | boolean
  is_learner      | boolean
-(8 rows)
+ oldest_version  | integer
+ latest_version  | integer
+(10 rows)
 
 SELECT count(*) AS rows FROM pgraft.stats;
  rows 

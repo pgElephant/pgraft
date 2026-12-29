@@ -271,8 +271,8 @@ pgraft_get_peer_stats(PG_FUNCTION_ARGS)
 	for (i = 0; i < npeers; i++)
 	{
 		pgraft_go_peer_stats *peer = &peers[i];
-		Datum		values[8];
-		bool		nulls[8];
+		Datum		values[10];
+		bool		nulls[10];
 
 		memset(nulls, 0, sizeof(nulls));
 		values[0] = Int64GetDatum((int64) peer->node_id);
@@ -287,6 +287,9 @@ pgraft_get_peer_stats(PG_FUNCTION_ARGS)
 			nulls[5] = true;
 		values[6] = BoolGetDatum(peer->active != 0);
 		values[7] = BoolGetDatum(peer->is_learner != 0);
+		values[8] = Int32GetDatum(peer->oldest_version);
+		values[9] = Int32GetDatum(peer->latest_version);
+		nulls[8] = nulls[9] = (peer->latest_version == 0);
 
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}

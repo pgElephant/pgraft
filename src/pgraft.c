@@ -49,6 +49,7 @@
 #include "../include/pgraft_read.h"
 #include "../include/pgraft_client.h"
 #include "../include/pgraft_lease.h"
+#include "../include/pgraft_version.h"
 
 /* Function declarations */
 /* Forward declarations */
@@ -629,6 +630,7 @@ pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
 				return PGRAFT_APPLY_RETRY;
 			pgraft_lease_load();
 			pgraft_go_lease_changed();
+			pgraft_version_load();
 			free(slot->payload);
 			slot->payload = NULL;
 			pgraft_record_applied_index(slot->raft_index);
@@ -1321,6 +1323,9 @@ pgraft_main(Datum main_arg)
 	elog(LOG, "pgraft: background worker raft initialization successful");
 	pgraft_worker_remember_settings();
 
+	/* Go no further on a store that needs a later release. */
+	pgraft_version_load();
+
 	/* Give the Go layer the leases of the saved store, before raft runs. */
 	pgraft_lease_requests_attach();
 	pgraft_lease_load();
@@ -1398,7 +1403,11 @@ pgraft_main(Datum main_arg)
 		if ((sleep_count % 5 == 0 || pgraft_kv_get_cluster_id() == 0) &&
 			pgraft_go_is_loaded())
 			pgraft_worker_cluster_id();
-		
+
+		/* Before that, the raft log may take only entries of 2.x. */
+		if (pgraft_kv_get_cluster_id() != 0)
+			pgraft_go_raise_cluster_version();
+
 		if (sleep_count % 10 == 0 && pgraft_go_is_loaded())
 		{
 			(void) pgraft_go_trigger_heartbeat();

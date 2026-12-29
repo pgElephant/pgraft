@@ -30,6 +30,7 @@
 
 #include "../include/pgraft_kv.h"
 #include "../include/pgraft_kv_v1.h"
+#include "../include/pgraft_version.h"
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_json.h"
 
@@ -97,7 +98,8 @@ static dsa_area *kv_area = NULL;
  * fields are zero in an image that has none, also in one written before there
  * were any.  A compact_revision of zero stands for "nothing before the next
  * revision", which is what an image without a history knows.  cluster_id is
- * 0 in an image of a node that does not know the cluster ID.
+ * 0 in an image of a node that does not know the cluster ID, and
+ * cluster_version while no version has been agreed.
  */
 typedef struct pgraft_kv_file_header
 {
@@ -118,7 +120,7 @@ typedef struct pgraft_kv_file_header
 	int64		num_events;
 	int64		history_section_bytes;
 	int64		compact_revision;
-	int64		reserved[1];
+	int64		cluster_version;
 	int64		cluster_id;
 } pgraft_kv_file_header;
 
@@ -265,6 +267,7 @@ pgraft_kv_init_shared_memory(void)
 		pg_atomic_init_u64(&g_kv_store->last_applied_atomic, 0);
 		pg_atomic_init_u64(&g_kv_store->log_position, 0);
 		pg_atomic_init_u64(&g_kv_store->cluster_id, 0);
+		pg_atomic_init_u64(&g_kv_store->cluster_version, 0);
 		pg_atomic_init_u64(&g_kv_store->changes, 0);
 		pg_atomic_init_u64(&g_kv_store->saved_changes, 0);
 		pg_atomic_init_u64(&g_kv_store->revision_atomic, 0);
@@ -1254,6 +1257,39 @@ pgraft_kv_set_cluster_id(int64_t cluster_id, bool settle, int64_t log_index)
 	pgraft_kv_advance_applied_locked(store, log_index);
 	LWLockRelease(store->lock);
 	ConditionVariableBroadcast(&store->revision_cv);
+
+	return PGRAFT_KV_OK;
+}
+
+/* The cluster version in the store, or 0 while there is none. */
+int
+pgraft_kv_get_cluster_version(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	if (!store)
+		return 0;
+
+	return (int) pg_atomic_read_u64(&store->cluster_version);
+}
+
+/*
+ * Take over the cluster version that the raft entry at log_index carries.  One
+ * that is not higher than the version there is changes nothing.
+ */
+int
+pgraft_kv_set_cluster_version(int version, int64_t log_index)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	if (!store)
+		return PGRAFT_KV_PERSIST_FAILED;
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	if (version > (int) pg_atomic_read_u64(&store->cluster_version))
+		pg_atomic_write_u64(&store->cluster_version, (uint64) version);
+	pgraft_kv_advance_applied_locked(store, log_index);
+	LWLockRelease(store->lock);
 
 	return PGRAFT_KV_OK;
 }
@@ -3160,6 +3196,7 @@ pgraft_kv_build_image(pgraft_kv_store_t *store, int64_t applied_index,
 	hdr.deletes = store->deletes;
 	hdr.gets = (int64) pg_atomic_read_u64(&store->gets);
 	hdr.cluster_id = (int64) pg_atomic_read_u64(&store->cluster_id);
+	hdr.cluster_version = (int64) pg_atomic_read_u64(&store->cluster_version);
 	if (changes)
 		*changes = pg_atomic_read_u64(&store->changes);
 
@@ -3320,6 +3357,12 @@ pgraft_kv_parse_image(const char *image, size_t len, const char *what,
 		return false;
 	}
 
+	/*
+	 * Before looking any further: an image of a later cluster version may
+	 * hold what this build does not know, and would lose if it went on.
+	 */
+	pgraft_version_check(hdr->cluster_version, what);
+
 	p = image + sizeof(*hdr);
 	end = image + len - sizeof(crc);
 	for (i = 0; i < hdr->num_entries; i++)
@@ -3462,6 +3505,8 @@ pgraft_kv_install_locked(pgraft_kv_store_t *store,
 	pg_atomic_write_u64(&store->gets, (uint64) hdr->gets);
 	if (hdr->cluster_id > 0)
 		pg_atomic_write_u64(&store->cluster_id, (uint64) hdr->cluster_id);
+	if (hdr->cluster_version > (int64) pg_atomic_read_u64(&store->cluster_version))
+		pg_atomic_write_u64(&store->cluster_version, (uint64) hdr->cluster_version);
 	pg_atomic_write_u64(&store->last_applied_atomic,
 						(uint64) hdr->last_applied_index);
 	pg_atomic_fetch_add_u64(&store->changes, 1);
@@ -3945,6 +3990,7 @@ pgraft_kv_reset(void)
 	 */
 	store->revision = PGRAFT_KV_FIRST_REVISION;
 	pg_atomic_write_u64(&store->cluster_id, 0);
+	pg_atomic_write_u64(&store->cluster_version, 0);
 	store->puts = 0;
 	store->deletes = 0;
 	pg_atomic_write_u64(&store->gets, 0);
