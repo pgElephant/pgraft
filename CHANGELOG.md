@@ -347,6 +347,12 @@ This section lists what differs from 2.1.
 
 ### Fixed
 
+- A follower that needs a snapshot of a large store over a slow network can
+  catch up. The snapshot was one raft message that had to be written within
+  five seconds, and heartbeats waited behind it. It is now sent in chunks,
+  with other messages between them, and fails only if there is no progress
+  for ten seconds or the connection or the leadership is lost. The follower
+  checks a checksum of the whole before it applies anything (#115).
 - A node upgraded from 2.x keeps its key/value store. 3.0 could not read
   `kv_store.dat` and raft snapshots of 2.x: without a snapshot it replayed
   the log, and with one it never got its data back. Both are now read and

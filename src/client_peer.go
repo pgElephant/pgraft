@@ -11,6 +11,7 @@ package main
 //     name the client, so there is no name for the leader to trust;
 //   - the leader's answer if it has not proposed such a write;
 //   - a question about a lease for the leader, and its answer (client_lease.go);
+//   - a snapshot in chunks, and the answers to it (snapshot_transfer.go);
 //   - a member's name and client URLs, sent on every new connection, so that
 //     each member can list them all.  They are kept in the data directory, or a
 //     restarted node would not know those of a member that is down.
@@ -46,6 +47,10 @@ const (
 	peerMember      = 3 // followed by a memberInfo in JSON
 	peerLease       = 4 // followed by a leaseQuestion in JSON
 	peerLeaseAnswer = 5 // followed by a leaseAnswer in JSON
+
+	// A snapshot in chunks, and the answers to it: snapshot_transfer.go.
+	peerSnapshot       = 6
+	peerSnapshotAnswer = 7
 )
 
 const (
@@ -114,6 +119,8 @@ func receivePeerMessage(from uint64, data []byte) {
 			return
 		}
 		clientLeases.answered(a)
+	case peerSnapshotAnswer:
+		snapshotSends.answer(from, payload)
 	case peerMember:
 		var m memberInfo
 		if err := json.Unmarshal(payload, &m); err != nil {

@@ -158,6 +158,7 @@ type ManagedConnection struct {
 	Conn         net.Conn
 	Mutex        sync.Mutex // Protects writes to the connection
 	LastActivity time.Time
+	Since        time.Time // when it was made
 }
 
 // ClusterState represents the current state of the cluster
@@ -195,7 +196,8 @@ type StorageState struct {
 // maxRaftMessageBytes caps the size of a single length-prefixed frame read
 // from a peer, which has authenticated itself by then.  It has to admit the
 // largest message raft sends: a MsgSnap, which carries the whole key/value
-// store.  The store is kept below 2 GiB (pgraft.quota_backend_bytes), which
+// store.  One that is sent in chunks (snapshot_transfer.go) has the same
+// limit.  The store is kept below 2 GiB (pgraft.quota_backend_bytes), which
 // is also as much as one protobuf message can hold.
 const maxRaftMessageBytes = math.MaxInt32
 
@@ -3252,6 +3254,7 @@ func replaceRaftNode(t raftTiming) error {
 	setRaftTimingInForce(t)
 	readyStats.restarted()
 	leases.observe(0, 0)
+	snapshotSends.observe(0)
 
 	// The new node knows no leader until it hears from one.
 	clusterStateMu.Lock()
@@ -3610,8 +3613,10 @@ func processReady(rd raft.Ready) {
 	// A leader keeps the time of the leases, from when it began to lead.
 	if status.RaftState == raft.StateLeader {
 		leases.observe(status.Term, currentRaftTiming().electionTimeout())
+		snapshotSends.observe(status.Term)
 	} else {
 		leases.observe(0, 0)
+		snapshotSends.observe(0)
 	}
 
 	// Update clusterState.LeaderID and CurrentTerm based on the current Raft status.
@@ -6181,7 +6186,9 @@ func acceptHandshake(conn net.Conn) (uint64, error) {
 // part-way through a frame drops the connection: the stream cannot be
 // resynchronized, and reading on would take payload bytes for a length.
 func handleConnectionMessages(nodeID uint64, conn net.Conn) {
+	snapshots := newSnapshotReceiver(nodeID, conn)
 	defer func() {
+		snapshots.close()
 		dropConn(nodeID, conn)
 		if shouldDial(nodeID) && !stopping() {
 			requestReconnect(nodeID)
@@ -6204,8 +6211,8 @@ func handleConnectionMessages(nodeID uint64, conn net.Conn) {
 		}
 
 		conn.SetReadDeadline(time.Now().Add(peerFrameTimeout))
-		data := make([]byte, msgLen)
-		if _, err := io.ReadFull(conn, data); err != nil {
+		data, err := readFrame(conn, int(msgLen))
+		if err != nil {
 			logWarning("incomplete frame from node %d, dropping connection: %v", nodeID, err)
 			return
 		}
@@ -6226,7 +6233,9 @@ func handleConnectionMessages(nodeID uint64, conn net.Conn) {
 
 		// Not raft's: what the members tell each other for their clients.
 		if msg.Type == peerClientMessage {
-			receivePeerMessage(nodeID, msg.Context)
+			if !snapshots.take(msg.Context) {
+				receivePeerMessage(nodeID, msg.Context)
+			}
 			continue
 		}
 
@@ -6344,7 +6353,7 @@ func setPeerKeepAlive(conn net.Conn) {
 func registerConn(id uint64, conn net.Conn) {
 	connMutex.Lock()
 	old := connections[id]
-	connections[id] = &ManagedConnection{Conn: conn}
+	connections[id] = &ManagedConnection{Conn: conn, Since: time.Now()}
 	connMutex.Unlock()
 
 	if old != nil && old.Conn != nil && old.Conn != conn {
@@ -6926,6 +6935,11 @@ func requestReconnect(nodeID uint64) {
 // is for.  A member ignores a snapshot that does not list it, and would be
 // sent the same one again and again, so such a snapshot is not sent: raft is
 // told that it failed, and a new one is taken.
+//
+// A member that can take a snapshot in chunks is sent it by a goroutine, which
+// tells raft how that went.  One that has only just connected may not have
+// said yet that it can: raft is told to try again.  Any other member gets the
+// snapshot as one message.
 func deliverMessage(msg raftpb.Message) {
 	if msg.Type == raftpb.MsgSnap && !inConfState(msg.Snapshot.Metadata.ConfState, msg.To) {
 		debugLog("not sending the snapshot at index %d to node %d, which it does not list",
@@ -6935,7 +6949,17 @@ func deliverMessage(msg raftpb.Message) {
 		return
 	}
 
-	err := sendMessage(msg)
+	var err error
+	if msg.Type == raftpb.MsgSnap && memberSupports(msg.To, featureSnapshotChunks) {
+		if err = snapshotSends.start(raftCtx, msg); err == nil {
+			return
+		}
+	} else if msg.Type == raftpb.MsgSnap && awaitsAnnouncement(msg.To, time.Now()) {
+		raftNode.ReportSnapshot(msg.To, raft.SnapshotFailure)
+		return
+	} else {
+		err = sendMessage(msg)
+	}
 
 	if msg.To == raftConfig.ID {
 		return
@@ -6992,7 +7016,12 @@ func sendMessage(msg raftpb.Message) error {
 		}
 		return fmt.Errorf("not connected to node %d (%s)", msg.To, address)
 	}
+	return sendOnConnection(managedConn, msg)
+}
 
+// sendOnConnection writes a message to a peer's connection, and drops the
+// connection if that fails.
+func sendOnConnection(managedConn *ManagedConnection, msg raftpb.Message) error {
 	data, err := msg.Marshal()
 	if err != nil {
 		logError("Failed to marshal Raft message for node %d: %v", msg.To, err)
@@ -7011,14 +7040,14 @@ func sendMessage(msg raftpb.Message) error {
 
 	// Send message length first (4 bytes, big-endian)
 	if err := writeUint32(managedConn.Conn, uint32(len(data))); err != nil {
-		logError("Failed to write message length to node %d (%s): %v", msg.To, address, err)
+		logError("Failed to write message length to node %d (%s): %v", msg.To, managedConn.Conn.RemoteAddr(), err)
 		dropConn(msg.To, managedConn.Conn)
 		return err
 	}
 
 	// Then send the message data
 	if _, err := managedConn.Conn.Write(data); err != nil {
-		logError("Failed to write message data to node %d (%s): %v", msg.To, address, err)
+		logError("Failed to write message data to node %d (%s): %v", msg.To, managedConn.Conn.RemoteAddr(), err)
 		dropConn(msg.To, managedConn.Conn)
 		return err
 	}

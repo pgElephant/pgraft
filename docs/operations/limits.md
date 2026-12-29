@@ -150,6 +150,35 @@ is slightly behind can catch up from the log instead of receiving a
 full snapshot. The leader also takes a snapshot when a new member needs
 one and the last snapshot is older than the change that added it.
 
+A snapshot is sent in chunks of 16 kB over the connection that also
+carries heartbeats and log entries, which go out between the chunks. The
+leader sends only as far ahead of what the follower has confirmed as the
+network takes without delay, and never more than 4 MB.
+
+- The transfer as a whole has **no time limit**. It fails if the follower
+  confirms nothing for 10 seconds, if the connection breaks, or if the
+  leader loses its leadership. It then starts again from the beginning; a
+  part that was received is not kept.
+- The follower checks a SHA-256 checksum of the whole snapshot before it
+  hands it to raft. A partly received snapshot is never applied.
+- The leader sends from the snapshot that it holds in memory anyway, and
+  copies one chunk at a time. If it takes a newer snapshot during a
+  transfer, the older one stays in memory until that transfer ends, so
+  there can be one older snapshot for each follower being sent one.
+- A follower receives one snapshot at a time. The buffer for it grows with
+  the data that arrives, up to the size of the snapshot, and for a moment
+  one and a half times that when it is enlarged; up to about 4 MB more can
+  wait to be added to it. Applying the snapshot takes the memory described
+  under [Key/Value Store](#keyvalue-store).
+- After the snapshot the follower needs the log entries written since. If
+  they are no longer in the leader's log, because the leader took another
+  snapshot and more than `pgraft.max_log_entries` entries were written
+  during the transfer, it is sent the newer snapshot. Raise that setting if
+  a follower on a slow network does not catch up under a steady load.
+- A member that has not announced that it supports chunks, because it runs
+  an earlier build, is sent the snapshot as one message, which has to be
+  written within five seconds.
+
 ## Timing
 
 - Raft ticks every `pgraft.tick_interval` (default **100 ms**), in its
@@ -338,12 +367,10 @@ the server log for `pgraft:` messages to find the cause.
   written. After a crash the node reads the file and applies the
   committed entries that follow it from its raft log, or from a snapshot
   if the log has been compacted further.
-- A snapshot carries the whole store and its history in one raft
-  message. A store of
-  hundreds of megabytes takes long to send, and a follower that needs it
-  cannot catch up if the transfer does not finish within the peer write
-  timeout of five seconds. Keep the store small compared with what the
-  network between the nodes moves in that time.
+- A snapshot carries the whole store and its history. A store of hundreds
+  of megabytes takes long to send, and a follower that needs it lags until
+  it has all of it; see
+  [Snapshots and Log Compaction](#snapshots-and-log-compaction).
 
 ## Statistics
 

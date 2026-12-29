@@ -131,9 +131,9 @@ One row.
 | `entries_applied` | Committed entries the worker applied to the key/value store |
 | `leader_changes` | Times this node learned of a leader other than the one it knew |
 | `elections` | Elections this node started |
-| `snapshots_sent` | Snapshots this node sent to a member that was too far behind for the log |
+| `snapshots_sent` | Snapshots this node sent, whole, to a member that was too far behind for the log |
 | `snapshots_received` | Snapshots this node installed |
-| `peer_send_failures` | Raft messages that could not be sent to a peer |
+| `peer_send_failures` | Raft messages, and snapshots, that could not be sent to a peer |
 | `commits_timed` | Entries whose commit this node timed, which it does only as leader |
 | `commit_time` | Total time, in milliseconds, from the leader writing each of those entries to its log until a majority had it |
 | `apply_time` | Total time, in milliseconds, the `entries_applied` entries waited between being committed and being applied |

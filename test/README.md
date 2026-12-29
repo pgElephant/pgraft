@@ -54,6 +54,13 @@ peer protocol, that of 2.x for example, is refused, and what each side says.
 together, that an announcement changed on the way fails the handshake, when the
 leader raises the version, and when a feature may be used.
 
+`snapshot_transfer_test.go` covers snapshots sent in chunks, between a
+leader and a member joined by a connection that the test slows down or
+breaks: a large store over a slow connection with heartbeats in between, a
+connection that breaks in the middle, a change of leader and a newer
+snapshot during the transfer, a member that does not answer, and data that
+the member must refuse. Each checks that raft is told one outcome.
+
 `lease_test.go` covers leases: with a clock the test sets, when a lease
 expires, keepalives that are late, unconfirmed or sent to a node that no
 longer leads, the full time under a new leader, and that nothing expires
