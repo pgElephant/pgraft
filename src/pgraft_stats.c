@@ -28,6 +28,8 @@
 #include "utils/tuplestore.h"
 
 #include "../include/pgraft_core.h"
+#include "../include/pgraft_go.h"
+#include "../include/pgraft_kv.h"
 #include "../include/pgraft_stats.h"
 
 /* Totals since the last reset, and the peers as last reported. */
@@ -57,6 +59,13 @@ typedef struct pgraft_stats_shared
 }			pgraft_stats_shared;
 
 static pgraft_stats_shared *g_stats = NULL;
+
+/*
+ * Entries this process has applied, and the time they waited, for GET
+ * /metrics.  Unlike the totals above these are never reset.
+ */
+static uint64 worker_entries_applied = 0;
+static uint64 worker_apply_time_us = 0;
 
 PG_FUNCTION_INFO_V1(pgraft_get_stats);
 PG_FUNCTION_INFO_V1(pgraft_get_peer_stats);
@@ -113,6 +122,22 @@ counter_delta(unsigned long long cur, unsigned long long prev)
 	return (cur >= prev) ? (uint64) (cur - prev) : (uint64) cur;
 }
 
+/*
+ * Tell the Go layer what GET /metrics shows of the store, so that a request
+ * need not wait for the worker.
+ */
+static void
+pgraft_stats_report_store(void)
+{
+	pgraft_client_store_report report;
+
+	memset(&report, 0, sizeof(report));
+	pgraft_kv_get_report(&report);
+	report.entries_applied = worker_entries_applied;
+	report.apply_time_us = worker_apply_time_us;
+	pgraft_go_client_report(&report);
+}
+
 void
 pgraft_stats_collect(void)
 {
@@ -163,6 +188,8 @@ pgraft_stats_collect(void)
 							   (int64) counter_delta(cur.elections, prev.elections));
 
 	prev = cur;
+
+	pgraft_stats_report_store();
 }
 
 void
@@ -180,6 +207,9 @@ pgraft_stats_count_applied(int64 enqueued_at)
 		if (elapsed < 0)
 			elapsed = 0;		/* the clock was set back */
 	}
+
+	worker_entries_applied++;
+	worker_apply_time_us += (uint64) elapsed;
 
 	SpinLockAcquire(&stats->mutex);
 	stats->entries_applied++;

@@ -171,10 +171,11 @@ SELECT name || ': ' || vartype || ', default ' || quote_literal(boot_val)
  pgraft.client_api_cert_file: string, default ''
  pgraft.client_api_key_file: string, default ''
  pgraft.client_api_max_connections: integer, default '200', 1 to 10000
+ pgraft.client_api_metrics: enum, default 'authenticated'
  pgraft.client_api_password_file: string, default ''
  pgraft.client_api_request_timeout: integer, default '10000', 100 to 3600000 ms
  pgraft.client_api_trusted_ca_file: string, default ''
-(8 rows)
+(9 rows)
 
 --
 -- The history that watches read, and the database for notifications.

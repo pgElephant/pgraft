@@ -164,6 +164,7 @@ pgraft_init_from_gucs(void)
 	config.client_api_access_file = pgraft_guc_client_api_access_file;
 	config.client_api_max_connections = pgraft_guc_client_api_max_connections;
 	config.client_api_request_timeout = pgraft_guc_client_api_request_timeout;
+	config.client_api_metrics = pgraft_guc_client_api_metrics;
 	
 	config.election_timeout = pgraft_guc_election_timeout;
 	config.heartbeat_interval = pgraft_guc_heartbeat_interval;

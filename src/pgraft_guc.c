@@ -10,6 +10,7 @@
 
 #include "postgres.h"
 #include "../include/pgraft_guc.h"
+#include "../include/pgraft_client_go.h"
 #include "utils/guc.h"
 #include "utils/elog.h"
 #include "miscadmin.h"
@@ -64,6 +65,7 @@ char	   *pgraft_guc_client_api_password_file = "";
 char	   *pgraft_guc_client_api_access_file = "";
 int			pgraft_guc_client_api_max_connections = 200;
 int			pgraft_guc_client_api_request_timeout = 10000;
+int			pgraft_guc_client_api_metrics = PGRAFT_METRICS_AUTHENTICATED;
 
 /* PostgreSQL-specific settings (not in etcd) */
 char	   *pgraft_guc_go_library_path = "";
@@ -81,6 +83,14 @@ static const struct config_enum_entry pgraft_log_level_options[] = {
 	{"warn", PGRAFT_LOG_WARN, false},
 	{"warning", PGRAFT_LOG_WARN, true},
 	{"error", PGRAFT_LOG_ERROR, false},
+	{NULL, 0, false}
+};
+
+/* Values of pgraft.client_api_metrics */
+static const struct config_enum_entry pgraft_metrics_options[] = {
+	{"authenticated", PGRAFT_METRICS_AUTHENTICATED, false},
+	{"public", PGRAFT_METRICS_PUBLIC, false},
+	{"off", PGRAFT_METRICS_OFF, false},
 	{NULL, 0, false}
 };
 
@@ -567,6 +577,18 @@ pgraft_register_guc_variables(void)
 							NULL,
 							NULL,
 							NULL);
+
+	DefineCustomEnumVariable("pgraft.client_api_metrics",
+							 "Who may request GET /metrics on the client port",
+							 "\"authenticated\" is whoever may make other requests, \"public\" is everyone who can connect, and \"off\" is nobody.",
+							 &pgraft_guc_client_api_metrics,
+							 PGRAFT_METRICS_AUTHENTICATED,
+							 pgraft_metrics_options,
+							 PGC_POSTMASTER,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	/* ========================================
 	 * PostgreSQL-specific settings (not in etcd)

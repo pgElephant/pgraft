@@ -87,6 +87,11 @@ up.
 `client_long_keys_test.go` covers which writes count as having a key longer
 than 255 bytes, and that these are refused while a member lacks support.
 
+`client_metrics_test.go` covers `GET /metrics`: the text format, the values,
+who may request it, an answer without a leader, without a store that has
+caught up and without the background worker, and that nothing a client sends
+appears in it.
+
 ## Regression tests
 
 `make installcheck` runs the pg_regress suite in `test/sql` against a
@@ -283,6 +288,7 @@ running server.
 | `040_etcd_api.pl` | the etcd API on three nodes: every request through the leader and the followers, watches, leases, clients with limits, a change of leader, and the error without a majority |
 | `041_etcd_restart.pl` | a restarted member refuses reads on the client port until it has caught up, also after a restart of all nodes without a write; a watch from the current revision after the history was dropped |
 | `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |
+| `043_metrics.pl` | `GET /metrics` agrees with the SQL views, follows `pgraft.client_api_metrics`, shows no key or password, and answers on a member without a leader that has not caught up |
 | `050_upgrade_2x.pl` | nodes that start on the files of 2.x, at different points of the raft log, with and without a compacted log, a full store and damaged files, come to the same keys, values and revisions; a node of 2.x is refused |
 | `051_rolling_upgrade.pl` | three nodes upgraded one at a time from an older build while a client writes, with a downgrade and changes of leader on the way: the cluster version goes up after the last one, no write is lost, and an older build is refused from then on, with its own data and as a new member |
 | `052_cluster_version.pl` | a member that has never started holds the cluster version back until it is removed, and does not lower it when it is added again |

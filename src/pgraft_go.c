@@ -99,6 +99,8 @@ typedef int (*pgraft_go_set_cluster_version_func) (int version, int *oldest, int
 static pgraft_go_set_cluster_version_func pgraft_go_set_cluster_version_ptr = NULL;
 typedef void (*pgraft_go_raise_cluster_version_func) (void);
 static pgraft_go_raise_cluster_version_func pgraft_go_raise_cluster_version_ptr = NULL;
+typedef void (*pgraft_go_client_report_func) (const pgraft_client_store_report *report);
+static pgraft_go_client_report_func pgraft_go_client_report_ptr = NULL;
 
 /*
  * Reset every cached function pointer to NULL.
@@ -151,6 +153,7 @@ pgraft_go_reset_symbols(void)
 	pgraft_go_client_outcome_ptr = NULL;
 	pgraft_go_set_cluster_version_ptr = NULL;
 	pgraft_go_raise_cluster_version_ptr = NULL;
+	pgraft_go_client_report_ptr = NULL;
 }
 
 /*
@@ -966,6 +969,27 @@ pgraft_go_client_complete(uint64 id, int status, const char *data, size_t len)
 {
 	pgraft_go_client_complete_ptr((unsigned long long) id, status, data,
 								  (unsigned long) len);
+}
+
+/*
+ * Hand over the figures of the store for GET /metrics; they are copied.
+ * Resolved on first use, like pgraft_go_tick().
+ */
+void
+pgraft_go_client_report(const pgraft_client_store_report *report)
+{
+	if (!pgraft_go_is_loaded())
+		return;
+
+	if (pgraft_go_client_report_ptr == NULL)
+	{
+		pgraft_go_client_report_ptr = (pgraft_go_client_report_func)
+			dlsym(go_lib_handle, "pgraft_go_client_report");
+		if (pgraft_go_client_report_ptr == NULL)
+			return;
+	}
+
+	pgraft_go_client_report_ptr(report);
 }
 
 /*

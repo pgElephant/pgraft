@@ -36,6 +36,7 @@ type clientSettings struct {
 	accessFile     string
 	maxConnections int
 	requestTimeout time.Duration
+	metrics        metricsAccess
 }
 
 // clientConfig is what they come to.
@@ -46,6 +47,7 @@ type clientConfig struct {
 	auth           clientAuth
 	maxConnections int
 	requestTimeout time.Duration
+	metrics        metricsAccess
 }
 
 type clientURL struct {
@@ -122,6 +124,7 @@ func loadClientConfig(s clientSettings, clusterKey []byte) (*clientConfig, error
 		listen:         listen,
 		maxConnections: s.maxConnections,
 		requestTimeout: s.requestTimeout,
+		metrics:        s.metrics,
 	}
 	if cfg.tls, err = loadClientTLS(s, listen); err != nil {
 		return nil, err

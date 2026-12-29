@@ -393,7 +393,9 @@ the server log for `pgraft:` messages to find the cause.
 - `pgraft.peer_stats` has rows only on the leader.
 - Commit time is measured only on the leader, for at most 65536 entries
   awaiting commit at once.
-- There is no Prometheus endpoint.
+- `GET /metrics` needs the client port, which the background worker opens. It
+  does not answer while the worker does not run. The figures of the store in
+  it are from the worker's last report.
 
 ## Quorum
 

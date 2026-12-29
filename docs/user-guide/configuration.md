@@ -350,7 +350,8 @@ can use the key/value store, its leases and watches; see
 `{"health":"true","reason":""}` with status 200 if the node knows a raft
 leader, has caught up with the cluster since it was started, and its
 background worker responds, and status 503 with `"health":"false"` and a
-reason otherwise.
+reason otherwise. `GET /metrics` returns
+[metrics for Prometheus](../operations/monitoring.md#prometheus-metrics).
 
 Set it on every member: a write that reaches a follower is passed on to the
 leader over the peer connections, so clients may use any of them.
@@ -367,6 +368,7 @@ leader over the peer connections, so clients may use any of them.
 | `pgraft.client_api_access_file` | string | empty | postmaster |
 | `pgraft.client_api_max_connections` | integer | `200` (1 to 10000) | postmaster |
 | `pgraft.client_api_request_timeout` | integer (ms) | `10000` (100 to 3600000) | postmaster |
+| `pgraft.client_api_metrics` | enum | `authenticated` | postmaster |
 
 `pgraft.listen_client_urls`
 :   Comma-separated list of URLs to listen on, for example
@@ -412,6 +414,15 @@ leader over the peer connections, so clients may use any of them.
 :   Longest time a request may take. The request header, the request body
     and the answer each have to be transferred within this time as well. A
     watch lasts until the client closes it.
+
+`pgraft.client_api_metrics`
+:   Who may request `GET /metrics`. `authenticated` is every client that
+    may make other requests, whatever its line in the access file says;
+    if clients need not authenticate, that is everyone. `public` is
+    everyone who can connect. With client certificates and no password
+    file, a client without a certificate still cannot connect to an
+    `https://` URL. `off` is nobody: the request is answered with
+    status 404. The metrics hold no keys, values or names of clients.
 
 The names with `client_api` belong to this port only.
 `pgraft.client_cert_file`, `pgraft.client_key_file`,
@@ -501,8 +512,8 @@ limit.
   a client with a shorter prefix, has attached a key outside the prefix of a
   client, that client can still keep the lease alive, but not attach keys to
   it, revoke it or see its keys.
-- A client with a prefix can see the members, and the size and revision of
-  the store.
+- A client with a prefix can see the members, the size and revision of
+  the store, and the metrics.
 
 The file needs a password file or client certificates, must be private in
 the same way as the password file, and is read when the server starts. A
@@ -548,7 +559,7 @@ changes nothing else, because they had no effect.
 | Removed parameter | Instead |
 |-------------------|---------|
 | `pgraft.initial_advertise_peer_urls` | A member's peer address is its URL in `pgraft.initial_cluster`. |
-| `pgraft.listen_metrics_urls`, `pgraft.metrics` | There is no metrics listener. Read `pgraft.stats` and `pgraft.peer_stats` over SQL; see [Monitoring](../operations/monitoring.md#cumulative-statistics). |
+| `pgraft.listen_metrics_urls`, `pgraft.metrics` | There is no separate metrics listener. The client port answers `GET /metrics`, which `pgraft.client_api_metrics` controls; see [Monitoring](../operations/monitoring.md#prometheus-metrics). |
 | `pgraft.log_outputs`, `pgraft.log_package_levels` | Messages go to the PostgreSQL server log. `pgraft.log_level` sets their level. |
 | `pgraft.max_snapshots`, `pgraft.max_wals` | The raft log and its latest snapshot are one file, so there are no files to retain. `pgraft.max_log_entries` sets how much of the log is kept. |
 | `pgraft.auto_compaction_mode`, `pgraft.auto_compaction_retention`, `pgraft.compaction_batch_limit` | `pgraft.history_revisions` and `pgraft.history_max_bytes` bound the [history](#history-of-changes) of the key/value store. `pgraft.snapshot_count` controls compaction of the raft log. |

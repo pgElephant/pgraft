@@ -49,4 +49,29 @@ typedef struct pgraft_client_request
 	unsigned long data_len;
 } pgraft_client_request;
 
+/*
+ * Values of pgraft.client_api_metrics: who may request GET /metrics.  They
+ * match the constants in client_metrics.go.
+ */
+#define PGRAFT_METRICS_AUTHENTICATED	0
+#define PGRAFT_METRICS_PUBLIC			1
+#define PGRAFT_METRICS_OFF				2
+
+/*
+ * What the worker reports for GET /metrics.  The two counters start with the
+ * worker process, as those of the Go layer do.
+ */
+typedef struct pgraft_client_store_report
+{
+	long long	size_bytes;		/* what the quota bounds */
+	long long	quota_bytes;	/* the limit in force */
+	long long	keys;
+	long long	leases;
+	long long	history_events;
+	long long	history_bytes;
+	long long	oldest_revision;	/* the history has all changes after it */
+	unsigned long long entries_applied;
+	unsigned long long apply_time_us;
+} pgraft_client_store_report;
+
 #endif							/* PGRAFT_CLIENT_GO_H */

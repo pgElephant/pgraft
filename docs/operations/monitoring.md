@@ -244,16 +244,211 @@ Run it:
 psql -f monitoring.sql >> pgraft_metrics.csv
 ```
 
-## External Monitoring Systems
+## Prometheus Metrics
 
-pgraft does not expose a Prometheus (or any other HTTP) metrics
-endpoint; of what the client port answers, only the
-[health request](#health-check-endpoint) is meant for monitoring. To monitor pgraft from Prometheus or a similar
-system, have a SQL exporter poll the functions and views on this page,
-for example `pgraft.is_leader()`, `pgraft.get_term()`,
-`pgraft.get_leader()`, `pgraft.stats` and `pgraft.peer_stats`. The
-counters in `pgraft.stats` only grow between resets, so they can be
-exported as Prometheus counters as they are.
+With `pgraft.listen_client_urls` set, `GET /metrics` on the client port
+returns the metrics of the node in the Prometheus text format. Scrape every
+node: each one reports only what it knows itself.
+
+```bash
+curl -u monitoring http://127.0.0.1:2379/metrics
+```
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: pgraft
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/pgraft-ca.crt
+    basic_auth:
+      username: monitoring
+      password_file: /etc/prometheus/pgraft-password
+    static_configs:
+      - targets: ['10.0.0.1:2379', '10.0.0.2:2379', '10.0.0.3:2379']
+```
+
+The request needs the same authentication as every other, unless
+[`pgraft.client_api_metrics`](../user-guide/configuration.md#client-port) is
+`public`; with `off` the metrics are not served. Give Prometheus a user of its
+own in the password file, and a line in the
+[access file](../user-guide/configuration.md#limiting-what-a-client-may-do)
+that keeps it from changing or reading keys, for example
+`monitoring:read:no-such-key`.
+
+The endpoint answers without a leader, before the node has caught up, and
+while PostgreSQL itself accepts no connections, as long as the background
+worker runs. It does not wait for the worker: the figures of the store are
+those the worker last reported, which it does about twice a second, and
+`pgraft_worker_report_age_seconds` says how old they are. They are absent
+until the first report.
+
+All counters start at zero when the background worker starts, which
+Prometheus recognizes. Unlike those in `pgraft.stats` they do not survive a
+restart of the worker, and `pgraft.stats_reset()` does not change them.
+
+### Names Shared with etcd
+
+These have the name, type and meaning they have in etcd 3.5, so that
+dashboards and alerts made for etcd can use them:
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `etcd_server_has_leader` | gauge | 1 if the node knows a leader |
+| `etcd_server_is_leader` | gauge | 1 if the node is the leader |
+| `etcd_server_is_learner` | gauge | 1 if the node is a learner |
+| `etcd_server_leader_changes_seen_total` | counter | `leader_changes` of `pgraft.stats` |
+| `etcd_server_proposals_committed_total` | gauge | Index of the last raft entry the node knows to be committed |
+| `etcd_server_proposals_applied_total` | gauge | Index of the last raft entry the store reflects |
+| `etcd_server_quota_backend_bytes` | gauge | Limit on the size of the store: `pgraft.quota_backend_bytes`, or the largest size pgraft allows if that is less |
+| `etcd_debugging_mvcc_current_revision` | gauge | Revision of the store |
+
+Panels that use other metrics of etcd stay empty. The size of the store is
+among them: etcd reports the size of its database file, which pgraft does not
+have, so its name is `pgraft_store_size_bytes`. Likewise etcd counts
+proposals that timed out as failed, and pgraft only those that raft did not
+accept.
+
+### Raft
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `pgraft_info{member_id,version}` | gauge | Always 1 |
+| `pgraft_raft_state{state}` | gauge | 1 for the current state, 0 for the others; `follower`, `pre_candidate`, `candidate` or `leader` |
+| `pgraft_raft_leader_id` | gauge | Member ID of the leader, or 0 |
+| `pgraft_raft_term` | gauge | Current term |
+| `pgraft_raft_last_index` | gauge | Last entry in the node's raft log |
+| `pgraft_raft_elections_total` | counter | `elections` of `pgraft.stats` |
+| `pgraft_raft_proposals_total` | counter | `proposals` |
+| `pgraft_raft_proposals_failed_total` | counter | `proposals_failed` |
+| `pgraft_raft_entries_committed_total` | counter | `entries_committed` |
+| `pgraft_raft_commits_timed_total` | counter | `commits_timed` |
+| `pgraft_raft_commit_seconds_total` | counter | `commit_time`, in seconds |
+| `pgraft_raft_snapshots_sent_total` | counter | `snapshots_sent` |
+| `pgraft_raft_snapshots_received_total` | counter | `snapshots_received` |
+| `pgraft_raft_peer_send_failures_total` | counter | `peer_send_failures` |
+
+### Peers
+
+Only the leader has these, one for every other member, with the member ID as
+the label `peer`. They are the columns of
+[`pgraft.peer_stats`](#pgraftpeer_stats).
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `pgraft_peer_state{peer,state}` | gauge | 1 for the current state, 0 for the others; `probe`, `replicate` or `snapshot` |
+| `pgraft_peer_match_index{peer}` | gauge | `match_index` |
+| `pgraft_peer_next_index{peer}` | gauge | `next_index` |
+| `pgraft_peer_lag_entries{peer}` | gauge | `lag_entries` |
+| `pgraft_peer_last_contact_seconds{peer}` | gauge | `last_contact_ms`, in seconds; absent if nothing has arrived from the member |
+| `pgraft_peer_active{peer}` | gauge | `active` |
+| `pgraft_peer_is_learner{peer}` | gauge | `is_learner` |
+
+### Store
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `pgraft_worker_report_age_seconds` | gauge | Age of the other figures in this table |
+| `pgraft_entries_applied_total` | counter | `entries_applied` of `pgraft.stats` |
+| `pgraft_apply_seconds_total` | counter | `apply_time`, in seconds |
+| `pgraft_store_size_bytes` | gauge | Size of the keys, values and leases, which is what the quota bounds |
+| `pgraft_store_keys` | gauge | Number of keys |
+| `pgraft_store_leases` | gauge | Number of leases |
+| `pgraft_history_events` | gauge | Changes kept for watches |
+| `pgraft_history_size_bytes` | gauge | Size of these changes |
+| `pgraft_history_oldest_revision` | gauge | The history has every change after this revision |
+
+### Client Port
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `pgraft_client_caught_up` | gauge | 1 once the node has caught up since its start and serves the store |
+| `pgraft_client_connections` | gauge | Open connections |
+| `pgraft_client_connections_limit` | gauge | `pgraft.client_api_max_connections` |
+| `pgraft_client_connections_refused_total` | counter | Connections closed because of that limit |
+| `pgraft_client_streams` | gauge | Open watches and streams of keepalives |
+| `pgraft_client_requests_total{endpoint,code}` | counter | Requests that have ended, by HTTP status |
+| `pgraft_client_request_duration_seconds{endpoint}` | summary | `_sum` and `_count` of the time requests took, without quantiles; streams are left out |
+
+`endpoint` is the path without `/v3`, `/v3beta` or `/v3alpha`, such as
+`/kv/range`. All paths that do not exist are counted as `other`. A stream is
+counted when it ends, with the status it began with. No label holds a key, a
+value, the name of a client or anything else a client sent.
+
+### Example Alerts
+
+Adjust the thresholds and durations to your cluster.
+
+```yaml
+groups:
+  - name: pgraft
+    rules:
+      - alert: PgraftDown
+        expr: up{job="pgraft"} == 0
+        for: 1m
+        annotations:
+          summary: "{{ $labels.instance }} does not answer: the server or the background worker is down"
+
+      - alert: PgraftNoLeader
+        expr: etcd_server_has_leader{job="pgraft"} == 0
+        for: 1m
+        annotations:
+          summary: "{{ $labels.instance }} knows no leader"
+
+      - alert: PgraftLeaderChanges
+        expr: increase(etcd_server_leader_changes_seen_total{job="pgraft"}[15m]) > 3
+        annotations:
+          summary: "{{ $labels.instance }} has seen the leader change repeatedly"
+
+      - alert: PgraftMemberSilent
+        expr: pgraft_peer_active == 0
+        for: 1m
+        annotations:
+          summary: "The leader does not hear from member {{ $labels.peer }}"
+
+      - alert: PgraftMemberLags
+        expr: pgraft_peer_lag_entries > 1000
+        for: 5m
+        annotations:
+          summary: "Member {{ $labels.peer }} is {{ $value }} raft entries behind"
+
+      - alert: PgraftNotCaughtUp
+        expr: pgraft_client_caught_up == 0
+        for: 5m
+        annotations:
+          summary: "{{ $labels.instance }} has not caught up since its start"
+
+      - alert: PgraftWorkerBusy
+        expr: pgraft_worker_report_age_seconds > 10
+        for: 1m
+        annotations:
+          summary: "The background worker of {{ $labels.instance }} is stuck or overloaded"
+
+      - alert: PgraftStoreNearlyFull
+        expr: pgraft_store_size_bytes / etcd_server_quota_backend_bytes > 0.8
+        for: 5m
+        annotations:
+          summary: "The store of {{ $labels.instance }} is at {{ $value | humanizePercentage }} of its quota"
+
+      - alert: PgraftClientErrors
+        expr: sum by (instance) (rate(pgraft_client_requests_total{code=~"5.."}[5m])) > 0.1
+        for: 5m
+        annotations:
+          summary: "{{ $labels.instance }} fails requests of clients"
+```
+
+The average time an entry took to be committed, on the leader:
+
+```
+rate(pgraft_raft_commit_seconds_total[5m]) / rate(pgraft_raft_commits_timed_total[5m])
+```
+
+## Other Monitoring Systems
+
+Without the client port, or for a system that does not read the Prometheus
+format, poll the functions and views on this page over SQL, for example
+`pgraft.is_leader()`, `pgraft.get_term()`, `pgraft.get_leader()`,
+`pgraft.stats` and `pgraft.peer_stats`.
 
 ## Log Files
 

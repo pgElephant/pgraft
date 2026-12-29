@@ -155,11 +155,14 @@ type clientServer struct {
 	ctx       context.Context // ends when the server stops
 	cancel    context.CancelFunc
 	noise     logLimiter
+
+	requests    requestMetrics
+	raftMetrics func() raftMetrics
 }
 
 func newClientServer(cfg *clientConfig, queue *workerQueue, leader func() uint64, maxBody func() int64) *clientServer {
 	s := &clientServer{cfg: cfg, queue: queue, leader: leader, maxBody: maxBody,
-		raft: liveRaft{}, hub: newWatchHub(),
+		raft: liveRaft{}, hub: newWatchHub(), raftMetrics: currentRaftMetrics,
 		routes: make(map[string]map[string]clientRoute)}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	for _, r := range s.clientRoutes() {
@@ -182,9 +185,9 @@ func newClientServer(cfg *clientConfig, queue *workerQueue, leader func() uint64
 
 // clientRoutes lists the endpoints.
 func (s *clientServer) clientRoutes() []clientRoute {
-	return append([]clientRoute{
+	return append(append([]clientRoute{
 		{method: http.MethodGet, path: "/health", handle: s.serveHealth},
-	}, s.etcdRoutes()...)
+	}, s.metricsRoutes()...), s.etcdRoutes()...)
 }
 
 func (s *clientServer) addRoute(r clientRoute) {
@@ -280,6 +283,7 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 		l.s.conns.Add(-1)
 		l.s.strangers.Add(-1)
 		conn.Close()
+		l.s.requests.refused.Add(1)
 		l.s.noise.log("refused a client connection: there are %d already, %d of them not authenticated "+
 			"(pgraft.client_api_max_connections)", all-1, strangers-1)
 	}
@@ -344,6 +348,8 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// answer if none was begun.  Goroutines a handler starts itself are
 	// not covered.
 	tw := &trackingWriter{ResponseWriter: w}
+	began, stream := time.Now(), false
+	defer func() { s.requests.count(s.endpoint(r.URL.Path), tw.sent(), time.Since(began), stream) }()
 	defer func() {
 		if p := recover(); p != nil {
 			logError("panic serving %s %q: %v\n%s", r.Method, r.URL.Path, p, debug.Stack())
@@ -395,6 +401,9 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if route.stream != nil {
+		stream = true
+		s.requests.streams.Add(1)
+		defer s.requests.streams.Add(-1)
 		s.serveStream(tw, r, rc, user, route.stream)
 	} else {
 		s.serveRequest(tw, r, rc, user, route)
@@ -435,6 +444,11 @@ func (s *clientServer) serveRequest(w *trackingWriter, r *http.Request, rc *http
 	rc.SetWriteDeadline(time.Now().Add(s.cfg.requestTimeout))
 	if err != nil {
 		s.sendError(w, err)
+		return
+	}
+	if text, ok := value.(clientText); ok {
+		w.Header().Set("Content-Type", text.contentType)
+		w.Write(text.data)
 		return
 	}
 	status := http.StatusOK
@@ -625,13 +639,25 @@ func (s *clientServer) serveStream(w *trackingWriter, r *http.Request, rc *http.
 	s.sendError(w, err)
 }
 
-// trackingWriter knows whether an answer has been begun.
+// trackingWriter knows whether an answer has been begun, and its status.
 type trackingWriter struct {
 	http.ResponseWriter
-	begun bool
+	begun  bool
+	status int // 0 if it was not set
+}
+
+// sent returns the status of the answer.  net/http sends 200 by itself.
+func (w *trackingWriter) sent() int {
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
 }
 
 func (w *trackingWriter) WriteHeader(status int) {
+	if !w.begun {
+		w.status = status
+	}
 	w.begun = true
 	w.ResponseWriter.WriteHeader(status)
 }

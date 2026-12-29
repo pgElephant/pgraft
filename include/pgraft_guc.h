@@ -110,6 +110,7 @@ extern char	   *pgraft_guc_client_api_password_file;
 extern char	   *pgraft_guc_client_api_access_file;
 extern int		pgraft_guc_client_api_max_connections;
 extern int		pgraft_guc_client_api_request_timeout;
+extern int		pgraft_guc_client_api_metrics;
 
 /* PostgreSQL-specific settings (not in etcd) */
 extern char	   *pgraft_guc_go_library_path;

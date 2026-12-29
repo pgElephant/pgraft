@@ -8,6 +8,8 @@
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
 
+#include "pgraft_client_go.h"
+
 /* PostgreSQL 15 has no name for an invalid area handle. */
 #ifndef DSA_HANDLE_INVALID
 #define DSA_HANDLE_INVALID ((dsa_handle) DSM_HANDLE_INVALID)
@@ -826,6 +828,9 @@ bool		pgraft_kv_txn_has_room(const pgraft_kv_txn_t *txn);
 
 /* The store revision and the size of the store, out of one state of it */
 void		pgraft_kv_get_size(int64_t *revision, int64_t *total_bytes);
+
+/* Fill in what GET /metrics shows of the store; the counters are not touched */
+void		pgraft_kv_get_report(pgraft_client_store_report *report);
 
 /*
  * A palloc'd C string that shows a key or a value to an SQL user: the bytes

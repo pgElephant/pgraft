@@ -13,6 +13,7 @@ import "C"
 
 import (
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -160,6 +161,25 @@ func pgraft_go_client_awaits(clientID *C.char) C.int {
 //export pgraft_go_client_outcome
 func pgraft_go_client_outcome(clientID *C.char, status C.int, data *C.char, dataLen C.ulong) {
 	clientWriter.applied(C.GoString(clientID), int(status), C.GoBytes(unsafe.Pointer(data), C.int(dataLen)))
+}
+
+// pgraft_go_client_report takes the figures of the store that only the worker
+// can read, for GET /metrics.
+//
+//export pgraft_go_client_report
+func pgraft_go_client_report(r *C.pgraft_client_store_report) {
+	lastStoreReport.Store(&storeReport{
+		at:             time.Now(),
+		sizeBytes:      int64(r.size_bytes),
+		quotaBytes:     int64(r.quota_bytes),
+		keys:           int64(r.keys),
+		leases:         int64(r.leases),
+		historyEvents:  int64(r.history_events),
+		historyBytes:   int64(r.history_bytes),
+		oldestRevision: int64(r.oldest_revision),
+		entriesApplied: uint64(r.entries_applied),
+		applyTimeUs:    uint64(r.apply_time_us),
+	})
 }
 
 // stopClientPort closes the client port for good.

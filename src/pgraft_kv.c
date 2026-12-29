@@ -4960,6 +4960,25 @@ pgraft_kv_get_size(int64_t *revision, int64_t *total_bytes)
 	LWLockRelease(store->lock);
 }
 
+/* What GET /metrics shows of the store (see pgraft_kv.h). */
+void
+pgraft_kv_get_report(pgraft_client_store_report *report)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	(void) pgraft_kv_attach();
+
+	report->quota_bytes = pgraft_kv_quota();
+	LWLockAcquire(store->lock, LW_SHARED);
+	report->size_bytes = pgraft_kv_size_locked(store);
+	report->keys = store->num_entries;
+	report->leases = store->leases.num_leases;
+	report->history_events = store->history.num_events;
+	report->history_bytes = store->history.bytes;
+	report->oldest_revision = store->history.compact_revision;
+	LWLockRelease(store->lock);
+}
+
 /*
  * Show a key or a value as text (see pgraft_kv.h).
  */

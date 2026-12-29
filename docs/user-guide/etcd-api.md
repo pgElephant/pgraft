@@ -104,6 +104,7 @@ with `/v3`; `/v3beta` and `/v3alpha` are the same.
 | `/auth/authenticate` | `name`, `password` |
 | `GET /version` (no prefix) | |
 | `GET /health` (no prefix) | `?serializable=true` |
+| `GET /metrics` (no prefix) | see [Prometheus Metrics](../operations/monitoring.md#prometheus-metrics) |
 
 Other endpoints of etcd, such as those for compaction, members, users,
 roles, snapshots and alarms, do not exist and answer with status 404. pgraft
@@ -146,7 +147,8 @@ Clients authenticate as described under
 `/auth/authenticate` exchanges a name and password for a token, which the
 client sends in the `Authorization` header, bare as etcd's clients do, or
 after `Bearer`. `/auth/authenticate` and `GET /version` are the only
-requests that need no authentication. TLS covers every request on an
+requests that need no authentication, and `GET /metrics` if
+`pgraft.client_api_metrics` is `public`. TLS covers every request on an
 `https://` URL.
 
 etcd's users and roles are not there. In their place
@@ -158,6 +160,9 @@ to reading, or to the keys with a prefix.
 - There is no gRPC, so `etcdctl` does not work.
 - `GET /health` needs the same authentication as other requests. It also
   answers 503 while a member that was just started has not caught up.
+- `GET /metrics` needs authentication too, unless
+  `pgraft.client_api_metrics` is `public`, and has only some of etcd's
+  metrics.
 - If clients have to authenticate, a request without a password or token
   is refused with status 401 and code 16. etcd answers it with
   `etcdserver: user name is empty` and code 3. Tokens are valid for one hour

@@ -94,6 +94,7 @@ typedef struct pgraft_go_config {
 	char   *client_api_access_file;
 	int		client_api_max_connections;
 	int		client_api_request_timeout;
+	int		client_api_metrics;
 	int		election_timeout;
 	int		heartbeat_interval;
 	int		tick_interval;
@@ -1705,6 +1706,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
 		accessFile:     C.GoString(config.client_api_access_file),
 		maxConnections: int(config.client_api_max_connections),
 		requestTimeout: time.Duration(config.client_api_request_timeout) * time.Millisecond,
+		metrics:        metricsAccess(config.client_api_metrics),
 	}, peerAuthKey)
 	if err != nil {
 		logError("cannot set up the client port: %v", err)

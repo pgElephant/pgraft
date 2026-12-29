@@ -26,6 +26,14 @@ This section lists what differs from 2.1.
   does not support the cluster's version is refused, and does not start raft
   on a store that has it; both say why in the log. Members of 2.x still
   cannot run together with 3.0 (#118).
+- `GET /metrics` on the client port returns the state of raft, the counters of
+  `pgraft.stats` and `pgraft.peer_stats`, the size of the store and the
+  requests of clients in the Prometheus text format. It answers also without a
+  leader, before the member has caught up and while the background worker is
+  busy. Names are those of etcd where the meaning is the same.
+  `pgraft.client_api_metrics` says who may request it: by default only clients
+  that may make other requests, everyone with `public`, and nobody with `off`
+  (#114).
 - The JSON API of etcd v3 on the client port, for Patroni and other
   programs that use etcd's gRPC gateway: ranges, puts, deletes and
   transactions, leases, watches, the member list, the status and
