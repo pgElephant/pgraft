@@ -48,6 +48,7 @@ The same scripts build packages locally:
 |---|---|
 | `source-tarball.sh [REV [OUTDIR]]` | `pgraft-VERSION.tar.gz` from a git revision, VERSION being its `default_version` |
 | `deb/build.sh TARBALL PG_MAJOR OUTDIR` | the DEB, with `dpkg-buildpackage`, from `deb/control.in`, `deb/rules.in`, `deb/postinst.in` and `deb/copyright` |
+| `third-party-licenses.sh` | the licenses and notices of Go and of the modules in the Go library, on standard output; both builds call it |
 | `rpm/build.sh TARBALL PG_MAJOR OUTDIR` | the RPM, with `rpmbuild`, from `rpm/pgraft.spec` |
 
 ```bash
@@ -63,12 +64,18 @@ Enterprise Linux,
 
 ### Go
 
-The Go library needs Go 1.23 or later (the `go` line of `src/go.mod`).
+The Go library needs Go 1.26 or later (the `go` line of `src/go.mod`).
 The `golang-go` of both Ubuntu releases is older, so neither package
 declares Go as a build dependency: the build uses the `go` command on
 `PATH`. CI installs it from go.dev with `.github/scripts/install-go.sh`.
 The Go modules are downloaded during the build, at the versions pinned in
 `src/go.sum`.
+
+The Go library contains these modules, which are under the Apache License 2.0
+and the BSD 3-clause license; pgraft itself is under the MIT license. The
+packages therefore install `THIRD-PARTY-LICENSES` beside their own license
+file, and the RPM names all three licenses. The build fails if a module has no
+`LICENSE` file.
 
 ## Making a release
 

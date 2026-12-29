@@ -26,11 +26,14 @@ WORKDIR /build/pgraft
 # CGO_ENABLED=1: Enable CGO for C interop
 # CGO_CFLAGS: Optimization flags for C code
 # CGO_LDFLAGS: Linker flags with proper soname
-# GOFLAGS: Use netgo for pure Go networking (avoids glibc DNS issues)
+# GO_TAGS: Use netgo for pure Go networking (avoids glibc DNS issues)
+# Let the Go of the distribution fetch the release src/go.mod asks for.
+ENV GOTOOLCHAIN=auto
 ENV CGO_ENABLED=1
 ENV CGO_CFLAGS="-g -O2"
 ENV CGO_LDFLAGS="-Wl,-soname,pgraft_go.so"
-ENV GOFLAGS="-tags=netgo"
+# The Makefile passes GO_TAGS, which takes the place of tags in GOFLAGS.
+ENV GO_TAGS="netgo,grpcnotrace"
 
 RUN make clean && \
     make all && \

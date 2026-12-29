@@ -49,7 +49,7 @@ as described in [Testing](testing.md).
 
 **Prerequisites:**
 - PostgreSQL 15 – 18 with development headers
-- Go 1.23+
+- Go 1.26+
 - GCC or Clang
 - Make and pkg-config
 - json-c development files

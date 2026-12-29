@@ -1,13 +1,14 @@
 # etcd API
 
-The [client port](configuration.md#client-port) serves the JSON API of etcd
-v3, the one etcd offers through its gRPC gateway. Programs that use that
-API, such as [Patroni](https://patroni.readthedocs.io/) with its `etcd3`
-settings, can use pgraft's key/value store in place of an etcd cluster.
+The [client port](configuration.md#client-port) serves the API of etcd v3
+in both of its forms, on the same address: [gRPC](#grpc), which etcd's own
+clients speak, and the JSON API that etcd offers through its gRPC gateway,
+which programs such as [Patroni](https://patroni.readthedocs.io/) with its
+`etcd3` settings use. They can use pgraft's key/value store in place of an
+etcd cluster.
 
-The model is etcd 3.5; `GET /version` answers `3.5.0`. Only the JSON API is
-served. **etcd's native gRPC protocol is not supported**, so `etcdctl` and
-client libraries that speak gRPC do not work.
+The model is etcd 3.5; `GET /version` answers `3.5.0`. Both forms have the
+same calls, limits on what a client may do, and errors.
 
 ```ini
 # on every member
@@ -102,6 +103,7 @@ with `/v3`; `/v3beta` and `/v3alpha` are the same.
 | `/cluster/member/list` | `linearizable` |
 | `/maintenance/status` | none |
 | `/auth/authenticate` | `name`, `password` |
+| `/auth/status` | none; `enabled` says whether there is a password file |
 | `GET /version` (no prefix) | |
 | `GET /health` (no prefix) | `?serializable=true` |
 | `GET /metrics` (no prefix) | see [Prometheus Metrics](../operations/monitoring.md#prometheus-metrics) |
@@ -140,6 +142,54 @@ cannot be read, such as one that is not valid JSON, differs from etcd's.
 Errors that only pgraft has start with `pgraft:`. In a stream that has begun the error is a message of the
 stream, `{"error": {"grpc_code": ..., "http_code": ..., "message": ...}}`.
 
+## gRPC
+
+A client library of etcd needs nothing but the URLs of the members, and the
+name and password if clients have to authenticate:
+
+```go
+client, err := clientv3.New(clientv3.Config{
+    Endpoints: []string{"http://10.0.0.1:2379", "http://10.0.0.2:2379", "http://10.0.0.3:2379"},
+    Username:  "app",
+    Password:  "a long random password",
+})
+```
+
+| Service | Calls |
+|---------|-------|
+| `KV` | `Range`, `Put`, `DeleteRange`, `Txn` |
+| `Watch` | `Watch` |
+| `Lease` | `LeaseGrant`, `LeaseRevoke`, `LeaseKeepAlive`, `LeaseTimeToLive`, `LeaseLeases` |
+| `Cluster` | `MemberList` |
+| `Maintenance` | `Status` |
+| `Auth` | `Authenticate`, `AuthStatus` |
+
+They do what the endpoints of the JSON API do, of which this page tells
+more. The other calls of these services, among them `Compact`, `Alarm`,
+`Snapshot`, those that change members and those for users and roles, answer
+`Unimplemented`. Locks and elections work as far as the client library makes
+them from the calls above, as that of Go does in its package `concurrency`;
+etcd's `Lock` and `Election` services are not there.
+
+The protocol is recognised on each connection. On an `https://` URL the
+client asks for HTTP/2 in the TLS handshake (ALPN `h2`); one that offers
+HTTP/1.1 as well gets that, and with it the JSON API. On an `http://` URL a
+gRPC client begins with HTTP/2 at once. The JSON API is served over HTTP/1.1
+only.
+
+- A client authenticates with a certificate, or with the metadata `token`,
+  as etcd's clients do, or `authorization`, which may hold a token or, after
+  `Basic`, a name and password.
+- With the metadata `hasleader: true` (`clientv3.WithRequireLeader`) a call
+  is refused with `etcdserver: no leader` while the member knows none, and a
+  stream ends with that error after about three seconds without one.
+- The errors have the codes and messages of etcd, which its clients turn
+  into the errors of `rpctypes`. A message that is too large gets the code
+  `ResourceExhausted`.
+- Requests must not be compressed.
+- Limits on connections and time are described under
+  [Client Port](configuration.md#client-port).
+
 ## Authentication
 
 Clients authenticate as described under
@@ -157,7 +207,8 @@ to reading, or to the keys with a prefix.
 
 ## Differences from etcd
 
-- There is no gRPC, so `etcdctl` does not work.
+- `etcdctl` commands that need a call that is not there fail. One of them is
+  `etcdctl endpoint health`, which asks for alarms; use `GET /health`.
 - `GET /health` needs the same authentication as other requests. It also
   answers 503 while a member that was just started has not caught up.
 - `GET /metrics` needs authentication too, unless

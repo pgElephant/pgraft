@@ -37,6 +37,10 @@ under load, and settings that raft must refuse. They need the Perl module
 IPC::Run (`libipc-run-perl` on Debian and Ubuntu) and PostgreSQL's own
 test modules, which are in its server development package.
 
+One of them builds the program in `test/etcd/client`, which uses etcd's
+official Go client, and runs it on a cluster while the leader changes. It
+needs the `go` command and is skipped without it.
+
 ```bash
 make tapcheck PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
 make tapcheck PROVE_TESTS=test/t/010_partition.pl PROVE_FLAGS=-v

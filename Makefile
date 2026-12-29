@@ -90,9 +90,13 @@ endif
 # sources, which cgo would otherwise compile into the library.
 GO_SOURCES = $(filter-out %_test.go,$(sort $(wildcard src/*.go)))
 
+# Without this tag gRPC brings in a tracing package, with an HTTP server and
+# HTML templates of its own, which makes the library larger for nothing.
+GO_TAGS ?= grpcnotrace
+
 $(GO_RAFT_LIB): $(GO_SOURCES) src/go.mod src/go.sum include/pgraft_stats_go.h include/pgraft_client_go.h include/pgraft_lease_go.h
 	cd src && CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -fPIC" CGO_LDFLAGS="-shared -fPIC" \
-		go build -mod=readonly -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) $(notdir $(GO_SOURCES))
+		go build -mod=readonly -tags '$(GO_TAGS)' -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) $(notdir $(GO_SOURCES))
 
 # Dependencies
 $(OBJS): $(GO_RAFT_LIB)
@@ -120,6 +124,7 @@ $(OLDER_GO_LIBS): $(GO_RAFT_LIB)
 # They need Go, to build the libraries above.
 #   PROVE_TESTS  the test files to run (default: all)
 #   PROVE_FLAGS  flags for prove, for example "--timer -j 4"
+#   GO           the go command that builds a client of etcd (default: go)
 #   EXTRA_CONF   file appended to every postgresql.conf, to load pgraft from a
 #                non-standard location
 # PERL5LIB is passed on as it is.

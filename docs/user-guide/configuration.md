@@ -352,13 +352,13 @@ ordinary PostgreSQL log messages. Use the server's own settings
 
 ## Client Port
 
-pgraft can answer HTTP requests from programs that are not PostgreSQL
-sessions. The port is off by default. It is opened by the background
+pgraft can answer HTTP and gRPC requests from programs that are not
+PostgreSQL sessions. The port is off by default. It is opened by the background
 worker, once raft is up, when `pgraft.listen_client_urls` is set.
 
-It serves the JSON API of etcd v3, with which Patroni and other programs
-can use the key/value store, its leases and watches; see
-[etcd API](etcd-api.md). `GET /health` answers
+It serves the API of etcd v3, as JSON and over gRPC on the same address, with
+which Patroni, etcd's own clients and other programs can use the key/value
+store, its leases and watches; see [etcd API](etcd-api.md). `GET /health` answers
 `{"health":"true","reason":""}` with status 200 if the node knows a raft
 leader, has caught up with the cluster since it was started, and its
 background worker responds, and status 503 with `"health":"false"` and a
@@ -420,12 +420,18 @@ leader over the peer connections, so clients may use any of them.
     beyond that is closed at once. Connections on which no client has
     authenticated yet can take at most three quarters of them, and are
     closed after ten seconds without a request. Every watch, and every lease that a
-    client keeps alive over an open stream, takes one.
+    client keeps alive over an open stream, takes one. A gRPC connection
+    carries many requests and streams at once, so these have a limit of
+    their own of the same size, over all connections; one more is refused
+    with `etcdserver: too many requests`. Those without authentication can
+    take a quarter of it.
 
 `pgraft.client_api_request_timeout`
 :   Longest time a request may take. The request header, the request body
     and the answer each have to be transferred within this time as well. A
-    watch lasts until the client closes it.
+    watch lasts until the client closes it. On a gRPC stream the first
+    message has to arrive within this time, and the client has to take each
+    message sent to it.
 
 `pgraft.client_api_metrics`
 :   Who may request `GET /metrics`. `authenticated` is every client that

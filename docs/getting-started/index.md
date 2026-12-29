@@ -22,7 +22,7 @@ PostgreSQL replication.
 ## Prerequisites
 
 - **PostgreSQL 15 – 18** with development headers
-- **Go 1.23+** for building
+- **Go 1.26+** for building
 - **GCC** or compatible C compiler
 - **Basic knowledge** of PostgreSQL and distributed systems
 

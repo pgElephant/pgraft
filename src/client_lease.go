@@ -174,10 +174,21 @@ func (s *clientServer) serveLeaseGrant(ctx context.Context, req *clientRequest) 
 		return nil, err
 	}
 	id, ttl := m.int("ID"), m.int("TTL")
-	access := s.cfg.auth.accessOf(req.user)
-	switch {
-	case *m.err != nil:
+	if *m.err != nil {
 		return nil, *m.err
+	}
+	return s.grantLease(ctx, req.user, id, ttl)
+}
+
+type leaseGrantResponse struct {
+	Header *responseHeader `json:"header"`
+	ID     int64           `json:"ID,string"`
+	TTL    int64           `json:"TTL,string"`
+}
+
+func (s *clientServer) grantLease(ctx context.Context, user string, id, ttl int64) (*leaseGrantResponse, error) {
+	access := s.cfg.auth.accessOf(user)
+	switch {
 	case access.readOnly:
 		return nil, errPermissionDenied
 	case ttl > maxLeaseTTL:
@@ -207,17 +218,10 @@ func (s *clientServer) serveLeaseGrant(ctx context.Context, req *clientRequest) 
 		if err != nil {
 			return nil, err
 		}
-		return struct {
-			Header *responseHeader `json:"header"`
-			ID     int64           `json:"ID,string"`
-			TTL    int64           `json:"TTL,string"`
-		}{s.currentHeader(), id, ttl}, nil
+		return &leaseGrantResponse{s.currentHeader(), id, ttl}, nil
 	}
 }
 
-// serveLeaseRevoke revokes a lease, which deletes its keys.  Whether the
-// client may delete them is decided where the entry is applied, as keys may
-// still be attached until then.
 func (s *clientServer) serveLeaseRevoke(ctx context.Context, req *clientRequest) (any, error) {
 	m, err := decodeMessage(req.body)
 	if err != nil {
@@ -227,7 +231,18 @@ func (s *clientServer) serveLeaseRevoke(ctx context.Context, req *clientRequest)
 	if *m.err != nil {
 		return nil, *m.err
 	}
-	access := s.cfg.auth.accessOf(req.user)
+	return s.revokeLease(ctx, req.user, id)
+}
+
+type leaseRevokeResponse struct {
+	Header *responseHeader `json:"header"`
+}
+
+// revokeLease revokes a lease, which deletes its keys.  Whether the client may
+// delete them is decided where the entry is applied, as keys may still be
+// attached until then.
+func (s *clientServer) revokeLease(ctx context.Context, user string, id int64) (*leaseRevokeResponse, error) {
+	access := s.cfg.auth.accessOf(user)
 	if access.readOnly {
 		return nil, errPermissionDenied
 	}
@@ -246,9 +261,7 @@ func (s *clientServer) serveLeaseRevoke(ctx context.Context, req *clientRequest)
 	if _, err := s.raft.write(ctx, entry); err != nil {
 		return nil, storeError(err)
 	}
-	return struct {
-		Header *responseHeader `json:"header"`
-	}{s.currentHeader()}, nil
+	return &leaseRevokeResponse{s.currentHeader()}, nil
 }
 
 // storedLease is a lease as the store has it.
@@ -288,8 +301,6 @@ func (a clientAccess) coversKeys(l *storedLease) bool {
 	return true
 }
 
-// serveLeaseTimeToLive tells how much of a lease is left, -1 for a lease that
-// does not exist.
 func (s *clientServer) serveLeaseTimeToLive(ctx context.Context, req *clientRequest) (any, error) {
 	m, err := decodeMessage(req.body)
 	if err != nil {
@@ -299,13 +310,21 @@ func (s *clientServer) serveLeaseTimeToLive(ctx context.Context, req *clientRequ
 	if *m.err != nil {
 		return nil, *m.err
 	}
-	resp := struct {
-		Header  *responseHeader `json:"header"`
-		ID      int64           `json:"ID,string,omitempty"`
-		TTL     int64           `json:"TTL,string,omitempty"`
-		Granted int64           `json:"grantedTTL,string,omitempty"`
-		Keys    [][]byte        `json:"keys,omitempty"`
-	}{ID: id, TTL: -1}
+	return s.leaseTimeToLive(ctx, req.user, id, keys)
+}
+
+type leaseTimeToLiveResponse struct {
+	Header  *responseHeader `json:"header"`
+	ID      int64           `json:"ID,string,omitempty"`
+	TTL     int64           `json:"TTL,string,omitempty"`
+	Granted int64           `json:"grantedTTL,string,omitempty"`
+	Keys    [][]byte        `json:"keys,omitempty"`
+}
+
+// leaseTimeToLive tells how much of a lease is left, -1 for a lease that does
+// not exist.
+func (s *clientServer) leaseTimeToLive(ctx context.Context, user string, id int64, keys bool) (*leaseTimeToLiveResponse, error) {
+	resp := &leaseTimeToLiveResponse{ID: id, TTL: -1}
 
 	// The time first: it must not be that of a lease granted later under the
 	// same ID.
@@ -321,7 +340,7 @@ func (s *clientServer) serveLeaseTimeToLive(ctx context.Context, req *clientRequ
 	if err != nil {
 		return nil, err
 	}
-	access := s.cfg.auth.accessOf(req.user)
+	access := s.cfg.auth.accessOf(user)
 	if l != nil && !access.mayUse(l) {
 		return nil, errPermissionDenied
 	}
@@ -338,25 +357,32 @@ func (s *clientServer) serveLeaseTimeToLive(ctx context.Context, req *clientRequ
 	return resp, nil
 }
 
-// serveLeases lists the leases the client may use.
 func (s *clientServer) serveLeases(ctx context.Context, req *clientRequest) (any, error) {
+	return s.listLeases(ctx, req.user)
+}
+
+type leaseID struct {
+	ID int64 `json:"ID,string"`
+}
+
+type leasesResponse struct {
+	Header *responseHeader `json:"header"`
+	Leases []leaseID       `json:"leases,omitempty"`
+}
+
+// listLeases lists the leases the client may use.
+func (s *clientServer) listLeases(ctx context.Context, user string) (*leasesResponse, error) {
 	after, err := s.readPoint(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	data, err := s.queue.do(ctx, workerReqLeases, appendString(nil, s.cfg.auth.accessOf(req.user).prefix), after)
+	data, err := s.queue.do(ctx, workerReqLeases, appendString(nil, s.cfg.auth.accessOf(user).prefix), after)
 	if err != nil {
 		return nil, storeError(err)
 	}
-	type leaseID struct {
-		ID int64 `json:"ID,string"`
-	}
 	r := answerReader{data: data}
 	revision := r.int()
-	resp := struct {
-		Header *responseHeader `json:"header"`
-		Leases []leaseID       `json:"leases,omitempty"`
-	}{Header: s.header(&revision)}
+	resp := &leasesResponse{Header: s.header(&revision)}
 	for n := r.count(); n > 0 && r.err == nil; n-- {
 		resp.Leases = append(resp.Leases, leaseID{r.int()})
 	}

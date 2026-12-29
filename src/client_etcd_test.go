@@ -157,6 +157,9 @@ func TestEtcdVersionAndPrefixes(t *testing.T) {
 		wantBody(t, prefix+" member list", status, body, `{"header":{"cluster_id":"14841639068965178418",`+
 			`"member_id":"7","raft_term":"3"},"members":[{"ID":"7","name":"a","peerURLs":["http://192.0.2.1:2380"],`+
 			`"clientURLs":["http://192.0.2.1:2379"]},{"ID":"8","name":"b","peerURLs":["http://192.0.2.2:2380"],"isLearner":true}]}`)
+		status, body = f.call("POST", prefix+"/auth/status", "{}", answer.Token)
+		wantBody(t, prefix+" authentication status", status, body,
+			`{"header":{"cluster_id":"14841639068965178418","member_id":"7","raft_term":"3"},"enabled":true}`)
 		status, _ = f.call("POST", prefix+"/cluster/member/list", "{}", "")
 		wantStatus(t, "no token", status, "", http.StatusUnauthorized)
 	}

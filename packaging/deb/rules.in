@@ -2,6 +2,7 @@
 
 PG_CONFIG = /usr/lib/postgresql/@PG_MAJOR@/bin/pg_config
 PKG_DIR = $(CURDIR)/debian/postgresql-@PG_MAJOR@-pgraft
+DOC_DIR = $(PKG_DIR)/usr/share/doc/postgresql-@PG_MAJOR@-pgraft
 
 # The Go library needs Go @GO_MINOR@ or later, which Ubuntu's golang-go does
 # not provide, so the go command comes from PATH rather than from
@@ -23,6 +24,8 @@ override_dh_auto_build:
 override_dh_auto_install:
 	$(MAKE) $(MAKE_ARGS) DESTDIR=$(PKG_DIR) install
 	install -d $(PKG_DIR)/var/lib/pgraft
+	install -d $(DOC_DIR)
+	packaging/third-party-licenses.sh > $(DOC_DIR)/THIRD-PARTY-LICENSES
 
 # The tests need a running server; CI runs them against the installed package.
 override_dh_auto_test:
@@ -30,6 +33,9 @@ override_dh_auto_test:
 override_dh_auto_clean:
 	$(MAKE) $(MAKE_ARGS) clean
 	rm -rf debian/.gocache
+
+override_dh_compress:
+	dh_compress -XTHIRD-PARTY-LICENSES
 
 # dwz cannot process the Go library's debug information.
 override_dh_dwz:

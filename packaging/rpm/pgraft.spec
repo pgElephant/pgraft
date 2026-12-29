@@ -12,11 +12,12 @@ Name:           %{sname}_%{pgmajorversion}
 Version:        3.0
 Release:        1%{?dist}
 Summary:        Raft consensus for PostgreSQL %{pgmajorversion}
-License:        MIT
+# pgraft is under MIT; the Go library contains the modules in src/go.mod.
+License:        MIT AND Apache-2.0 AND BSD-3-Clause
 URL:            https://github.com/pgElephant/pgraft
 Source0:        https://github.com/pgElephant/pgraft/releases/download/v%{version}/%{sname}-%{version}.tar.gz
 
-# The Go library needs Go 1.23 or later, from PATH: the go command that
+# The Go library needs Go 1.26 or later, from PATH: the go command that
 # distributions ship is often older (packaging/README.md explains).
 BuildRequires:  postgresql%{pgmajorversion}-devel
 BuildRequires:  gcc
@@ -41,13 +42,14 @@ listed in shared_preload_libraries.
 export GOFLAGS=-buildvcs=false
 export GOCACHE=%{_builddir}/%{sname}-%{version}/.gocache
 %make_build PG_CONFIG=%{pginstdir}/bin/pg_config with_llvm=no
+packaging/third-party-licenses.sh > THIRD-PARTY-LICENSES
 
 %install
 %make_install PG_CONFIG=%{pginstdir}/bin/pg_config with_llvm=no
 install -d -m 700 %{buildroot}%{_sharedstatedir}/%{sname}
 
 %files
-%license LICENSE
+%license LICENSE THIRD-PARTY-LICENSES
 %doc README.md CHANGELOG.md
 %{pginstdir}/lib/pgraft.so
 %{pginstdir}/lib/pgraft_go.so

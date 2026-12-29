@@ -4,7 +4,7 @@
 <div align="center" markdown>
 
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-blue.svg)](https://postgresql.org/)
-[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8.svg)](https://golang.org/)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://golang.org/)
 [![CI](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml)
 
 **Distributed consensus for PostgreSQL using the Raft algorithm**

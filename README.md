@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%E2%80%93%2018-336791.svg?logo=postgresql&logoColor=white)](https://postgresql.org/)
-[![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg?logo=go&logoColor=white)](https://golang.org/)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg?logo=go&logoColor=white)](https://golang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-336791.svg)](https://pgelephant.github.io/pgraft/)
 
@@ -59,7 +59,7 @@ PostgreSQL by a background worker — no external agents or dependencies.
 <summary><strong>From source</strong></summary>
 
 ```bash
-# Prerequisites: PostgreSQL 15+, Go 1.23+, json-c, pkg-config
+# Prerequisites: PostgreSQL 15+, Go 1.26+, json-c, pkg-config
 git clone https://github.com/pgelephant/pgraft.git
 cd pgraft
 make

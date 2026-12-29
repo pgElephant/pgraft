@@ -1,6 +1,11 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: pgraft
 Source: https://github.com/pgElephant/pgraft
+Comment:
+ The library pgraft_go.so contains the Go runtime and the Go modules that
+ src/go.mod names, under the Apache License 2.0 and the BSD 3-clause license.
+ THIRD-PARTY-LICENSES in this directory has their copyright notices and
+ licenses; packaging/third-party-licenses.sh writes it during the build.
 
 Files: *
 Copyright: 2024-2026 pgElephant Team

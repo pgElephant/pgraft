@@ -236,7 +236,7 @@ the server log for `pgraft:` messages to find the cause.
 - The client port has settings of its own for TLS and authentication; see
   [Client Port](../user-guide/configuration.md#client-port). Without
   authentication it serves everyone who can connect.
-- The client port speaks HTTP/1.1. It accepts request headers of up to 32
+- The client port speaks HTTP/1.1, and HTTP/2 for gRPC. It accepts request headers of up to 32
   kB, request bodies of up to four thirds of `pgraft.max_request_bytes`
   plus 512 kB, `pgraft.client_api_max_connections` connections, and gives
   a request `pgraft.client_api_request_timeout`. An idle connection is
@@ -246,6 +246,11 @@ the server log for `pgraft:` messages to find the cause.
   16 kB. Requests are held in the memory of the
   background worker, so the first two limits and the number of
   connections bound what clients can make it use.
+- Over gRPC at most `pgraft.client_api_max_connections` calls, streams
+  included, are in progress on a member at a time. A message has the same
+  limit as a request body, and requests cannot be compressed. A connection
+  on which no client has authenticated is closed after 64 kB. A client that
+  sends HTTP/2 pings more often than every five seconds is disconnected.
 - Requests to the client port that need the key/value store are served by
   the background worker one at a time, between its other work. While it
   waits for a write made over SQL to be committed, they wait too.

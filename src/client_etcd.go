@@ -1,6 +1,7 @@
 package main
 
-// The endpoints of etcd's JSON gateway.
+// The endpoints of etcd's JSON gateway.  Each reads its message and leaves the
+// work to a function that the gRPC service (client_grpc_etcd.go) calls too.
 //
 // Reads are linearizable unless the client asks for a serializable one: raft
 // says how far the store has to be, and the worker reads once it is.  Every
@@ -90,6 +91,7 @@ func (s *clientServer) etcdRoutes() []clientRoute {
 			clientRoute{method: http.MethodPost, path: prefix + "/cluster/member/list", handle: s.serveMemberList},
 			clientRoute{method: http.MethodPost, path: prefix + "/maintenance/status", handle: s.serveStatus},
 			clientRoute{method: http.MethodPost, path: prefix + "/auth/authenticate", public: true, handle: s.serveAuthenticate},
+			clientRoute{method: http.MethodPost, path: prefix + "/auth/status", handle: s.serveAuthStatus},
 			clientRoute{method: http.MethodPost, path: prefix + "/lease/keepalive", stream: s.serveLeaseKeepAlive, usesStore: true},
 			clientRoute{method: http.MethodPost, path: prefix + "/watch", stream: s.serveWatch, usesStore: true})
 	}
@@ -112,6 +114,15 @@ func (s *clientServer) serveAuthenticate(ctx context.Context, req *clientRequest
 	if *m.err != nil {
 		return nil, *m.err
 	}
+	return s.login(name, password)
+}
+
+type loginResponse struct {
+	Header *responseHeader `json:"header"`
+	Token  string          `json:"token"`
+}
+
+func (s *clientServer) login(name, password string) (*loginResponse, error) {
 	if s.cfg.auth.users == nil {
 		return nil, errAuthNotEnabled
 	}
@@ -120,10 +131,20 @@ func (s *clientServer) serveAuthenticate(ctx context.Context, req *clientRequest
 		s.noise.log("refused a client login: the user name or password is wrong")
 		return nil, errAuthFailed
 	}
-	return struct {
-		Header *responseHeader `json:"header"`
-		Token  string          `json:"token"`
-	}{s.header(nil), token}, nil
+	return &loginResponse{s.header(nil), token}, nil
+}
+
+type authStatusResponse struct {
+	Header  *responseHeader `json:"header"`
+	Enabled bool            `json:"enabled,omitempty"`
+}
+
+func (s *clientServer) authStatus() *authStatusResponse {
+	return &authStatusResponse{s.header(nil), s.cfg.auth.users != nil}
+}
+
+func (s *clientServer) serveAuthStatus(context.Context, *clientRequest) (any, error) {
+	return s.authStatus(), nil
 }
 
 // header fills in the header of an answer.  revision is nil in the answers
@@ -274,10 +295,14 @@ func (s *clientServer) serveRange(ctx context.Context, req *clientRequest) (any,
 	if *m.err != nil {
 		return nil, *m.err
 	}
+	return s.readRange(ctx, req.user, r)
+}
+
+func (s *clientServer) readRange(ctx context.Context, user string, r *rangeRequest) (*rangeResponse, error) {
 	if err := r.check(); err != nil {
 		return nil, err
 	}
-	if err := s.cfg.auth.accessOf(req.user).checkRead(r.keySpan); err != nil {
+	if err := s.cfg.auth.accessOf(user).checkRead(r.keySpan); err != nil {
 		return nil, err
 	}
 
@@ -344,10 +369,14 @@ func (s *clientServer) servePut(ctx context.Context, req *clientRequest) (any, e
 	if *m.err != nil {
 		return nil, *m.err
 	}
+	return s.put(ctx, req.user, r)
+}
+
+func (s *clientServer) put(ctx context.Context, user string, r *putRequest) (*putResponse, error) {
 	if err := r.check(); err != nil {
 		return nil, err
 	}
-	access := s.cfg.auth.accessOf(req.user)
+	access := s.cfg.auth.accessOf(user)
 	if err := access.checkWrite(keySpan{key: r.key}); err != nil {
 		return nil, err
 	}
@@ -364,14 +393,19 @@ func (s *clientServer) serveDeleteRange(ctx context.Context, req *clientRequest)
 	if err != nil {
 		return nil, err
 	}
-	op := txnOperation{delete: m.deleteRequest()}
+	r := m.deleteRequest()
 	if *m.err != nil {
 		return nil, *m.err
 	}
+	return s.deleteRange(ctx, req.user, r)
+}
+
+func (s *clientServer) deleteRange(ctx context.Context, user string, r *deleteRequest) (*deleteResponse, error) {
+	op := txnOperation{delete: r}
 	if err := op.check(maxTxnOps); err != nil {
 		return nil, err
 	}
-	access := s.cfg.auth.accessOf(req.user)
+	access := s.cfg.auth.accessOf(user)
 	if err := access.checkWrite(op.delete.keySpan); err != nil {
 		return nil, err
 	}
@@ -392,6 +426,10 @@ func (s *clientServer) serveTxn(ctx context.Context, req *clientRequest) (any, e
 	if *m.err != nil {
 		return nil, *m.err
 	}
+	return s.txn(ctx, req.user, r)
+}
+
+func (s *clientServer) txn(ctx context.Context, user string, r *txnRequest) (*txnResponse, error) {
 	if err := r.check(maxTxnOps); err != nil {
 		return nil, err
 	}
@@ -400,7 +438,7 @@ func (s *clientServer) serveTxn(ctx context.Context, req *clientRequest) (any, e
 			return nil, err
 		}
 	}
-	access := s.cfg.auth.accessOf(req.user)
+	access := s.cfg.auth.accessOf(user)
 	if err := access.checkTxn(r); err != nil {
 		return nil, err
 	}
@@ -478,6 +516,23 @@ func (s *clientServer) serveMemberList(ctx context.Context, req *clientRequest) 
 	if *m.err != nil {
 		return nil, *m.err
 	}
+	return s.memberList(ctx, linearizable)
+}
+
+type memberResponse struct {
+	ID         uint64   `json:"ID,string,omitempty"`
+	Name       string   `json:"name,omitempty"`
+	PeerURLs   []string `json:"peerURLs,omitempty"`
+	ClientURLs []string `json:"clientURLs,omitempty"`
+	IsLearner  bool     `json:"isLearner,omitempty"`
+}
+
+type memberListResponse struct {
+	Header  *responseHeader  `json:"header"`
+	Members []memberResponse `json:"members,omitempty"`
+}
+
+func (s *clientServer) memberList(ctx context.Context, linearizable bool) (*memberListResponse, error) {
 	if linearizable {
 		// The configuration changes as entries are applied, so an answer
 		// after this one has every change confirmed before the request.
@@ -490,19 +545,9 @@ func (s *clientServer) serveMemberList(ctx context.Context, req *clientRequest) 
 		}
 	}
 
-	type member struct {
-		ID         uint64   `json:"ID,string,omitempty"`
-		Name       string   `json:"name,omitempty"`
-		PeerURLs   []string `json:"peerURLs,omitempty"`
-		ClientURLs []string `json:"clientURLs,omitempty"`
-		IsLearner  bool     `json:"isLearner,omitempty"`
-	}
-	resp := struct {
-		Header  *responseHeader `json:"header"`
-		Members []member        `json:"members,omitempty"`
-	}{Header: s.header(nil)}
+	resp := &memberListResponse{Header: s.header(nil)}
 	for _, v := range s.raft.members() {
-		e := member{ID: v.id, Name: v.name, ClientURLs: v.clientURLs, IsLearner: v.learner}
+		e := memberResponse{ID: v.id, Name: v.name, ClientURLs: v.clientURLs, IsLearner: v.learner}
 		if v.peerURL != "" {
 			e.PeerURLs = []string{v.peerURL}
 		}
@@ -528,24 +573,30 @@ func (s *clientServer) storeStatus(ctx context.Context, after uint64) (storeStat
 }
 
 func (s *clientServer) serveStatus(ctx context.Context, _ *clientRequest) (any, error) {
+	return s.memberStatus(ctx)
+}
+
+type statusResponse struct {
+	Header    *responseHeader `json:"header"`
+	Version   string          `json:"version"`
+	DBSize    int64           `json:"dbSize,string,omitempty"`
+	Leader    uint64          `json:"leader,string,omitempty"`
+	RaftIndex uint64          `json:"raftIndex,string,omitempty"`
+	RaftTerm  uint64          `json:"raftTerm,string,omitempty"`
+	Applied   uint64          `json:"raftAppliedIndex,string,omitempty"`
+	Errors    []string        `json:"errors,omitempty"`
+	DBInUse   int64           `json:"dbSizeInUse,string,omitempty"`
+	IsLearner bool            `json:"isLearner,omitempty"`
+}
+
+func (s *clientServer) memberStatus(ctx context.Context) (*statusResponse, error) {
 	st, err := s.storeStatus(ctx, 0)
 	if err != nil {
 		return nil, err
 	}
 	self, leader, term := s.raft.status()
 	commit, applied := s.raft.progress()
-	resp := struct {
-		Header    *responseHeader `json:"header"`
-		Version   string          `json:"version"`
-		DBSize    int64           `json:"dbSize,string,omitempty"`
-		Leader    uint64          `json:"leader,string,omitempty"`
-		RaftIndex uint64          `json:"raftIndex,string,omitempty"`
-		RaftTerm  uint64          `json:"raftTerm,string,omitempty"`
-		Applied   uint64          `json:"raftAppliedIndex,string,omitempty"`
-		Errors    []string        `json:"errors,omitempty"`
-		DBInUse   int64           `json:"dbSizeInUse,string,omitempty"`
-		IsLearner bool            `json:"isLearner,omitempty"`
-	}{Header: s.header(&st.revision), Version: etcdAPIVersion, DBSize: st.totalBytes, Leader: leader,
+	resp := &statusResponse{Header: s.header(&st.revision), Version: etcdAPIVersion, DBSize: st.totalBytes, Leader: leader,
 		RaftIndex: commit, RaftTerm: term, Applied: applied, DBInUse: st.totalBytes}
 	if leader == 0 {
 		resp.Errors = []string{errNoLeader.message}

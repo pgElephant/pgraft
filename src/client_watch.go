@@ -207,22 +207,50 @@ type watch struct {
 	lastAnswered time.Time
 }
 
+// watchCreate asks for a watch.
+type watchCreate struct {
+	span            keySpan
+	id              int64
+	start           int64 // the first revision wanted, or 0
+	prevKV          bool
+	progress        bool
+	noPut, noDelete bool
+}
+
+// watchMessage is a message of the client, which has one of these or none.
+type watchMessage struct {
+	create   *watchCreate
+	cancel   bool
+	id       int64 // of the watch to cancel
+	progress bool
+}
+
 // watchStream is the state of a stream.  Only its handler's goroutine uses it.
 type watchStream struct {
 	s       *clientServer
-	st      *clientStream
+	user    string
+	reply   func(*watchResponse) error
 	watches []*watch // in the order they were created
 	nextID  int64
 	asked   bool // a progress request has not been answered
 }
 
 func (s *clientServer) serveWatch(ctx context.Context, st *clientStream) error {
-	w := &watchStream{s: s, st: st}
+	return serveWatches(ctx, s, st.user, st.messages, decodeWatch, func(r *watchResponse) error {
+		return st.send(struct {
+			Result *watchResponse `json:"result"`
+		}{r})
+	})
+}
+
+// serveWatches serves a stream whose messages have any form that decode reads.
+func serveWatches[T any](ctx context.Context, s *clientServer, user string, messages <-chan T,
+	decode func(T) (watchMessage, error), reply func(*watchResponse) error) error {
+	w := &watchStream{s: s, user: user, reply: reply}
 	defer func() { s.hub.add(-len(w.watches)) }()
 
 	progress := time.NewTicker(watchProgressInterval / 10)
 	defer progress.Stop()
-	messages := st.messages
 	for {
 		// Look at the hub first, so that no change after it is missed.
 		position, moved := s.hub.state()
@@ -253,7 +281,11 @@ func (s *clientServer) serveWatch(ctx context.Context, st *clientStream) error {
 				}
 				continue
 			}
-			if err := w.receive(ctx, msg); err != nil {
+			m, err := decode(msg)
+			if err == nil {
+				err = w.receive(ctx, m)
+			}
+			if err != nil {
 				return err
 			}
 		case <-moved:
@@ -270,9 +302,7 @@ func (s *clientServer) serveWatch(ctx context.Context, st *clientStream) error {
 
 func (w *watchStream) send(r *watchResponse, revision int64) error {
 	r.Header = w.s.header(&revision)
-	return w.st.send(struct {
-		Result *watchResponse `json:"result"`
-	}{r})
+	return w.reply(r)
 }
 
 // lowest returns the revision all watches have reached.
@@ -296,30 +326,46 @@ func (w *watchStream) notifyProgress() error {
 	return nil
 }
 
-func (w *watchStream) receive(ctx context.Context, msg json.RawMessage) error {
+// decodeWatch reads a message in JSON.
+func decodeWatch(msg json.RawMessage) (watchMessage, error) {
+	var out watchMessage
 	m, err := decodeMessage(msg)
 	if err != nil {
-		return err
+		return out, err
 	}
 	if create, ok := m.message("create_request"); ok {
-		return w.create(ctx, create)
-	}
-	if cancel, ok := m.message("cancel_request"); ok {
-		id := cancel.int("watch_id")
-		if *m.err != nil {
-			return *m.err
-		}
-		for _, v := range w.watches {
-			if v.id == id {
-				return w.end(v, &watchResponse{WatchID: id, Canceled: true})
+		out.create = &watchCreate{span: create.span(), id: create.int("watch_id"), prevKV: create.bool("prev_kv"),
+			progress: create.bool("progress_notify"), start: create.int("start_revision")}
+		for _, filter := range create.enums("filters", "NOPUT", "NODELETE") {
+			if filter == 0 {
+				out.create.noPut = true
+			} else {
+				out.create.noDelete = true
 			}
 		}
-		return nil
+		// "fragment" needs nothing: an answer over HTTP may be of any size.
+		create.bool("fragment")
+	} else if cancel, ok := m.message("cancel_request"); ok {
+		out.cancel, out.id = true, cancel.int("watch_id")
+	} else {
+		_, out.progress = m.message("progress_request")
 	}
-	if _, ok := m.message("progress_request"); ok {
-		w.asked = true
+	return out, *m.err
+}
+
+func (w *watchStream) receive(ctx context.Context, m watchMessage) error {
+	if m.create != nil {
+		return w.create(ctx, m.create)
 	}
-	return *m.err
+	if m.cancel {
+		for _, v := range w.watches {
+			if v.id == m.id {
+				return w.end(v, &watchResponse{WatchID: m.id, Canceled: true})
+			}
+		}
+	}
+	w.asked = w.asked || m.progress
+	return nil
 }
 
 // end ends a watch and tells the client.
@@ -334,22 +380,10 @@ func (w *watchStream) end(v *watch, r *watchResponse) error {
 	return w.send(r, max(v.position, 0))
 }
 
-func (w *watchStream) create(ctx context.Context, m apiMessage) error {
-	v := &watch{span: m.span(), id: m.int("watch_id"), prevKV: m.bool("prev_kv"),
-		progress: m.bool("progress_notify"), lastAnswered: time.Now()}
-	start := m.int("start_revision")
-	for _, filter := range m.enums("filters", "NOPUT", "NODELETE") {
-		if filter == 0 {
-			v.noPut = true
-		} else {
-			v.noDelete = true
-		}
-	}
-	// "fragment" needs nothing: an answer over HTTP may be of any size.
-	m.bool("fragment")
-	if *m.err != nil {
-		return *m.err
-	}
+func (w *watchStream) create(ctx context.Context, m *watchCreate) error {
+	v := &watch{span: m.span, id: m.id, prevKV: m.prevKV, noPut: m.noPut, noDelete: m.noDelete,
+		progress: m.progress, lastAnswered: time.Now()}
+	start := m.start
 	if len(v.span.key) == 0 {
 		v.span.key = []byte{0}
 	}
@@ -359,7 +393,7 @@ func (w *watchStream) create(ctx context.Context, m apiMessage) error {
 		return w.send(&watchResponse{WatchID: noWatchID, Created: true, Canceled: true,
 			CancelReason: reason}, w.s.raft.revision())
 	}
-	if w.s.cfg.auth.accessOf(w.st.user).checkRead(v.span) != nil {
+	if w.s.cfg.auth.accessOf(w.user).checkRead(v.span) != nil {
 		return refuse("rpc error: code = PermissionDenied desc = " + errPermissionDenied.message)
 	}
 	if !v.span.single() && !v.span.fromKey() && string(v.span.key) >= string(v.span.end) {

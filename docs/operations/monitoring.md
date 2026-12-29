@@ -371,8 +371,11 @@ the label `peer`. They are the columns of
 | `pgraft_client_request_duration_seconds{endpoint}` | summary | `_sum` and `_count` of the time requests took, without quantiles; streams are left out |
 
 `endpoint` is the path without `/v3`, `/v3beta` or `/v3alpha`, such as
-`/kv/range`. All paths that do not exist are counted as `other`. A stream is
-counted when it ends, with the status it began with. No label holds a key, a
+`/kv/range`. All paths that do not exist are counted as `other`. For a gRPC
+call it is the method, such as `/etcdserverpb.KV/Range`, and `code` is the
+HTTP status that belongs to its gRPC code, or 499 if the client gave the call
+up. gRPC calls that do not exist or are over the limit are not counted. A
+stream is counted when it ends, with the status it began with. No label holds a key, a
 value, the name of a client or anything else a client sent.
 
 ### Example Alerts

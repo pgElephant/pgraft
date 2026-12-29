@@ -7,7 +7,7 @@ This page describes how to build and install **pgraft** from source.
 
 - **PostgreSQL** 15, 16, 17 or 18, with its server development
   files (`pg_config` and the server headers)
-- **Go** 1.23 or later, with cgo enabled
+- **Go** 1.26 or later, with cgo enabled
 - A C compiler, `make` and `pkg-config`
 - **json-c** development files
 
@@ -21,7 +21,7 @@ The examples install PostgreSQL 17; substitute your major version.
     sudo apt-get install postgresql-17 postgresql-server-dev-17 \
         build-essential libjson-c-dev pkg-config
     ```
-    Install Go 1.23 or later from <https://go.dev/dl/> if your
+    Install Go 1.26 or later from <https://go.dev/dl/> if your
     distribution's `golang-go` package is older.
 
 === "Rocky/RHEL"
@@ -123,7 +123,7 @@ on Rocky and RHEL), and make sure `PG_CONFIG` points at that version's
 ### Go Not Found or Too Old
 
 ```bash
-go version  # Must report go1.23 or later
+go version  # Must report go1.26 or later
 ```
 
 ### json-c Not Found

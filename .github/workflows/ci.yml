@@ -78,7 +78,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: src/go.mod
-          cache-dependency-path: src/go.sum
+          cache-dependency-path: |
+            src/go.sum
+            test/etcd/client/go.sum
 
       - name: go vet
         run: go vet ./*.go
@@ -100,6 +102,11 @@ jobs:
         run: |
           go vet ./...
           go test -race -count=1 ./...
+      # The TAP tests run this program; its modules are apart from those of
+      # the library, which must not contain a client of etcd.
+      - name: go vet of the etcd client test
+        working-directory: test/etcd/client
+        run: go vet ./...
 
   test:
     name: PostgreSQL ${{ matrix.postgresql }}
@@ -118,7 +125,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: src/go.mod
-          cache-dependency-path: src/go.sum
+          cache-dependency-path: |
+            src/go.sum
+            test/etcd/client/go.sum
 
       - name: Install PostgreSQL ${{ matrix.postgresql }}
         run: |

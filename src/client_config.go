@@ -225,7 +225,10 @@ func loadClientTLS(s clientSettings, listen []clientURL) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot load the certificate %s and key %s: %v", s.certFile, s.keyFile, err)
 	}
-	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	// A client that offers both protocols gets the first, with the JSON API;
+	// gRPC clients offer only h2.
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1", "h2"}}
 	if s.certAuth {
 		if cfg.ClientCAs, err = loadCAFile(s.caFile); err != nil {
 			return nil, err

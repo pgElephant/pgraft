@@ -95,6 +95,11 @@ than 255 bytes, and that these are refused while a member lacks support.
 who may request it, an answer without a leader, without a store that has
 caught up and without the background worker, and that nothing a client sends
 appears in it.
+`client_grpc_test.go` covers the gRPC side with the same stand-ins: that every
+error is one that etcd's `rpctypes` knows, the calls and the ones that are
+not implemented, authentication, TLS and the choice of the protocol, watches
+and keepalives as streams, stop with streams open, clients that send too much,
+too little or nothing, a panic in a handler, and deeply nested transactions.
 
 ## Regression tests
 
@@ -295,6 +300,7 @@ running server.
 | `041_etcd_restart.pl` | a restarted member refuses reads on the client port until it has caught up, also after a restart of all nodes without a write; a watch from the current revision after the history was dropped |
 | `042_etcd_compat.pl` | the same requests to a real etcd and to pgraft give the same answers, and every call of an unmodified Patroni's etcd3 client works; each part is skipped if etcd or Patroni is not installed |
 | `043_metrics.pl` | `GET /metrics` agrees with the SQL views, follows `pgraft.client_api_metrics`, shows no key or password, and answers on a member without a leader that has not caught up |
+| `044_etcd_go_client.pl` | etcd's official Go client on three nodes: reads, writes, transactions, errors, watches, leases, locks and elections; writes, watches, locks and elections also while leadership is transferred and while the leader crashes; skipped if there is no `go` |
 | `050_upgrade_2x.pl` | nodes that start on the files of 2.x, at different points of the raft log, with and without a compacted log, a full store and damaged files, come to the same keys, values and revisions; a node of 2.x is refused |
 | `051_rolling_upgrade.pl` | three nodes upgraded one at a time from an older build while a client writes, with a downgrade and changes of leader on the way: the cluster version goes up after the last one, no write is lost, and an older build is refused from then on, with its own data and as a new member |
 | `052_cluster_version.pl` | a member that has never started holds the cluster version back until it is removed, and does not lower it when it is added again |
@@ -321,6 +327,17 @@ support only the cluster versions up to N, or with -1 all but the latest; see
 `'oldest'` has a node use one, and `wait_version` waits for a cluster version.
 A new cluster is at version 1 until all its members have connected, so a test
 that uses what a later version adds has to wait for that.
+`044_etcd_go_client.pl` builds the Go program in `test/etcd/client`. That is a
+module of its own, so that etcd's client does not get into the library, and
+Go fetches what its `go.mod` names if the module cache does not have it.
+Another go command than the one in `PATH` can be given as `GO=`. The program
+also runs by itself, on any pgraft cluster; without `-control` it
+skips the tests that need a change of leader:
+
+```bash
+cd test/etcd/client
+go test -v . -endpoints http://127.0.0.1:2379 -user app -password secret
+```
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.

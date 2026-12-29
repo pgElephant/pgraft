@@ -76,8 +76,17 @@ This section lists what differs from 2.1.
   with a prefix, and to the leases granted under it. The leader refuses
   writes from this port while a member that takes part in the cluster has
   not announced that it can apply them. Keys and values may be any bytes; the SQL functions show
-  those that are not text as `\x` and hexadecimal digits. etcd's native
-  gRPC protocol, and with it `etcdctl`, is not supported (#94).
+  those that are not text as `\x` and hexadecimal digits (#94).
+- The etcd API over gRPC, on the same address as the JSON API, for etcd's
+  own client libraries: `KV`, `Watch`, `Lease`, `Cluster`, `Maintenance` and
+  `Auth` with the calls the JSON API has; the others answer `Unimplemented`.
+  Watches and keepalives are streams. TLS, authentication and the access file
+  apply as they do to the JSON API, and errors have etcd's codes and
+  messages. `pgraft.client_api_max_connections` also limits the gRPC calls in
+  progress. The JSON API has got `/v3/auth/status`. The Go library now
+  contains `google.golang.org/grpc` and etcd's API module, which make it
+  larger, and the packages install the licenses of all modules in it as
+  `THIRD-PARTY-LICENSES` (#119).
 - pgraft can be the consensus store of an unmodified Patroni, through
   Patroni's `etcd3` backend. The new page "Using pgraft with Patroni" has
   the deployment layout, the configuration of both sides, what happens when
@@ -261,6 +270,8 @@ This section lists what differs from 2.1.
 
 ### Changed
 
+- Building pgraft takes Go 1.26 or later; it was 1.23. The current releases of
+  gRPC and of Go's HTTP/2 library need it (#119).
 - **An upgrade from 2.x needs all nodes stopped at the same time.** Nodes of
   2.x and 3.0 refuse each other's connections and say so in the log. 2.x
   passes over raft entries it does not know, so its store would silently

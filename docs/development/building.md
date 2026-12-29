@@ -7,7 +7,7 @@ This guide covers building pgraft from source for development and contributing.
 Ensure you have all required dependencies:
 
 - **PostgreSQL 15 – 18**: With development headers
-- **Go 1.23+**: For Raft implementation
+- **Go 1.26+**: For Raft implementation
 - **GCC or Clang**: C compiler
 - **Make** and **pkg-config**: Build system
 - **json-c**: Development files
@@ -177,6 +177,9 @@ object depends on it, so a Go change also recompiles the C sources.
 - `src/lease_export.go` - Connects it to raft and the worker
 - `src/client_config.go` - Settings, TLS and authentication of the client port
 - `src/client_server.go` - HTTP server: endpoints, limits, streams, shutdown
+- `src/client_grpc.go` - gRPC server: connections, authentication, limits,
+  shutdown
+- `src/client_grpc_etcd.go` - The calls of the etcd API over gRPC
 - `src/client_queue.go` - Queue from HTTP requests to the background worker
 - `src/client_export.go` - Functions the worker calls to run the client port
 - `src/client_etcd.go` - Endpoints of the etcd API for keys, members and status
@@ -200,7 +203,11 @@ PostgreSQL function. Code that serves HTTP therefore does not import
 `"C"`: what needs the key/value store is put in the queue with
 `workerQueue.do()`, and the worker serves it on its own thread, in
 `src/pgraft_client.c`. A pipe that the worker waits on together with its
-latch wakes it. To add an endpoint, add a route in `clientRoutes()`, and,
+latch wakes it. The JSON API and gRPC share the functions that do the work;
+each has only the conversion of its messages. To add a gRPC call, add a method to
+the service in `client_grpc_etcd.go`, whose embedded `Unimplemented...Server`
+answers for those that are missing, and a line in `grpcMethods` if it can be
+called without authentication or before the member has caught up. To add an endpoint, add a route in `clientRoutes()`, and,
 if it needs the store, a `PGRAFT_CLIENT_REQ_*` constant and a handler in
 `pgraft_client.c`. `go test` fails if an HTTP file imports `"C"` or if
 the Go layer calls a C function that is not one of the `*_from_go`
@@ -369,6 +376,43 @@ go mod download
 The build uses `-mod=readonly` and fails rather than change `go.mod` or
 `go.sum`. If you changed the Go imports, run `go mod tidy` in `src/`
 yourself and commit the result.
+
+### Go Dependencies
+
+`src/go.mod` names the modules that go into the library. gRPC takes two:
+
+| Module | For |
+|---|---|
+| `go.etcd.io/etcd/api/v3` | the messages and services of etcd |
+| `google.golang.org/grpc` | the gRPC server |
+
+They bring in others from `golang.org/x`, `google.golang.org/genproto` and
+`google.golang.org/protobuf`. All are under the Apache License 2.0 or the BSD
+3-clause license; `packaging/third-party-licenses.sh` lists them with their
+license texts. etcd's client is a dependency of the test program in
+`test/etcd/client` only, which is a module of its own.
+
+Go 1.26.0 is the oldest version that the current releases of these modules
+build with; earlier ones have known vulnerabilities. The `toolchain` line of
+`src/go.mod` names a later patch release, because the Go library also contains
+Go's own HTTP server. An older `go` command fetches that release by itself,
+unless `GOTOOLCHAIN=local` is set. To check what is linked in:
+
+```bash
+cd src
+go run golang.org/x/vuln/cmd/govulncheck@latest ./*.go
+```
+
+The size of `pgraft_go.dylib`, built by `make` with Go 1.27.1 on macOS arm64:
+
+| | Bytes |
+|---|---|
+| before gRPC | 12,573,506 |
+| with gRPC | 14,104,802 |
+| with gRPC, without the tag `grpcnotrace` | 17,540,434 |
+
+`GO_TAGS` in the Makefile holds the build tags. `grpcnotrace` leaves out
+gRPC's tracing pages, which pgraft does not serve.
 
 ### Link Errors
 

@@ -1,7 +1,8 @@
 package main
 
 // The client server: HTTP and JSON for clients that are not PostgreSQL
-// sessions, on the addresses in pgraft.listen_client_urls.
+// sessions, on the addresses in pgraft.listen_client_urls.  Connections that
+// speak HTTP/2 are passed on to the gRPC server (client_grpc.go).
 //
 // This file has the listeners, the limits, authentication and the way from a
 // request to its handler.  clientRoutes() lists what is served.  A handler
@@ -99,6 +100,7 @@ var (
 		code: codeInvalidArgument, message: "etcdserver: request is too large"}
 	errBadToken = &apiError{code: codeUnauthenticated, message: "etcdserver: invalid auth token"}
 	errInternal = &apiError{code: codeInternal, message: "internal error"}
+	errWebPage  = &apiError{code: codePermissionDenied, message: "requests from web pages are not accepted"}
 )
 
 // clientRequest is a request whose body has been read and whose sender has
@@ -155,6 +157,7 @@ type clientServer struct {
 	ctx       context.Context // ends when the server stops
 	cancel    context.CancelFunc
 	noise     logLimiter
+	grpc      grpcSide
 
 	requests    requestMetrics
 	raftMetrics func() raftMetrics
@@ -175,9 +178,9 @@ func newClientServer(cfg *clientConfig, queue *workerQueue, leader func() uint64
 		ReadHeaderTimeout: cfg.requestTimeout, // covers the TLS handshake too
 		IdleTimeout:       clientIdleTimeout,
 		MaxHeaderBytes:    clientMaxHeaderBytes,
-		// No HTTP/2: many requests on one connection would get around
-		// the limit on connections.
-		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
+		// HTTP/2 is only for gRPC, which has a limit on requests: many of
+		// them on one connection would get around that on connections.
+		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){"h2": s.takeTLS},
 		ErrorLog:     log.New(&s.noise, "", 0),
 	}
 	return s
@@ -254,9 +257,15 @@ func (s *clientServer) stop() {
 	s.queue.close()
 	ctx, cancel := context.WithTimeout(context.Background(), clientStopTimeout)
 	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		s.stopGRPC(ctx)
+		close(stopped)
+	}()
 	if s.http.Shutdown(ctx) != nil {
 		s.http.Close()
 	}
+	<-stopped
 }
 
 // limitedListener closes connections beyond
@@ -344,6 +353,11 @@ func withConnection(ctx context.Context, conn net.Conn) context.Context {
 // ServeHTTP takes a request through the limits and authentication to its
 // handler.
 func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if beginsHTTP2(r) {
+		s.takePlain(w, r)
+		return
+	}
+
 	// A panic must not end the worker process, and the client gets an
 	// answer if none was begun.  Goroutines a handler starts itself are
 	// not covered.
@@ -368,7 +382,7 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only browsers send Origin.  A web page must not be able to use the
 	// port with the network access of whoever looks at it.
 	if r.Header.Get("Origin") != "" {
-		s.sendError(tw, &apiError{code: codePermissionDenied, message: "requests from web pages are not accepted"})
+		s.sendError(tw, errWebPage)
 		return
 	}
 	methods, ok := s.routes[r.URL.Path]
@@ -381,24 +395,17 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.sendError(tw, &apiError{status: http.StatusMethodNotAllowed, code: codeUnimplemented, message: "Method Not Allowed"})
 		return
 	}
-	user := ""
-	if !route.public {
-		if user, ok = s.cfg.auth.authenticate(r, time.Now()); !ok {
-			s.noise.log("refused a client request from %s: no valid certificate, password or token", r.RemoteAddr)
-			if s.cfg.auth.users != nil {
-				tw.Header().Set("WWW-Authenticate", `Basic realm="pgraft"`)
-			}
-			s.sendError(tw, errBadToken)
-			return
+	conn, _ := r.Context().Value(connectionKey{}).(*limitedConn)
+	user, err := s.admit(r, conn, route.public, route.usesStore)
+	if err != nil {
+		if err == errBadToken && s.cfg.auth.users != nil {
+			tw.Header().Set("WWW-Authenticate", `Basic realm="pgraft"`)
 		}
-		if conn, ok := r.Context().Value(connectionKey{}).(*limitedConn); ok {
-			conn.authenticated()
-			rc.SetReadDeadline(time.Now().Add(s.cfg.requestTimeout))
-		}
-	}
-	if route.usesStore && !s.caughtUp.Load() {
-		s.sendError(tw, errNotCaughtUp)
+		s.sendError(tw, err)
 		return
+	}
+	if !route.public {
+		rc.SetReadDeadline(time.Now().Add(s.cfg.requestTimeout))
 	}
 	if route.stream != nil {
 		stream = true
@@ -408,6 +415,27 @@ func (s *clientServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.serveRequest(tw, r, rc, user, route)
 	}
+}
+
+// admit authenticates the sender of a request, whose name it returns, unless
+// the request is public, and refuses what needs the store until that is there.
+// Of r only the headers, the address and the TLS state count.
+func (s *clientServer) admit(r *http.Request, conn *limitedConn, public, usesStore bool) (string, error) {
+	user := ""
+	if !public {
+		var ok bool
+		if user, ok = s.cfg.auth.authenticate(r, time.Now()); !ok {
+			s.noise.log("refused a client request from %s: no valid certificate, password or token", r.RemoteAddr)
+			return "", errBadToken
+		}
+		if conn != nil {
+			conn.authenticated()
+		}
+	}
+	if usesStore && !s.caughtUp.Load() {
+		return "", errNotCaughtUp
+	}
+	return user, nil
 }
 
 func (s *clientServer) serveRequest(w *trackingWriter, r *http.Request, rc *http.ResponseController, user string, route clientRoute) {
