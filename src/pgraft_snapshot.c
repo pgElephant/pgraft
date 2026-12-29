@@ -36,6 +36,7 @@
 #include "storage/fd.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/resowner.h"
 #include "utils/timestamp.h"
 
 #include "../include/pgraft_guc.h"
@@ -622,16 +623,14 @@ digest_restored_cluster(const pgraft_go_config_t *config,
 	pfree(members);
 }
 
-void
-pgraft_restore_prepare(pgraft_go_config_t *config)
+static void
+restore_prepare(pgraft_go_config_t *config)
 {
 	pgraft_snapshot snap;
 	uint8		check[PG_SHA256_DIGEST_LENGTH];
 	uint8		digest[PG_SHA256_DIGEST_LENGTH];
 	uint64		cluster_id;
 
-	if (pgraft_guc_initial_snapshot == NULL || pgraft_guc_initial_snapshot[0] == '\0')
-		return;
 	config->restore_file = pgraft_guc_initial_snapshot;
 
 	if (!is_absolute_path(pgraft_guc_initial_snapshot))
@@ -670,4 +669,34 @@ pgraft_restore_prepare(pgraft_go_config_t *config)
 	config->restore_image = snap.image;
 	config->restore_image_len = (unsigned long) snap.hdr.image_len;
 	config->restore_index = (unsigned long long) snap.hdr.applied_index;
+}
+
+/*
+ * The worker runs outside transactions and has no resource owner, but the
+ * checksums need one if PostgreSQL uses OpenSSL.
+ */
+void
+pgraft_restore_prepare(pgraft_go_config_t *config)
+{
+	ResourceOwner caller_owner = CurrentResourceOwner;
+	ResourceOwner owner;
+
+	if (pgraft_guc_initial_snapshot == NULL || pgraft_guc_initial_snapshot[0] == '\0')
+		return;
+
+	owner = ResourceOwnerCreate(caller_owner, "pgraft snapshot file");
+	CurrentResourceOwner = owner;
+	PG_TRY();
+	{
+		restore_prepare(config);
+	}
+	PG_FINALLY();
+	{
+		CurrentResourceOwner = caller_owner;
+		ResourceOwnerRelease(owner, RESOURCE_RELEASE_BEFORE_LOCKS, false, true);
+		ResourceOwnerRelease(owner, RESOURCE_RELEASE_LOCKS, false, true);
+		ResourceOwnerRelease(owner, RESOURCE_RELEASE_AFTER_LOCKS, false, true);
+		ResourceOwnerDelete(owner);
+	}
+	PG_END_TRY();
 }
