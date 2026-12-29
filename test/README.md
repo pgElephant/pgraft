@@ -300,6 +300,7 @@ running server.
 | `052_cluster_version.pl` | a member that has never started holds the cluster version back until it is removed, and does not lower it when it is added again |
 | `060_long_keys.pl` | keys longer than 255 bytes are refused, over SQL and the client port, while a member runs a build without support for them; afterwards they are the same on every node over a snapshot, a restart and a crash, with leases, watches and a client limited to a long prefix |
 | `061_snapshot_file.pl` | a snapshot exported under load starts a new cluster on two of three nodes while a member of the old one still runs; damaged files, the old token, a node with raft state and members with another file or none are refused; a restart with the setting still on; a node added later |
+| `070_chaos.pl` | random faults, several at a time, while clients read and write on every node; the recorded history is linearizable, and at the end all nodes hold the same data and every confirmed write; see [below](#random-faults) |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
 `test/etcd/patroni_calls.py` with `python3`. To use others, for example the
@@ -335,13 +336,54 @@ make tapcheck PROVE_FLAGS="--timer -j 4"
 tests. The servers' logs and the output of each test are in
 `test/tmp_check/log`.
 
-Three modules in `test/perl` do the common work; `perldoc` shows their
+The modules in `test/perl` do the common work; `perldoc` shows their
 interface. `PgraftCluster` creates the nodes, waits for a leader, changes the
 membership, runs a client that records the outcome of every write, and
 compares the stores. `EtcdClient` sends requests to the client port, or to
 etcd. `PgraftProxy` is a TCP proxy between the peers that cuts,
 delays and heals each direction of each link. It needs no privileges, but
-does not work with TLS.
+does not work with TLS. `PgraftWorkload`, `PgraftChaos` and `PgraftRandom` are
+the clients, the faults and the random numbers of the next section.
+
+### Random faults
+
+In `070_chaos.pl` eight clients, half of them over SQL and half over the client
+port, read, write, delete, write conditionally and run transactions on all
+nodes at once. Each records when an operation began and ended and what it
+returned. Meanwhile rounds of one to three overlapping faults strike:
+partitions in one or both directions, slow links, connections that break,
+crashes, killed and frozen background workers, and leadership transfers. Nodes
+are added as learners, promoted and removed at the same time.
+
+`test/linearizability`, a Go program that the test builds, then looks for an
+order of all operations that explains every answer. It treats a write with an
+unknown outcome as one that may take effect at any later time or never, and
+reads of what a node has applied as reads of a state that may be old but must
+have existed. The comment in its `check.go` says how it works, and why it does
+not check each key alone. Its own tests plant stale reads, lost writes and
+other faults in histories:
+
+```bash
+cd test/linearizability && go test ./...
+```
+
+The plan of the faults depends on nothing but a seed, which is chosen at random
+and printed when the test fails, with the command that repeats the run. The
+same seed gives the same faults at the same times, but the timing of the
+servers and clients differs, so a failure may take several runs to return. The
+history is kept in `test/tmp_check/log/070_chaos_history`, where the checker
+can be run on it again. For a long run, give the time in seconds:
+
+```bash
+make tapcheck PROVE_TESTS=test/t/070_chaos.pl PROVE_FLAGS=-v \
+    PGRAFT_CHAOS_SECONDS=1800 PGRAFT_CHAOS_SEED=12345
+```
+
+| Setting | Meaning |
+|---|---|
+| `PGRAFT_CHAOS_SEED` | the seed, a whole number; without it one is chosen |
+| `PGRAFT_CHAOS_SECONDS` | how long the faults go on; 40 without it, as in CI |
+| `GO` | the `go` command that builds the checker |
 
 ## Patroni tests
 

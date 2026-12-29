@@ -92,6 +92,15 @@ jobs:
         working-directory: bench/loadgen
         run: go vet ./*.go && go test -race -count=1 ./*.go
 
+      # The program that judges the history of test/t/070_chaos.pl.
+      - name: Test the linearizability checker
+        working-directory: test/linearizability
+        env:
+          CGO_LDFLAGS: ''
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
   test:
     name: PostgreSQL ${{ matrix.postgresql }}
     runs-on: ubuntu-24.04
@@ -151,7 +160,9 @@ jobs:
         run: test/cluster/run.sh
 
       # Network partitions, crashes under load, loss of the majority, settings
-      # that raft must refuse, and a rolling upgrade from an older build.
+      # that raft must refuse, a rolling upgrade from an older build, and random
+      # faults with a check of the whole history, which prints the seed that
+      # repeats it when it fails.
       - name: TAP tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: make tapcheck PROVE_FLAGS="--timer -j 2"

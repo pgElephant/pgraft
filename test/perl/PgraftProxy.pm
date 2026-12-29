@@ -15,6 +15,7 @@ PgraftProxy - TCP proxy between pgraft peers, to break the network in tests
   $proxy->cut(1, 2);              # what 1 sends no longer reaches 2
   $proxy->isolate(3);             # nothing passes between 3 and the others
   $proxy->delay(1, 2, 50);        # what 1 sends reaches 2 after 50 ms
+  $proxy->drop(1, 2);             # their connection breaks
   $proxy->heal_all;
   $proxy->stop;
 
@@ -136,6 +137,11 @@ Undo cut() and delay() for one link.
 
 Deliver what $from sends to $to $ms milliseconds late.
 
+=item $proxy->drop($id, $id)
+
+Close the connections between two members, with what is on its way.  Both
+notice, and may connect again at once.
+
 =cut
 
 sub cut
@@ -154,6 +160,12 @@ sub delay
 {
 	my ($self, $from, $to, $ms) = @_;
 	return $self->_command("delay $from $to $ms");
+}
+
+sub drop
+{
+	my ($self, $one, $other) = @_;
+	return $self->_command("drop $one $other");
 }
 
 =pod
@@ -414,6 +426,15 @@ sub _execute
 	elsif ($what eq 'delay')
 	{
 		$delay{$link} = $ms / 1000;
+	}
+	elsif ($what eq 'drop')
+	{
+		# Closing an end closes the other direction too, but an end of a
+		# connection over a cut link has no other.
+		_close($_)
+		  foreach grep { defined $_->{from} && "$_->{to} $_->{from}" eq $link }
+		  _all_ends();
+		_close($_) foreach grep { exists $ends{ $_->{sock} } } @on_link;
 	}
 	else
 	{

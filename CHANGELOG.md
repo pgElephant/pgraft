@@ -56,6 +56,12 @@ This section lists what differs from 2.1.
   The new page "Benchmarks" describes the method; it has no results yet.
   Performance figures that were never measured are gone from the documentation
   (#113).
+- A test that applies random faults to a cluster, several at a time, while
+  clients use it over SQL and the client port: partitions, slow and broken
+  connections, crashes, frozen workers, leadership transfers and membership
+  changes. A checker proves that the recorded history of all operations is
+  linearizable. A short run is part of CI; a seed repeats the faults of a run
+  (#111).
 - The JSON API of etcd v3 on the client port, for Patroni and other
   programs that use etcd's gRPC gateway: ranges, puts, deletes and
   transactions, leases, watches, the member list, the status and

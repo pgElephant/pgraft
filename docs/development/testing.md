@@ -42,6 +42,17 @@ make tapcheck PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
 make tapcheck PROVE_TESTS=test/t/010_partition.pl PROVE_FLAGS=-v
 ```
 
+One of them, `070_chaos.pl`, applies random faults, several at a time, while
+clients read and write on every node over SQL and the client port. A checker
+then proves that the recorded history is linearizable. A failure prints the
+seed of the faults. To repeat them, or for a longer run than that of CI, give
+the seed and the time in seconds:
+
+```bash
+make tapcheck PROVE_TESTS=test/t/070_chaos.pl PROVE_FLAGS=-v \
+    PGRAFT_CHAOS_SEED=12345 PGRAFT_CHAOS_SECONDS=1800
+```
+
 ## Patroni Tests
 
 `test/patroni/run.sh` installs a pinned Patroni release in a virtual

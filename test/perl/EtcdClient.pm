@@ -53,9 +53,10 @@ sub prefix_end
 
 =over
 
-=item EtcdClient->new(port => $port [, user => $user, password => $password])
+=item EtcdClient->new(port => $port [, user => $user, password => $password] [, timeout => $seconds])
 
-With a user, every request carries the name and the password.
+With a user, every request carries the name and the password.  The timeout is
+for a server that sends nothing; the default is 30 seconds.
 
 =item $client->call($path [, \%message])
 
@@ -85,7 +86,9 @@ sub new
 	my ($class, %options) = @_;
 	my $self = bless {%options}, $class;
 
-	$self->{http} = HTTP::Tiny->new(timeout => 30, no_proxy => '127.0.0.1');
+	$self->{http} = HTTP::Tiny->new(
+		timeout => $options{timeout} || 30,
+		no_proxy => '127.0.0.1');
 	$self->{headers} = { 'Content-Type' => 'application/json' };
 	$self->{headers}{Authorization} =
 	  'Basic ' . b64("$self->{user}:$self->{password}")
