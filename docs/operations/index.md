@@ -26,6 +26,13 @@ Production-tested recommendations for configuration, deployment, and maintenance
 
 [Best Practices](best-practices.md){ .md-button }
 
+### Benchmarks
+
+How to measure throughput, latency, failover and catch-up, and to compare them
+with etcd.
+
+[Benchmarks](benchmarks.md){ .md-button }
+
 ### Behaviour and Limits
 
 What operators must plan for: mandatory preloading, how node IDs are

@@ -111,8 +111,9 @@ The initial members come from `pgraft.initial_cluster` on every node. When you l
 - **Tick Interval**: 100ms (default, configurable)
 - **Election Timeout**: 1000ms (default, configurable)
 - **Heartbeat**: 100ms (default, configurable)
-- **Memory**: ~50MB per node
-- **CPU**: <1% idle, <5% during elections
+
+Throughput and latency depend on your hardware; [Benchmarks](operations/benchmarks.md)
+describes how to measure them.
 
 ## Next Steps
 

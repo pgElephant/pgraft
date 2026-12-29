@@ -47,6 +47,15 @@ This section lists what differs from 2.1.
   raft state, and members that started from different files exchange no
   raft messages. Leases are restored and get their full time to live
   again (#116).
+- A benchmark, `bench/run.py`. One command starts a three-node cluster on the
+  local host and measures the throughput and latency of writes, plain reads and
+  consistent reads over SQL and over the client port, for several numbers of
+  clients and sizes of values, the time a failover takes, and the time a node
+  needs to catch up from a snapshot. It puts the same load on etcd if there is
+  one, and writes a table and a JSON file with the hardware and the settings.
+  The new page "Benchmarks" describes the method; it has no results yet.
+  Performance figures that were never measured are gone from the documentation
+  (#113).
 - The JSON API of etcd v3 on the client port, for Patroni and other
   programs that use etcd's gRPC gateway: ranges, puts, deletes and
   transactions, leases, watches, the member list, the status and

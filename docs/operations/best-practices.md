@@ -110,7 +110,7 @@ pgraft.snapshot_count = 100000
 
 **Trade-offs:**
 - **Frequent snapshots**: Faster crash recovery, more I/O
-- **Infrequent snapshots**: Better performance, slower recovery
+- **Infrequent snapshots**: Less I/O, slower recovery
 
 ## Operations
 
@@ -452,6 +452,8 @@ privilege on every function and view.
 See also [Operational Behaviour and Limits](limits.md).
 
 ## Performance
+
+[Benchmarks](benchmarks.md) describes how to measure pgraft on your hardware.
 
 ### Hardware Recommendations
 

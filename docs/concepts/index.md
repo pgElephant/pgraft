@@ -125,22 +125,22 @@ All committed data survives node crashes and restarts. HardState, log entries, a
 
 ### Latency
 
-- **Leader election**: ~1 second (configurable)
-- **Write latency**: ~1 RTT to majority + disk fsync
-- **Read latency**: Local (no consensus required)
+- **Leader election**: called by a follower between one and two election timeouts after it last heard from the leader
+- **Write latency**: a write waits until a majority of the members has it on disk
+- **Read latency**: a plain read is answered from the node's own memory; a consistent read waits for the leader to confirm that it still leads
 
 ### Throughput
 
-- **Bottleneck**: Leader's disk write speed
-- **Optimization**: Batch multiple entries per disk write
-- **Typical**: Thousands of writes per second
+All writes go through the leader. How many it takes per second depends on the
+disks, the network, the number of clients and the size of the values.
+[Benchmarks](../operations/benchmarks.md) describes how to measure it on your
+hardware.
 
 ### Resource Usage
 
-- **CPU**: <1% idle, <5% during elections
-- **Memory**: ~50MB per node
-- **Disk I/O**: Proportional to write rate
-- **Network**: Heartbeats every 100ms + replication traffic
+- **Memory**: the key/value store and its history are kept in memory; see [Behaviour and Limits](../operations/limits.md#keyvalue-store)
+- **Disk I/O**: grows with the write rate
+- **Network**: heartbeats every `pgraft.heartbeat_interval`, and the writes, to every member
 
 ## Common Patterns
 
@@ -164,7 +164,9 @@ When leader fails:
 4. New leader begins sending heartbeats
 5. Cluster resumes normal operation
 
-**Total downtime**: ~1-2 seconds (configurable)
+No write is accepted from the failure until step 4. That takes at least the
+election timeout, which is configurable, and longer if the first election has no
+winner.
 
 ## Learn More
 

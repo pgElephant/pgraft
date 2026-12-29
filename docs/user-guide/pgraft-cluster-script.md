@@ -333,7 +333,7 @@ The script expects a Dockerfile in the repository root that:
    ./pgraft_cluster.py --docker --status
    ```
 
-2. **Wait for leader election** before running queries (5-10 seconds)
+2. **Wait for leader election** before running queries
 
 3. **Use primary for writes**, replicas for reads
 

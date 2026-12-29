@@ -40,3 +40,6 @@ test/regression.diffs
 test/regression.out
 test/tmp_check/
 test/older/
+
+# Benchmark results and data
+bench/out/

@@ -237,14 +237,16 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 ## Performance Characteristics
 
 ### 1. Latency
-- Leader election: ~1-5 seconds (configurable)
-- Log replication: Network RTT + disk I/O
-- Heartbeat interval: 1 second (configurable)
+- Leader election: a follower calls one between one and two election timeouts
+  (`pgraft.election_timeout`) after it last heard from the leader
+- Log replication: a write waits until a majority has it on disk, so for the
+  network and the disks
+- [Benchmarks](../operations/benchmarks.md) describes how to measure both
 
 ### 2. Throughput
 - Single leader handles all writes
 - Followers can serve read-only queries
-- Log replication limited by network bandwidth
+- Every member gets every write, so more members do not make writes faster
 
 ### 3. Scalability
 - Optimal with 3-5 nodes

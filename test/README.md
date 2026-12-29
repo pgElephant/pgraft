@@ -410,6 +410,19 @@ leaves the logs in `WORKDIR`.
   belongs to one of them.
 - What concerns Patroni: a scenario in `test/patroni/scenarios.py`.
 
+## Benchmark
+
+`bench/run.py` is not a test: it measures performance, and passes no judgement
+on the numbers. `docs/operations/benchmarks.md` describes it. To check that the
+script itself works, run it for a few seconds per part, and the unit tests of
+its load generator, which cover the percentiles and the reading of pgbench's
+log:
+
+```bash
+PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config bench/run.py --smoke
+go test ./bench/loadgen/*.go
+```
+
 ## Docker helper tests
 
 This suite exercises the `--status` entry point with stand-ins for Docker

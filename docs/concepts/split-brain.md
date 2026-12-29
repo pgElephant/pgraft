@@ -233,7 +233,7 @@ psql -c "SELECT pgraft.kv_put('partition-test', 'minority');"  # Fails: not the 
 # 5-node cluster, Node 1 is leader
 # Isolate Node 1 and 2
 
-# Majority partition (3, 4, 5) will elect new leader after ~1 second
+# Majority partition (3, 4, 5) will elect a new leader after the election timeout
 # Minority partition (1, 2) cannot elect leader
 # When network heals, Node 1 sees higher term and steps down
 ```

@@ -33,7 +33,7 @@ PostgreSQL by a background worker — no external agents or dependencies.
 | **Consensus** | Automatic leader election | Quorum-based, deterministic, fully automated |
 | **Durability** | Replicated log | Raft state is fsynced before it is acknowledged |
 | **Safety** | Split-brain prevention | One leader per term, by Raft's quorum rules; an isolated leader steps down |
-| **Availability** | Automatic failover | A new leader within about one to three election timeouts |
+| **Availability** | Automatic failover | The followers elect a new leader when theirs falls silent |
 | **Integration** | Native PostgreSQL | Background-worker architecture, managed via SQL |
 | **Storage** | etcd-compatible KV store | Raft-replicated key/value storage included |
 | **Patroni** | Consensus store for Patroni | Works with unmodified Patroni, in place of etcd |
@@ -390,12 +390,17 @@ See the [cluster script guide](https://pgelephant.github.io/pgraft/user-guide/pg
 
 ## Performance characteristics
 
-| Metric | Typical value | Notes |
+| Setting | Default | Notes |
 |---|---|---|
 | Tick interval | 100 ms | Raft tick, `pgraft.tick_interval`; the timing settings are multiples of it |
 | Election timeout | 1000 ms | Configurable (500 – 3000 ms recommended) |
 | Heartbeat interval | 100 ms | Configurable (100 – 500 ms recommended) |
-| Failover time | 1 – 3 s | Election timeout plus detection |
+
+A follower calls an election between one and two election timeouts after it last
+heard from the leader. Throughput, latency and the time of a failover depend on
+the disks and the network: `bench/run.py` measures them, and etcd under the same
+load. See [Benchmarks](docs/operations/benchmarks.md). No results are published
+yet.
 
 ---
 

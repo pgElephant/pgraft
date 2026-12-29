@@ -171,6 +171,7 @@ nav:
     - Troubleshooting: operations/troubleshooting.md
     - Best Practices: operations/best-practices.md
     - Behaviour and Limits: operations/limits.md
+    - Benchmarks: operations/benchmarks.md
   - Development:
     - development/index.md
     - Building from Source: development/building.md

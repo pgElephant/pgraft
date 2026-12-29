@@ -209,15 +209,17 @@ SELECT pgraft.is_leader();
 
 ### Election Timeline
 
-Typical election after leader failure:
+After the leader fails:
 
-```
-T+0s:   Leader fails
-T+1s:   Followers notice missing heartbeats
-T+1.5s: Election timeout triggers
-T+2s:   New leader elected
-T+2.5s: New leader sends first heartbeat
-```
+1. The followers get no more heartbeats.
+2. Each follower waits for a random time between one and two election timeouts
+   (`pgraft.election_timeout`) since the last one. The first whose time is up
+   asks the others for their votes.
+3. With the votes of a majority it is the new leader, and tells the others.
+   If no candidate gets a majority, step 2 starts again.
+
+[Benchmarks](../operations/benchmarks.md) describes how to measure the time this
+takes on your hardware.
 
 ### Troubleshooting Elections
 

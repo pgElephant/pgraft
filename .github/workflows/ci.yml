@@ -88,6 +88,10 @@ jobs:
       - name: go test
         run: go test -race -count=1 ./*.go
 
+      - name: Load generator of the benchmark
+        working-directory: bench/loadgen
+        run: go vet ./*.go && go test -race -count=1 ./*.go
+
   test:
     name: PostgreSQL ${{ matrix.postgresql }}
     runs-on: ubuntu-24.04

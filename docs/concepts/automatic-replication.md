@@ -454,7 +454,6 @@ done
 # 3. Hope nothing breaks
 # 4. Debug if it does
 
-Time: 30+ minutes
 Risk: HIGH (cluster downtime, split-brain possible)
 ```
 
@@ -468,7 +467,6 @@ SELECT pgraft.add_node(pgraft.member_id('node6'), '192.168.1.16', 7006);
 
 -- Done!
 
-Time: 5 seconds
 Risk: ZERO (no downtime, split-brain impossible)
 ```
 
@@ -535,7 +533,7 @@ A: If the entry was committed (majority persisted it), the new leader will have 
 A: Yes, but add them one at a time. Each becomes a separate Raft log entry.
 
 **Q: How long does it take for the node to appear on all nodes?**  
-A: ~5ms (time for majority acknowledgment). Essentially instant.
+A: The change is committed once a majority has it on disk, and each node applies it when it learns of that. A node that is down applies it after it is back.
 
 **Q: Do I need to configure anything on the follower nodes?**  
 A: NO! Raft handles everything automatically.
