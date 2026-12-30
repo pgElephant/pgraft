@@ -144,9 +144,9 @@ func TestAuthRanges(t *testing.T) {
 // Users of the store and clients of the files.
 func TestAuthStoreAndFiles(t *testing.T) {
 	a := &clientAuth{certificates: true, store: newAuthStore(), clusterKey: []byte("k"),
-		access: map[string]clientAccess{"host": {readOnly: true}, "both": {}, anyClient: {readOnly: true, prefix: []byte("p/")}}}
+		access: map[string]clientAccess{"host": {readOnly: true}, "both": {}, "listed": {}, anyClient: {readOnly: true, prefix: []byte("p/")}}}
 	var err error
-	if a.users, err = loadPasswordFile(writePasswords(t, "filed:f\nboth:f\n"), a.clusterKey); err != nil {
+	if a.users, err = loadPasswordFile(writePasswords(t, "filed:f\nboth:f\nlisted:f\n"), a.clusterKey); err != nil {
 		t.Fatal(err)
 	}
 	roles := []testRole{{"app", []authPermission{perm(permReadWrite, "app/", "app0")}}}
@@ -170,6 +170,10 @@ func TestAuthStoreAndFiles(t *testing.T) {
 		{"certificate of the store", clientCredentials{certificate: "certified", hasCertificate: true}, want{true, true}},
 		{"certificate with a line", clientCredentials{certificate: "host", hasCertificate: true}, want{true, true}},
 		{"certificate without one", clientCredentials{certificate: "x", hasCertificate: true}, want{true, false}},
+		{"certificate for a name of the password file", clientCredentials{certificate: "filed", hasCertificate: true}, want{true, false}},
+		{"the same, with the password", clientCredentials{certificate: "filed", hasCertificate: true,
+			name: "filed", password: "f", hasPassword: true}, want{true, true}},
+		{"certificate for a name in both files", clientCredentials{certificate: "listed", hasCertificate: true}, want{true, true}},
 		{"certificate named *", clientCredentials{certificate: anyClient, hasCertificate: true}, want{true, false}},
 		{"nothing", clientCredentials{}, want{false, false}},
 	} {
@@ -183,6 +187,26 @@ func TestAuthStoreAndFiles(t *testing.T) {
 			if (err == nil) != ok || (err != nil && err != errBadToken) {
 				t.Errorf("%s, enabled %v: %v", c.what, enabled, err)
 			}
+		}
+	}
+
+	// Requests that go on while the users are enabled, such as watches.
+	for _, c := range []struct {
+		cred clientCredentials
+		want error
+	}{
+		{clientCredentials{certificate: "filed", hasCertificate: true}, errBadToken},
+		{clientCredentials{certificate: "host", hasCertificate: true}, nil},
+		{clientCredentials{name: "filed", password: "f", hasPassword: true}, nil},
+	} {
+		a.store.load(authData(7, false, roles, users))
+		login, err := a.authenticate(ctx, c.cred, now)
+		if err != nil || checkLogin(withLogin(ctx, login), a.accessOf(login.user)) != nil {
+			t.Fatalf("%+v before the users are enabled: %v", login, err)
+		}
+		a.store.load(authData(8, true, roles, users))
+		if err := checkLogin(withLogin(ctx, login), a.accessOf(login.user)); err != c.want {
+			t.Errorf("%+v after the users are enabled: %v", login, err)
 		}
 	}
 

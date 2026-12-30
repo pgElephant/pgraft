@@ -425,6 +425,10 @@ This section lists what differs from 2.1.
   above that, so raft did not start any more. Such a log can be read now, and
   a record that could not be read back is refused before it replaces the log
   (#124).
+- Once the users in the store are enabled, a client certificate with a common
+  name that only the password file has no longer lets a client in without the
+  password. As documented, the name has to be a user in the store or have a
+  line of its own in the access file.
 - A put or a delete with `prev_kv` on the client port needs the permission to
   read the keys, as in etcd, also in a transaction. A user of the store whose
   role allowed only writing could get the values it replaced or deleted.

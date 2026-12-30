@@ -40,6 +40,8 @@ type clientAccess struct {
 	user     string
 	stamp    int64 // see clientLogin
 	revision int64 // of the users and roles this comes from
+
+	certificate bool // a certificate is enough to be this client
 }
 
 // accessOf returns what a client may do now.
@@ -50,7 +52,25 @@ func (a *clientAuth) accessOf(user string) clientAccess {
 func (a *clientAuth) accessIn(st *authState, user string) clientAccess {
 	access := a.limitIn(st, user)
 	access.user, access.revision = user, st.revision
+	access.certificate = a.admitsCertificate(st, user)
 	return access
+}
+
+// admitsCertificate says whether a client is let in for a certificate with its
+// name.  Once the users of the store are enabled the name has to be one of
+// them, or have a line of its own in the access file.  A line in the password
+// file is for those who know the password.
+func (a *clientAuth) admitsCertificate(st *authState, name string) bool {
+	if !a.certificates {
+		return false
+	}
+	return !st.enabled || st.users[name] != nil || a.hasLine(name)
+}
+
+// hasLine says whether the access file has a line for the client itself.
+func (a *clientAuth) hasLine(user string) bool {
+	_, ok := a.access[user]
+	return ok && user != anyClient
 }
 
 func (a *clientAuth) limitIn(st *authState, user string) clientAccess {
@@ -75,8 +95,7 @@ func (a *clientAuth) inFiles(user string) bool {
 	if _, ok := a.users[user]; ok {
 		return true
 	}
-	_, ok := a.access[user]
-	return ok && a.certificates && user != anyClient
+	return a.certificates && a.hasLine(user)
 }
 
 // admin says whether the client may manage users and roles.

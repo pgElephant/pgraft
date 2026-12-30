@@ -370,8 +370,9 @@ func (a *authStore) verify(ctx context.Context, st *authState, name, password st
 
 // clientLogin is a client that has authenticated.
 type clientLogin struct {
-	user  string
-	stamp int64 // of a user of the store, else 0
+	user        string
+	stamp       int64 // of a user of the store, else 0
+	certificate bool  // it has shown a certificate, not a password or token
 }
 
 type loginKey struct{}
@@ -384,9 +385,11 @@ func withLogin(ctx context.Context, login clientLogin) context.Context {
 
 // checkLogin returns an error if the login a request was made with is not the
 // user's any more: the password has been changed, or the user deleted, perhaps
-// to be added again.
+// to be added again, or a certificate does not count since the users of the
+// store were enabled.
 func checkLogin(ctx context.Context, access clientAccess) error {
-	if login, ok := ctx.Value(loginKey{}).(clientLogin); ok && login.stamp != access.stamp {
+	login, ok := ctx.Value(loginKey{}).(clientLogin)
+	if ok && (login.stamp != access.stamp || login.certificate && !access.certificate) {
 		return errBadToken
 	}
 	return nil

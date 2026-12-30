@@ -424,11 +424,10 @@ func (a *clientAuth) authenticate(ctx context.Context, c clientCredentials, now 
 	login := func(name string) clientLogin {
 		return clientLogin{user: name, stamp: a.accessIn(st, name).stamp}
 	}
-	// With users in the store, a certificate for a name that neither they
-	// nor the files have counts for nothing.
-	if a.certificates && c.hasCertificate &&
-		(!st.enabled || st.users[c.certificate] != nil || a.inFiles(c.certificate)) {
-		return login(c.certificate), nil
+	if c.hasCertificate && a.admitsCertificate(st, c.certificate) {
+		l := login(c.certificate)
+		l.certificate = true
+		return l, nil
 	}
 	if c.hasPassword && (a.users != nil || st.enabled) {
 		err := a.checkPassword(ctx, st, c.name, c.password)

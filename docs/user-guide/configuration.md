@@ -584,7 +584,8 @@ users are enabled:
   member, within the limits of the access file.
 - A client with a certificate is accepted if the common name is a user in the
   store, or has a line of its own in the access file. The line for `*` lets
-  nobody in. A client with any other certificate needs a password or a token.
+  nobody in, and neither does a line in the password file: a client with any
+  other certificate needs a password or a token.
 - Everyone else is refused.
 
 To move to users in the store, add those the clients use, enable them, and
