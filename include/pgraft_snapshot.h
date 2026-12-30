@@ -49,8 +49,8 @@ typedef struct pgraft_snapshot_header
 } pgraft_snapshot_header;
 
 /*
- * Largest image a snapshot may have: the raft log, in which it is the first
- * record of a member that starts from it, limits a record to 1 GB.
+ * Largest image a snapshot file may have.  It is less than the store can grow
+ * to, and less than a record of the raft log can hold.
  */
 #define PGRAFT_SNAPSHOT_IMAGE_MAX	((size_t) 1024 * 1024 * 1024 - 64 * 1024)
 

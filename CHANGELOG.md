@@ -410,6 +410,11 @@ This section lists what differs from 2.1.
 
 ### Fixed
 
+- A node can restart when its key/value store, with its history, exceeds
+  1 GiB. The raft log took a snapshot of any size but refused to read one
+  above that, so raft did not start any more. Such a log can be read now, and
+  a record that could not be read back is refused before it replaces the log
+  (#124).
 - A write over SQL no longer waits for the next round of the background
   worker, which began ten times a second and took one command each time.
   A queued command wakes the worker, which carries out all that are waiting,

@@ -579,9 +579,26 @@ const (
 	walEntry     byte = 2
 	walSnapshot  byte = 3
 
-	walHeaderSize    = 8
-	walMaxRecordSize = 1 << 30
+	walHeaderSize = 8
 )
+
+// walMaxRecordSize is the longest record, type byte included.  It has to
+// admit a snapshot of the whole store, which the store keeps below 2 GiB by
+// a margin (PGRAFT_KV_IMAGE_BYTES_MAX in pgraft_kv.c) that is far larger than
+// what the record adds to it.  A longer record is neither written nor read:
+// the limit is checked before anything reaches the disk, because a log that
+// cannot be read back is as good as lost.  Tests lower it.
+var walMaxRecordSize = maxRaftMessageBytes
+
+// checkWALRecordSize refuses a record with length bytes after its header if
+// readWAL would not take it back.
+func checkWALRecordSize(length int) error {
+	if length > walMaxRecordSize {
+		return fmt.Errorf("a record of %d bytes is longer than the raft log can hold (%d)",
+			length, walMaxRecordSize)
+	}
+	return nil
+}
 
 var walCRCTable = crc32.MakeTable(crc32.Castagnoli)
 
@@ -613,7 +630,11 @@ func walEntryRecords(buf []byte, entries []raftpb.Entry) ([]byte, error) {
 	const payloadOffset = walHeaderSize + 1
 	size := 0
 	for i := range entries {
-		size += payloadOffset + entries[i].Size()
+		n := entries[i].Size()
+		if err := checkWALRecordSize(1 + n); err != nil {
+			return nil, fmt.Errorf("entry %d: %w", entries[i].Index, err)
+		}
+		size += payloadOffset + n
 	}
 	buf = slices.Grow(buf, size)
 	for i := range entries {
@@ -632,6 +653,9 @@ func walEntryRecords(buf []byte, entries []raftpb.Entry) ([]byte, error) {
 }
 
 func walSnapshotRecord(buf []byte, baseIndex, baseTerm uint64, snap raftpb.Snapshot) ([]byte, error) {
+	if err := checkWALSnapshotSize(snap); err != nil {
+		return nil, err
+	}
 	data, err := snap.Marshal()
 	if err != nil {
 		return nil, err
@@ -640,6 +664,14 @@ func walSnapshotRecord(buf []byte, baseIndex, baseTerm uint64, snap raftpb.Snaps
 	binary.BigEndian.PutUint64(payload[0:8], baseIndex)
 	binary.BigEndian.PutUint64(payload[8:16], baseTerm)
 	return appendWALRecord(buf, walSnapshot, append(payload, data...)), nil
+}
+
+// checkWALSnapshotSize refuses a snapshot whose record would be too long.
+func checkWALSnapshotSize(snap raftpb.Snapshot) error {
+	if err := checkWALRecordSize(1 + 16 + snap.Size()); err != nil {
+		return fmt.Errorf("snapshot at index %d: %w", snap.Metadata.Index, err)
+	}
+	return nil
 }
 
 // walRecord is one record read back from the log.
@@ -1021,6 +1053,13 @@ func (ps *PersistentStorage) ApplySnapshot(snapshot raftpb.Snapshot) error {
 func (ps *PersistentStorage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (raftpb.Snapshot, error) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+
+	// Before the snapshot is in memory, from where every later checkpoint
+	// would take it.
+	if err := checkWALSnapshotSize(raftpb.Snapshot{Data: data, Metadata: raftpb.SnapshotMetadata{
+		Index: i, Term: math.MaxUint64, ConfState: *cs}}); err != nil {
+		return raftpb.Snapshot{}, err
+	}
 
 	snap, err := ps.MemoryStorage.CreateSnapshot(i, cs, data)
 	if err != nil {

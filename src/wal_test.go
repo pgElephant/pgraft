@@ -9,9 +9,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -67,6 +69,71 @@ func TestWALRoundTrip(t *testing.T) {
 	got, _, _ := ps.InitialState()
 	if got.Term != 3 || got.Vote != 2 || got.Commit != 5 {
 		t.Fatalf("HardState %+v", got)
+	}
+}
+
+// The longest snapshot record that is written can be read back, and a longer
+// one never replaces or extends the log.
+func TestWALRecordLimit(t *testing.T) {
+	// PGRAFT_KV_IMAGE_BYTES_MAX, and room for the rest of the record.
+	if largest := math.MaxInt32 - 32<<20 + 1<<20; walMaxRecordSize < largest {
+		t.Errorf("a record has at most %d bytes, but a snapshot can need %d", walMaxRecordSize, largest)
+	}
+
+	saved := walMaxRecordSize
+	defer func() { walMaxRecordSize = saved }()
+
+	dir := t.TempDir()
+	cs := raftpb.ConfState{Voters: []uint64{1, 2, 3}}
+	hs := raftpb.HardState{Term: 2, Vote: 1, Commit: 20}
+	image := bytes.Repeat([]byte("x"), 5000)
+	ps := mustOpen(t, dir)
+	if err := ps.SaveReady(raftpb.Snapshot{}, testEntries(1, 20, 2), hs); err != nil {
+		t.Fatal(err)
+	}
+
+	// The limit is just that of the record for this image.
+	walMaxRecordSize = 1 + 16 + (&raftpb.Snapshot{Data: image, Metadata: raftpb.SnapshotMetadata{
+		Index: 15, Term: 1<<64 - 1, ConfState: cs}}).Size()
+	if _, err := ps.CreateSnapshot(15, &cs, image); err != nil {
+		t.Fatalf("a snapshot of the largest size: %v", err)
+	}
+	if err := ps.Compact(10); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+	ps = mustOpen(t, dir)
+	checkLog(t, ps, 11, 20)
+
+	before, err := os.ReadFile(ps.walPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	larger := append(slices.Clone(image), make([]byte, 100)...)
+	if _, err := ps.CreateSnapshot(18, &cs, larger); err == nil {
+		t.Error("a snapshot that is too large was taken")
+	}
+	if err := ps.ApplySnapshot(raftpb.Snapshot{Data: larger, Metadata: raftpb.SnapshotMetadata{
+		Index: 30, Term: 2, ConfState: cs}}); err == nil {
+		t.Error("a snapshot that is too large was stored")
+	}
+	if err := ps.Append([]raftpb.Entry{{Index: 21, Term: 2, Data: larger}}); err == nil {
+		t.Error("an entry that is too large was stored")
+	}
+	if after, err := os.ReadFile(ps.walPath()); err != nil || !bytes.Equal(before, after) {
+		t.Errorf("the log has changed (%v)", err)
+	}
+
+	// The refusal leaves the storage usable.
+	if err := ps.Append(testEntries(21, 21, 2)); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+	ps = mustOpen(t, dir)
+	defer ps.Close()
+	checkLog(t, ps, 11, 21)
+	if snap, _ := ps.Snapshot(); snap.Metadata.Index != 15 || !bytes.Equal(snap.Data, image) {
+		t.Errorf("snapshot at %d with %d bytes", snap.Metadata.Index, len(snap.Data))
 	}
 }
 

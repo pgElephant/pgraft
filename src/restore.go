@@ -189,8 +189,8 @@ func seedSnapshot(st *PersistentStorage, conf raftpb.ConfState, index uint64, im
 	const term = 1
 	snap := raftpb.Snapshot{Data: image, Metadata: raftpb.SnapshotMetadata{
 		Index: index, Term: term, ConfState: conf}}
-	if snap.Size() > walMaxRecordSize-64 {
-		return fmt.Errorf("the store in it, %d bytes, is too large for a raft snapshot", len(image))
+	if err := checkWALSnapshotSize(snap); err != nil {
+		return fmt.Errorf("the store in it, %d bytes, is too large: %w", len(image), err)
 	}
 	if err := st.MemoryStorage.ApplySnapshot(snap); err != nil {
 		return err
