@@ -44,6 +44,8 @@ membership and waits the new timeout before it starts an election),
 consistent reads (how readers share a round, requests that get no
 answer, and read indexes on every member, a learner and an isolated
 leader included, of a raft cluster inside the test process),
+that a proposal passed on to a node that knows no leader does not keep it
+from hearing of one (`receiver_test.go`),
 and TLS for the peer transport: mutual certificate authentication, refusal of a peer
 without a trusted certificate, and the errors when only one side uses
 TLS. The TLS tests connect over the loopback interface.

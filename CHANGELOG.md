@@ -410,6 +410,10 @@ This section lists what differs from 2.1.
 
 ### Fixed
 
+- A proposal that another member passes on can no longer stop a node from
+  taking part in raft. If it arrived while the node knew no leader, the node
+  read no further message of the others, heartbeats and votes included, until
+  it was restarted (#129).
 - A node can restart when its key/value store, with its history, exceeds
   1 GiB. The raft log took a snapshot of any size but refused to read one
   above that, so raft did not start any more. Such a log can be read now, and
