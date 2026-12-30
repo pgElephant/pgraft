@@ -298,6 +298,11 @@ carry, the history is compacted further.
 
 A replaced or deleted value stays in the history until it is compacted.
 
+The store and the history are in dynamic shared memory, `/dev/shm` on Linux,
+of which a container has only 64 MB by default. See
+[Dynamic Shared Memory](../operations/limits.md#dynamic-shared-memory) for
+how much a node needs.
+
 ## Library Location
 
 | Parameter | Type | Default | Context |

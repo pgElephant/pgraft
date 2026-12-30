@@ -127,6 +127,15 @@ pgraft_set_worker_latch(Latch *latch)
 	SpinLockRelease(&state->mutex);
 }
 
+/* The spare payload of the command that was dequeued last, if it had one */
+static char spare_payload_copy[PGRAFT_SPARE_PAYLOAD_SIZE];
+
+const char *
+pgraft_spare_payload(void)
+{
+	return spare_payload_copy;
+}
+
 /*
  * Remove command from queue (called by worker)
  * Returns true if command was dequeued, false if queue is empty
@@ -151,6 +160,12 @@ pgraft_dequeue_command(pgraft_command_t *cmd)
 
 	/* Copy command from head of circular buffer */
 	*cmd = state->commands[state->command_head];
+	if (cmd->kv_spare > 0)
+	{
+		memcpy(spare_payload_copy, state->spare_payloads[cmd->kv_spare - 1],
+			   cmd->kv_payload_len);
+		state->spare_used[cmd->kv_spare - 1] = false;
+	}
 
 	/* Update circular buffer pointers */
 	state->command_head = (state->command_head + 1) % MAX_COMMANDS;
@@ -184,14 +199,20 @@ pgraft_queue_is_empty(void)
 
 /*
  * Add KV command to queue (called by SQL KV functions)
+ *
+ * The raft entry is at payload, or, if spare_payload is not NULL, there of at
+ * most PGRAFT_SPARE_PAYLOAD_SIZE bytes, and is copied.
  */
 bool
-pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload, size_t payload_len, const char *client_id)
+pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
+						const char *spare_payload, size_t payload_len,
+						const char *client_id)
 {
 	pgraft_worker_state_t *state;
 	pgraft_command_t *cmd;
 	Latch	   *worker_latch;
 	int			command_count;
+	int			spare = 0;
 
 	state = pgraft_worker_get_state();
 	if (state == NULL) {
@@ -200,8 +221,14 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
 
 	SpinLockAcquire(&state->mutex);
 
+	if (spare_payload != NULL)
+	{
+		while (spare < PGRAFT_SPARE_PAYLOADS && state->spare_used[spare])
+			spare++;
+	}
+
 	/* Check if queue is full */
-	if (state->command_count >= MAX_COMMANDS) {
+	if (state->command_count >= MAX_COMMANDS || spare == PGRAFT_SPARE_PAYLOADS) {
 		SpinLockRelease(&state->mutex);
 		elog(WARNING, "pgraft: command queue is full, cannot queue KV command");
 		return false;
@@ -228,6 +255,12 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
 
 	cmd->kv_payload = payload;
 	cmd->kv_payload_len = payload_len;
+	if (spare_payload != NULL)
+	{
+		memcpy(state->spare_payloads[spare], spare_payload, payload_len);
+		state->spare_used[spare] = true;
+		cmd->kv_spare = spare + 1;
+	}
 
 	if (client_id) {
 		strncpy(cmd->kv_client_id, client_id, sizeof(cmd->kv_client_id) - 1);

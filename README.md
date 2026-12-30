@@ -386,6 +386,10 @@ cd scripts
 
 See the [cluster script guide](https://pgelephant.github.io/pgraft/user-guide/pgraft-cluster-script/).
 
+If you start containers yourself, give them more than the 64 MB of `/dev/shm`
+that Docker allows by default, for example with `--shm-size=512m`; see
+[Dynamic Shared Memory](https://pgelephant.github.io/pgraft/operations/limits/#dynamic-shared-memory).
+
 ---
 
 ## Performance characteristics

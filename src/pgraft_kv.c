@@ -24,6 +24,7 @@
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "utils/elog.h"
+#include "utils/resowner.h"
 #include "utils/timestamp.h"
 #include "port/pg_crc32c.h"
 #include "mb/pg_wchar.h"
@@ -215,6 +216,8 @@ typedef struct pgraft_kv_file_event
 
 static int	pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path);
 static void pgraft_kv_history_init(pgraft_kv_history_t *history, int64_t compact_revision);
+static void pgraft_kv_shed_history_locked(pgraft_kv_store_t *store);
+static void pgraft_kv_fill_reserve_locked(pgraft_kv_store_t *store);
 
 /* Path of the persisted store; computed once per process. */
 static const char *
@@ -354,6 +357,7 @@ pgraft_kv_attach(void)
 			{
 				store->loaded = true;
 				pg_atomic_write_u64(&store->revision_atomic, (uint64) store->revision);
+				pgraft_kv_fill_reserve_locked(store);
 			}
 		}
 		LWLockRelease(store->lock);
@@ -362,7 +366,8 @@ pgraft_kv_attach(void)
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
 					 errmsg("pgraft: out of shared memory reading the key/value store from \"%s\"",
-							pgraft_kv_persist_path())));
+							pgraft_kv_persist_path()),
+					 errhint("Give the server more dynamic shared memory (/dev/shm on Linux).")));
 	}
 
 	return kv_area;
@@ -436,6 +441,161 @@ pgraft_kv_search(pgraft_kv_store_t *store, const char *key, size_t key_len,
 }
 
 /*
+ * Allocate from the store's memory area.  Returns InvalidDsaPointer if shared
+ * memory runs out.
+ *
+ * DSA_ALLOC_NO_OOM alone does not do that: when /dev/shm is full,
+ * dsm_create() raises an ERROR while dsa.c holds its locks.  They cannot be
+ * named from here, so all locks are released, and those of the store, the
+ * only others that can be held, are taken again.  The store may be read in
+ * between, so callers allocate only while it is consistent.  Any other error
+ * is passed on.
+ *
+ * The mapping of the area belongs to no resource owner.  Before PostgreSQL 17
+ * dsm_create() would leave a segment it could not create with the current
+ * one, which then complains; later versions leave the current one changed.
+ */
+static dsa_pointer
+pgraft_kv_alloc(size_t size)
+{
+	pgraft_kv_store_t *store = g_kv_store;
+	LWLock	   *locks[] = {store->persist_lock, store->lock, store->result_lock};
+	bool		held[lengthof(locks)];
+	bool		exclusive[lengthof(locks)];
+	MemoryContext context = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	uint32		holdoff = InterruptHoldoffCount;
+	uint32		cancel_holdoff = QueryCancelHoldoffCount;
+	volatile dsa_pointer dp = InvalidDsaPointer;
+	int			i;
+
+	for (i = 0; i < lengthof(locks); i++)
+	{
+		held[i] = LWLockHeldByMe(locks[i]);
+		exclusive[i] = LWLockHeldByMeInMode(locks[i], LW_EXCLUSIVE);
+	}
+
+	CurrentResourceOwner = NULL;
+	PG_TRY();
+	{
+		dp = dsa_allocate_extended(kv_area, size, DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	}
+	PG_CATCH();
+	{
+		CurrentResourceOwner = owner;
+		if (ERRCODE_TO_CATEGORY(geterrcode()) != ERRCODE_INSUFFICIENT_RESOURCES)
+			PG_RE_THROW();
+
+		MemoryContextSwitchTo(context);
+		FlushErrorState();
+		LWLockReleaseAll();
+		for (i = 0; i < lengthof(locks); i++)
+		{
+			if (held[i])
+				LWLockAcquire(locks[i], exclusive[i] ? LW_EXCLUSIVE : LW_SHARED);
+		}
+		/* The ERROR reset these; the locks taken again count in them. */
+		InterruptHoldoffCount = holdoff;
+		QueryCancelHoldoffCount = cancel_holdoff;
+	}
+	PG_END_TRY();
+	CurrentResourceOwner = owner;
+
+	return dp;
+}
+
+/* Free the reserve.  Caller holds the store lock exclusively. */
+static void
+pgraft_kv_release_reserve_locked(pgraft_kv_store_t *store)
+{
+	while (store->reserve_chunks > 0)
+		dsa_free(kv_area, store->reserve[--store->reserve_chunks]);
+}
+
+/*
+ * Fill the reserve up as far as shared memory allows, and note whether it is
+ * low (see PGRAFT_KV_RESERVE_CHUNKS).  An attempt that fails is not repeated
+ * for a moment, as it is not cheap.  Caller holds the store lock exclusively.
+ */
+static void
+pgraft_kv_fill_reserve_locked(pgraft_kv_store_t *store)
+{
+	bool		was_low = store->memory_low;
+
+	if (store->reserve_chunks == PGRAFT_KV_RESERVE_CHUNKS && !was_low)
+		return;
+	if (GetCurrentTimestamp() < store->reserve_retry_at)
+		return;
+
+	while (store->reserve_chunks < PGRAFT_KV_RESERVE_CHUNKS)
+	{
+		dsa_pointer dp = pgraft_kv_alloc(PGRAFT_KV_RESERVE_CHUNK_SIZE);
+
+		if (dp == InvalidDsaPointer)
+			break;
+		/* Another process may have been here while the lock was not held. */
+		if (store->reserve_chunks == PGRAFT_KV_RESERVE_CHUNKS)
+		{
+			dsa_free(kv_area, dp);
+			break;
+		}
+		store->reserve[store->reserve_chunks++] = dp;
+	}
+
+	store->memory_low = store->reserve_chunks < PGRAFT_KV_RESERVE_CHUNKS;
+	if (store->memory_low)
+		store->reserve_retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+															  PGRAFT_KV_RESERVE_RETRY_MS);
+	if (store->memory_low && !was_low)
+		ereport(WARNING,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("pgraft_kv: dynamic shared memory is running out"),
+				 errdetail("The history of changes is compacted to free some. Writes that need more than is left are refused."),
+				 errhint("Delete keys that are no longer needed, or give the server more shared memory (/dev/shm on Linux).")));
+	else if (was_low && !store->memory_low)
+		elog(LOG, "pgraft_kv: there is enough dynamic shared memory again");
+}
+
+/*
+ * Free something for a committed entry that finds no memory: the reserve,
+ * which is there for this, and then the history.  Returns false if there is
+ * neither.  Caller holds the store lock exclusively and is not in the middle
+ * of a change.
+ */
+static bool
+pgraft_kv_make_room_locked(pgraft_kv_store_t *store)
+{
+	if (store->reserve_chunks > 0)
+	{
+		pgraft_kv_release_reserve_locked(store);
+		return true;
+	}
+	if (store->history.num_events > 0)
+	{
+		pgraft_kv_shed_history_locked(store);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Allocate what a committed entry needs, before it changes the store.  While
+ * a new store is built next to the old one the lock is not held, and what the
+ * old one has is left alone.
+ */
+static dsa_pointer
+pgraft_kv_alloc_for_store(size_t size)
+{
+	dsa_pointer dp = pgraft_kv_alloc(size);
+
+	while (dp == InvalidDsaPointer &&
+		   LWLockHeldByMeInMode(g_kv_store->lock, LW_EXCLUSIVE) &&
+		   pgraft_kv_make_room_locked(g_kv_store))
+		dp = pgraft_kv_alloc(size);
+	return dp;
+}
+
+/*
  * Allocate an entry holding key and value, with its other fields zero.
  * Returns InvalidDsaPointer if shared memory runs out.
  */
@@ -446,9 +606,7 @@ pgraft_kv_new_entry(const char *key, size_t key_len,
 	dsa_pointer dp;
 	pgraft_kv_entry_t *entry;
 
-	dp = dsa_allocate_extended(kv_area,
-							   offsetof(pgraft_kv_entry_t, data) + key_len + 1 + value_len + 1,
-							   DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	dp = pgraft_kv_alloc_for_store(PGRAFT_KV_ENTRY_MEMORY(key_len, value_len));
 	if (dp == InvalidDsaPointer)
 		return dp;
 
@@ -464,17 +622,15 @@ pgraft_kv_new_entry(const char *key, size_t key_len,
 	return dp;
 }
 
-/* Allocate an index array for at least nentries.  Invalid if out of memory. */
-static dsa_pointer
-pgraft_kv_new_index(int64_t nentries, int64_t *capacity)
+/* The size of an index array for at least nentries. */
+static int64_t
+pgraft_kv_index_capacity(int64_t nentries)
 {
 	int64_t		cap = PGRAFT_KV_INDEX_MIN;
 
 	while (cap < nentries)
 		cap *= 2;
-	*capacity = cap;
-	return dsa_allocate_extended(kv_area, (size_t) cap * sizeof(dsa_pointer),
-								 DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	return cap;
 }
 
 /*
@@ -493,7 +649,9 @@ pgraft_kv_resize_index(pgraft_kv_store_t *store, int64_t nentries)
 				  nentries > store->index_capacity / 4))
 		return true;
 
-	newdp = pgraft_kv_new_index(grow ? nentries : nentries * 2, &newcap);
+	newcap = pgraft_kv_index_capacity(grow ? nentries : nentries * 2);
+	newdp = grow ? pgraft_kv_alloc_for_store((size_t) newcap * sizeof(dsa_pointer)) :
+		pgraft_kv_alloc((size_t) newcap * sizeof(dsa_pointer));
 	if (newdp == InvalidDsaPointer)
 		return !grow;
 
@@ -617,9 +775,8 @@ pgraft_kv_lease_resize(pgraft_kv_lease_table_t *table, int64_t num_leases)
 
 	while (capacity < (grow ? num_leases : num_leases * 2))
 		capacity *= 2;
-	newdp = dsa_allocate_extended(kv_area,
-								  (size_t) capacity * sizeof(pgraft_kv_lease_t),
-								  DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	newdp = grow ? pgraft_kv_alloc_for_store((size_t) capacity * sizeof(pgraft_kv_lease_t)) :
+		pgraft_kv_alloc((size_t) capacity * sizeof(pgraft_kv_lease_t));
 	if (newdp == InvalidDsaPointer)
 		return !grow;
 
@@ -663,7 +820,7 @@ static bool
 pgraft_kv_lease_set_prefix(pgraft_kv_lease_table_t *table, pgraft_kv_lease_t *lease,
 						   const char *prefix, size_t len)
 {
-	dsa_pointer dp = dsa_allocate_extended(kv_area, len, DSA_ALLOC_NO_OOM);
+	dsa_pointer dp = pgraft_kv_alloc_for_store(len);
 
 	if (dp == InvalidDsaPointer)
 		return false;
@@ -875,6 +1032,7 @@ pgraft_kv_shed_history_locked(pgraft_kv_store_t *store)
 					   store->history.num_events,
 					   store->history.compact_revision, store->revision)));
 	pgraft_kv_history_clear(&store->history);
+	store->reserve_retry_at = 0;
 	store->history.compact_revision = store->revision + 1;
 	pg_atomic_fetch_add_u64(&store->changes, 1);
 }
@@ -905,9 +1063,7 @@ pgraft_kv_reserve_events_locked(pgraft_kv_store_t *store, int64_t nevents)
 
 	while (capacity < needed)
 		capacity *= 2;
-	newdp = dsa_allocate_extended(kv_area,
-								  (size_t) capacity * sizeof(pgraft_kv_event_t),
-								  DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	newdp = pgraft_kv_alloc((size_t) capacity * sizeof(pgraft_kv_event_t));
 	if (newdp == InvalidDsaPointer)
 	{
 		if (grow && history->num_events > 0)
@@ -1479,9 +1635,6 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 		pgraft_kv_reserve_events_locked(store, 1);
 		pgraft_kv_remove_entries_locked(store, pos, 1);
 		pgraft_kv_set_revision_locked(store, store->revision + 1);
-
-		/* Shrinking is optional, so its failure does not matter. */
-		(void) pgraft_kv_resize_index(store, store->num_entries);
 	}
 
 	/*
@@ -1490,6 +1643,10 @@ pgraft_kv_delete(const char *key, int64_t log_index)
 	 */
 	if (found || log_index > 0)
 		pgraft_kv_advance_applied_locked(store, log_index);
+
+	/* Shrinking is optional, so its failure does not matter. */
+	if (found)
+		(void) pgraft_kv_resize_index(store, store->num_entries);
 
 	LWLockRelease(store->lock);
 
@@ -2164,7 +2321,8 @@ pgraft_kv_wait_events(const pgraft_kv_range_t *range, int64_t after_revision,
  * compacted, and then goes back to that number; when it exceeds
  * pgraft.history_max_bytes it goes down to nine tenths of it.  So not every
  * write causes a compaction, which is a raft entry of its own.  The store and
- * its history must also fit in a snapshot together.
+ * its history must also fit in a snapshot together.  While shared memory is
+ * low the history goes down to less than half its size each time.
  *
  * The latest revision is never compacted, whatever its size.
  */
@@ -2184,7 +2342,7 @@ pgraft_kv_compaction_target(void)
 	(void) pgraft_kv_attach();
 	history = &store->history;
 
-	LWLockAcquire(store->lock, LW_SHARED);
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 	target = history->compact_revision;
 	if (store->revision - target + 1 > keep + keep / 10)
 		target = store->revision - keep + 1;
@@ -2192,6 +2350,9 @@ pgraft_kv_compaction_target(void)
 	max_bytes = Min((int64_t) pgraft_guc_history_max_bytes,
 					Max(PGRAFT_KV_IMAGE_BYTES_MAX - pgraft_kv_size_locked(store), 0));
 	bytes = history->bytes;
+	if (store->memory_low || store->room_wanted)
+		max_bytes = Min(max_bytes, bytes / 2);
+	store->room_wanted = false;
 	if (bytes > max_bytes)
 	{
 		for (i = 0; i < history->num_events && bytes > max_bytes / 10 * 9; i++)
@@ -2229,6 +2390,7 @@ pgraft_kv_apply_compaction(int64_t revision, int64_t log_index)
 	else
 	{
 		pgraft_kv_compact_history_locked(store, revision);
+		store->reserve_retry_at = 0;
 		pgraft_kv_advance_applied_locked(store, log_index);
 	}
 	LWLockRelease(store->lock);
@@ -2238,9 +2400,9 @@ pgraft_kv_apply_compaction(int64_t revision, int64_t log_index)
 	return rc;
 }
 
-/* Drop this node's history to free shared memory. */
+/* Free the reserve and drop this node's history, for the next attempt. */
 void
-pgraft_kv_shed_history(void)
+pgraft_kv_make_room(void)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
 
@@ -2249,7 +2411,8 @@ pgraft_kv_shed_history(void)
 		return;
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
-	pgraft_kv_shed_history_locked(store);
+	while (pgraft_kv_make_room_locked(store))
+		;
 	LWLockRelease(store->lock);
 }
 
@@ -2458,15 +2621,15 @@ pgraft_kv_lease_revoke(const pgraft_kv_lease_ref_t *refs, int nrefs,
 		nrevoked++;
 	}
 
+	pgraft_kv_advance_applied_locked(store, log_index);
+	revision = store->revision - revision;
+
 	/* Shrinking is optional, so its failure does not matter. */
 	if (nrevoked > 0)
 	{
 		(void) pgraft_kv_resize_index(store, store->num_entries);
 		(void) pgraft_kv_lease_resize(&store->leases, store->leases.num_leases);
 	}
-
-	pgraft_kv_advance_applied_locked(store, log_index);
-	revision = store->revision - revision;
 
 	LWLockRelease(store->lock);
 	if (revision > 0)
@@ -3051,9 +3214,7 @@ pgraft_kv_build_history(const char *image, const pgraft_kv_file_header *hdr,
 	history->capacity = PGRAFT_KV_HISTORY_MIN;
 	while (history->capacity < hdr->num_events)
 		history->capacity *= 2;
-	history->events = dsa_allocate_extended(kv_area,
-											(size_t) history->capacity * sizeof(pgraft_kv_event_t),
-											DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	history->events = pgraft_kv_alloc((size_t) history->capacity * sizeof(pgraft_kv_event_t));
 	if (history->events == InvalidDsaPointer)
 		complete = false;
 
@@ -3171,7 +3332,7 @@ pgraft_kv_build_auth(const char *data, size_t len, pgraft_kv_auth_t *auth)
 	if (len == 0)
 		return PGRAFT_KV_OK;
 
-	auth->data = dsa_allocate_extended(kv_area, len, DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+	auth->data = pgraft_kv_alloc_for_store(len);
 	if (auth->data == InvalidDsaPointer)
 		return PGRAFT_KV_NO_MEMORY;
 	memcpy(dsa_get_address(kv_area, auth->data), data, len);
@@ -3236,7 +3397,7 @@ pgraft_kv_set_auth(const char *data, size_t len, int64_t revision,
 		ereport(WARNING,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("pgraft_kv: out of shared memory storing the client users and roles")));
-		pgraft_kv_shed_history();
+		pgraft_kv_make_room();
 		return PGRAFT_KV_NO_MEMORY;
 	}
 	Assert(auth.revision == revision);
@@ -3570,7 +3731,8 @@ pgraft_kv_build_from_image(const char *image, size_t len,
 	size_t		auth_len = (size_t) (image + len - sizeof(pg_crc32c) - auth_data);
 	int64		i;
 
-	*index_dp = pgraft_kv_new_index(hdr->num_entries, capacity);
+	*capacity = pgraft_kv_index_capacity(hdr->num_entries);
+	*index_dp = pgraft_kv_alloc_for_store((size_t) *capacity * sizeof(dsa_pointer));
 	if (*index_dp == InvalidDsaPointer)
 		return PGRAFT_KV_NO_MEMORY;
 	index = (dsa_pointer *) dsa_get_address(kv_area, *index_dp);
@@ -3629,6 +3791,19 @@ pgraft_kv_build_from_image(const char *image, size_t len,
 	}
 
 	return PGRAFT_KV_OK;
+}
+
+/* Free what was built from an image that is not to be used after all. */
+static void
+pgraft_kv_discard_built(const pgraft_kv_file_header *hdr, dsa_pointer index_dp,
+						pgraft_kv_history_t *history,
+						pgraft_kv_lease_table_t *leases, pgraft_kv_auth_t *auth)
+{
+	pgraft_kv_history_clear(history);
+	pgraft_kv_free_contents(index_dp, hdr->num_entries);
+	pgraft_kv_lease_free(leases);
+	if (auth->len > 0)
+		dsa_free(kv_area, auth->data);
 }
 
 /*
@@ -3922,6 +4097,16 @@ pgraft_kv_load_from_disk(pgraft_kv_store_t *store, const char *path)
 	if (rc != PGRAFT_KV_OK)
 		return rc;
 
+	/*
+	 * The lock was free for a moment if the history did not fit, and another
+	 * process may have read the file and gone on from there.
+	 */
+	if (store->loaded)
+	{
+		pgraft_kv_discard_built(&hdr, index_dp, &history, &leases, &auth);
+		return PGRAFT_KV_OK;
+	}
+
 	pgraft_kv_install_locked(store, &hdr, index_dp, capacity, &leases);
 	pgraft_kv_install_history_locked(store, &history);
 	pgraft_kv_install_auth_locked(store, &auth);
@@ -4071,7 +4256,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("pgraft_kv: out of shared memory restoring %s (" INT64_FORMAT " entries, " INT64_FORMAT " bytes)",
 						what, (int64) hdr.num_entries, (int64) hdr.total_bytes)));
-		pgraft_kv_shed_history();
+		pgraft_kv_make_room();
 		return PGRAFT_KV_NO_MEMORY;
 	}
 	pgraft_kv_build_history(image, &hdr, index_dp, &history);
@@ -4089,11 +4274,7 @@ pgraft_kv_restore_snapshot(int64_t log_index, const char *image, size_t len)
 
 	if (current >= log_index)
 	{
-		pgraft_kv_history_clear(&history);
-		pgraft_kv_free_contents(index_dp, hdr.num_entries);
-		pgraft_kv_lease_free(&leases);
-		if (auth.len > 0)
-			dsa_free(kv_area, auth.data);
+		pgraft_kv_discard_built(&hdr, index_dp, &history, &leases, &auth);
 	}
 	else
 		ConditionVariableBroadcast(&store->revision_cv);
@@ -4324,6 +4505,196 @@ pgraft_kv_txn_has_room(const pgraft_kv_txn_t *txn)
 }
 
 /*
+ * What the puts of a transaction allocate, in whichever branch: *total is the
+ * size of all of them, *largest that of the largest.
+ */
+static void
+pgraft_kv_txn_memory(const pgraft_kv_txn_t *txn, size_t *total, size_t *largest,
+					 int *nputs)
+{
+	int			branch;
+
+	*total = 0;
+	*nputs = 0;
+	for (branch = 0; branch < 2; branch++)
+	{
+		const pgraft_kv_txn_op_t *ops = branch == 0 ? txn->success : txn->failure;
+		int			nops = branch == 0 ? txn->nsuccess : txn->nfailure;
+		size_t		size = 0;
+		int			n = 0;
+		int			i;
+
+		for (i = 0; i < nops; i++)
+		{
+			size_t		op_size = 0;
+			int			op_puts = 0;
+
+			if (ops[i].type == PGRAFT_KV_PUT)
+			{
+				op_size = PGRAFT_KV_ENTRY_MEMORY(ops[i].key_len, ops[i].value_len);
+				*largest = Max(*largest, op_size);
+				op_puts = 1;
+			}
+			else if (ops[i].type == PGRAFT_KV_TXN)
+				pgraft_kv_txn_memory(ops[i].txn, &op_size, largest, &op_puts);
+			size += op_size;
+			n += op_puts;
+		}
+		*total = Max(*total, size);
+		*nputs = Max(*nputs, n);
+	}
+}
+
+/*
+ * Whether there is shared memory for an entry that allocates total bytes, at
+ * most largest in one piece, and adds nputs keys.
+ *
+ * The reserve has to be there, or enough of the history to give up, because
+ * entries proposed before this one may still have to be applied.
+ */
+static bool
+pgraft_kv_has_memory(size_t total, size_t largest, int nputs)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	size_t		reserve;
+	size_t		reclaimable;
+	dsa_pointer dp;
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	pgraft_kv_fill_reserve_locked(store);
+	if (store->num_entries + nputs > store->index_capacity)
+	{
+		size_t		index_size = (size_t) pgraft_kv_index_capacity(store->num_entries + nputs) *
+			sizeof(dsa_pointer);
+
+		total += index_size;
+		largest = Max(largest, index_size);
+	}
+	reserve = (size_t) store->reserve_chunks * PGRAFT_KV_RESERVE_CHUNK_SIZE;
+	reclaimable = (size_t) store->history.bytes;
+	LWLockRelease(store->lock);
+
+	if (reserve < PGRAFT_KV_RESERVE_MIN && reclaimable < total + PGRAFT_KV_RESERVE_MIN)
+		return false;
+	if (largest <= PGRAFT_KV_RESERVE_CHUNK_SIZE && total <= PGRAFT_KV_RESERVE_MIN)
+		return true;
+
+	/* The reserve is in small pieces, so see whether a large one is free. */
+	dp = pgraft_kv_alloc(total);
+	if (dp != InvalidDsaPointer)
+	{
+		dsa_free(kv_area, dp);
+		return true;
+	}
+
+	/* A compaction may help. */
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	store->room_wanted = true;
+	LWLockRelease(store->lock);
+	return false;
+}
+
+/* See pgraft_kv.h. */
+bool
+pgraft_kv_txn_has_memory(const pgraft_kv_txn_t *txn)
+{
+	size_t		total;
+	size_t		largest = 0;
+	int			nputs;
+
+	pgraft_kv_txn_memory(txn, &total, &largest, &nputs);
+	return nputs == 0 || pgraft_kv_has_memory(total, largest, nputs);
+}
+
+/* See pgraft_kv.h. */
+bool
+pgraft_kv_lease_has_memory(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	size_t		size = sizeof(pgraft_kv_lease_t);
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	if (store->leases.num_leases == store->leases.capacity)
+		size *= Max(2 * store->leases.capacity, PGRAFT_KV_LEASES_MIN);
+	LWLockRelease(store->lock);
+	return pgraft_kv_has_memory(size, size, 0);
+}
+
+/* See pgraft_kv.h. */
+bool
+pgraft_kv_auth_has_memory(size_t len)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+
+	(void) pgraft_kv_attach();
+
+	LWLockAcquire(store->lock, LW_SHARED);
+	len += store->auth.len;
+	LWLockRelease(store->lock);
+	return pgraft_kv_has_memory(len, len, 0);
+}
+
+/* See pgraft_kv.h. */
+bool
+pgraft_kv_memory_is_low(void)
+{
+	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	bool		low;
+
+	if (!store || kv_area == NULL)
+		return false;
+
+	LWLockAcquire(store->lock, LW_EXCLUSIVE);
+	pgraft_kv_fill_reserve_locked(store);
+	low = store->memory_low || store->room_wanted;
+	LWLockRelease(store->lock);
+	return low;
+}
+
+/*
+ * Wait while the history has something to give up for a write that
+ * pgraft_kv_has_memory() has turned down.  The leader compacts it then, a part
+ * at a time, until only the latest revision is left.  Returns false if that is
+ * so already or takes longer than pgraft.write_timeout.
+ */
+static bool
+pgraft_kv_wait_for_memory(TimestampTz *deadline)
+{
+	pgraft_kv_history_stats_t stats;
+
+	if (*deadline == 0)
+		*deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+												pgraft_write_timeout);
+	else if (pgraft_write_timeout > 0 && GetCurrentTimestamp() >= *deadline)
+		return false;
+
+	pgraft_kv_get_history_stats(&stats);
+	if (stats.oldest_revision >= stats.revision || !pgraft_core_is_leader())
+		return false;
+
+	CHECK_FOR_INTERRUPTS();
+	(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					 PGRAFT_KV_MEMORY_POLL_MS, pgraft_wait_event_kv_apply());
+	ResetLatch(MyLatch);
+	return true;
+}
+
+/* Raise the ERROR for a write that there is no shared memory for. */
+static void
+pgraft_kv_refuse_for_memory(const char *what)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_OUT_OF_MEMORY),
+			 errmsg("pgraft_kv: not enough dynamic shared memory for %s", what),
+			 errdetail("The write was not made."),
+			 errhint("Delete keys that are no longer needed, or give the server more shared memory (/dev/shm on Linux).")));
+}
+
+/*
  * Raise an error unless this node is the leader and the cluster has its ID.
  *
  * The entry with the ID comes before every write; see
@@ -4378,14 +4749,18 @@ pgraft_kv_check_quota(int64_t total, int64_t growth, const char *what)
  * Check a raft entry against pgraft.max_request_bytes and hand it to the
  * background worker in shared memory.  payload is freed.  "what" names the
  * write for the messages, and key is what pgraft.command_status shows.
+ *
+ * frees_memory says that the write needs no memory in the store.  It is made
+ * also when there is none for the payload, which then goes with the command.
  */
 static void
 pgraft_kv_queue_payload(COMMAND_TYPE cmd_type, const char *key, char *payload,
-						size_t payload_len, const char *client_id,
-						const char *what)
+						size_t payload_len, bool frees_memory,
+						const char *client_id, const char *what)
 {
-	dsa_area   *area = pgraft_kv_attach();
 	dsa_pointer payload_dp;
+
+	(void) pgraft_kv_attach();
 
 	if (payload_len > (size_t) pgraft_guc_max_request_bytes)
 		ereport(ERROR,
@@ -4395,16 +4770,22 @@ pgraft_kv_queue_payload(COMMAND_TYPE cmd_type, const char *key, char *payload,
 				 errhint("Store a smaller value, or raise pgraft.max_request_bytes on every node.")));
 
 	/* Hand the entry over in shared memory; the worker frees it. */
-	payload_dp = dsa_allocate_extended(area, payload_len + 1, DSA_ALLOC_HUGE);
-	memcpy(dsa_get_address(area, payload_dp), payload, payload_len + 1);
-	pfree(payload);
+	payload_dp = pgraft_kv_alloc(payload_len + 1);
+	if (payload_dp != InvalidDsaPointer)
+		memcpy(dsa_get_address(kv_area, payload_dp), payload, payload_len + 1);
+	else if (!frees_memory || payload_len > PGRAFT_SPARE_PAYLOAD_SIZE)
+		pgraft_kv_refuse_for_memory(what);
 
 	if (!pgraft_queue_kv_command(cmd_type, pgraft_kv_key_excerpt(key),
-								 payload_dp, payload_len, client_id))
+								 payload_dp,
+								 payload_dp == InvalidDsaPointer ? payload : NULL,
+								 payload_len, client_id))
 	{
-		dsa_free(area, payload_dp);
+		if (payload_dp != InvalidDsaPointer)
+			dsa_free(kv_area, payload_dp);
 		elog(ERROR, "pgraft_kv: failed to queue operation for Raft replication");
 	}
+	pfree(payload);
 }
 
 /*
@@ -4455,10 +4836,21 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 
 		/* The entry's own size is checked first, as it always was. */
 		if (payload_len <= (size_t) pgraft_guc_max_request_bytes)
+		{
+			size_t		size = PGRAFT_KV_ENTRY_MEMORY(strlen(key), strlen(value));
+			TimestampTz deadline = 0;
+
 			pgraft_kv_check_quota(total, growth, psprintf("storing %s", what));
+			while (!pgraft_kv_has_memory(size, size, 1))
+			{
+				if (!pgraft_kv_wait_for_memory(&deadline))
+					pgraft_kv_refuse_for_memory(what);
+			}
+		}
 	}
 
-	pgraft_kv_queue_payload(cmd_type, key, payload, payload_len, client_id, what);
+	pgraft_kv_queue_payload(cmd_type, key, payload, payload_len,
+							op_type == PGRAFT_KV_DELETE, client_id, what);
 
 	elog(DEBUG1, "pgraft_kv: operation queued for Raft replication (type=%d, key=%s)", op_type, key);
 	return 0;
@@ -4495,7 +4887,7 @@ pgraft_kv_queue_compaction(int64_t revision, const char *client_id)
 		elog(ERROR, "pgraft_kv: failed to build the raft entry for a compaction");
 
 	pgraft_kv_queue_payload(COMMAND_KV_COMPACT, "", payload, payload_len,
-							client_id, "the compaction");
+							true, client_id, "the compaction");
 	return 0;
 }
 
@@ -4665,6 +5057,10 @@ pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
 	const char *key = "";
 	char	   *payload;
 	size_t		payload_len = 0;
+	size_t		size;
+	size_t		largest = 0;
+	int			nputs;
+	TimestampTz deadline = 0;
 	int64_t		growth;
 	int64_t		total;
 
@@ -4681,7 +5077,14 @@ pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
 	LWLockRelease(store->lock);
 
 	if (payload_len <= (size_t) pgraft_guc_max_request_bytes)
+	{
 		pgraft_kv_check_quota(total, growth, "the transaction");
+		while (!pgraft_kv_txn_has_memory(txn))
+		{
+			if (!pgraft_kv_wait_for_memory(&deadline))
+				pgraft_kv_refuse_for_memory("the transaction");
+		}
+	}
 
 	/* Something for pgraft.command_status to show. */
 	if (txn->nsuccess > 0)
@@ -4691,8 +5094,9 @@ pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
 	else if (txn->nfailure > 0)
 		key = txn->failure[0].key;
 
-	pgraft_kv_queue_payload(COMMAND_KV_TXN, key, payload, payload_len, client_id,
-							"the transaction");
+	pgraft_kv_txn_memory(txn, &size, &largest, &nputs);
+	pgraft_kv_queue_payload(COMMAND_KV_TXN, key, payload, payload_len, nputs == 0,
+							client_id, "the transaction");
 
 	elog(DEBUG1, "pgraft_kv: transaction queued for Raft replication");
 	return 0;
@@ -4740,10 +5144,12 @@ pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
 		total = pgraft_kv_size_locked(store);
 		LWLockRelease(store->lock);
 		pgraft_kv_check_quota(total, sizeof(pgraft_kv_file_lease), "a lease");
+		if (!pgraft_kv_lease_has_memory())
+			pgraft_kv_refuse_for_memory(what);
 	}
 
 	pgraft_kv_queue_payload((COMMAND_TYPE) cmd_type, "", payload, payload_len,
-							client_id, what);
+							!grant, client_id, what);
 }
 
 /*
@@ -4754,8 +5160,10 @@ void
 pgraft_kv_queue_auth(char *payload, size_t payload_len, const char *client_id)
 {
 	pgraft_kv_check_leader();
-	pgraft_kv_queue_payload(COMMAND_AUTH, "", payload, payload_len, client_id,
-							"a change of the client users");
+	if (!pgraft_kv_auth_has_memory(payload_len))
+		pgraft_kv_refuse_for_memory("a change of the client users");
+	pgraft_kv_queue_payload(COMMAND_AUTH, "", payload, payload_len, false,
+							client_id, "a change of the client users");
 }
 
 /*
@@ -5155,12 +5563,12 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	if (changed)
 		pgraft_kv_set_revision_locked(store, revision);
 
+	/* The entry has been applied, whether or not it changed anything. */
+	pgraft_kv_advance_applied_locked(store, log_index);
+
 	/* Shrinking is optional, so its failure does not matter. */
 	if (shrink)
 		(void) pgraft_kv_resize_index(store, store->num_entries);
-
-	/* The entry has been applied, whether or not it changed anything. */
-	pgraft_kv_advance_applied_locked(store, log_index);
 
 	result->succeeded = succeeded;
 	result->revision = store->revision;
@@ -5259,9 +5667,10 @@ pgraft_kv_bytes_to_text(const char *data, size_t len, int encoding)
 /*
  * Leave the outcome of a transaction for the backend waiting for it.
  *
- * Called by the background worker, before it marks the command applied.  If
- * there is no shared memory for the response document the outcome is left
- * out altogether, and the backend reports that it does not know it.
+ * Called by the background worker, before it marks the command applied.  The
+ * store has changed, so this must not fail.  If there is no shared memory for
+ * the response document, not even with that of the reserve, the backend gets
+ * the outcome without it.
  */
 void
 pgraft_kv_post_result(const char *client_id, bool succeeded, int64_t revision,
@@ -5282,14 +5691,18 @@ pgraft_kv_post_result(const char *client_id, bool succeeded, int64_t revision,
 	if (response != NULL)
 	{
 		len = strlen(response);
-		dp = dsa_allocate_extended(area, len + 1,
-								   DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
+		dp = pgraft_kv_alloc(len + 1);
 		if (dp == InvalidDsaPointer)
 		{
-			elog(WARNING, "pgraft_kv: out of shared memory for the result of a transaction");
-			return;
+			LWLockAcquire(store->lock, LW_EXCLUSIVE);
+			pgraft_kv_release_reserve_locked(store);
+			LWLockRelease(store->lock);
+			dp = pgraft_kv_alloc(len + 1);
 		}
-		memcpy(dsa_get_address(area, dp), response, len + 1);
+		if (dp != InvalidDsaPointer)
+			memcpy(dsa_get_address(area, dp), response, len + 1);
+		else
+			elog(WARNING, "pgraft_kv: out of shared memory for the result of a transaction");
 	}
 
 	LWLockAcquire(store->result_lock, LW_EXCLUSIVE);

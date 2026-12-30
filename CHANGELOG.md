@@ -443,6 +443,16 @@ This section lists what differs from 2.1.
   `pgraft.max_request_bytes`, as `pgraft.kv_put()` does. It wrote each of these
   characters with six bytes in the raft entry, so a value of 300 kB could be
   refused as too large (#127).
+- A node whose dynamic shared memory (`/dev/shm`) is full keeps working, and
+  comes back after a restart. The lack of memory was raised as an error past
+  the code that handles it: the worker failed again and again while it loaded
+  the store, no command was accepted, not even a delete, and an entry
+  written over the client port could stop all that came after it. A write
+  that needs more memory than there is is now refused before it is proposed,
+  deletes and compactions always go through, the history is given up when it
+  does not fit, and a transaction that was applied is reported as such even if
+  its result does not fit. The documentation says how much a node needs and
+  how to set it for a container, which has only 64 MB by default (#125).
 - A full apply queue is not reported as dropped entries any more. Raft waits
   until there is room, and nothing is lost, but the server log had a warning
   about dropped committed entries, for example after a restart that replayed

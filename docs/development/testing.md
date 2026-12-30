@@ -57,6 +57,16 @@ make tapcheck PROVE_TESTS=test/t/070_chaos.pl PROVE_FLAGS=-v \
     PGRAFT_CHAOS_SEED=12345 PGRAFT_CHAOS_SECONDS=1800
 ```
 
+Two of them, `063_low_shared_memory.pl` and `064_low_shared_memory_member.pl`,
+need a file system of 64 MB, because they fill it up. They are skipped unless
+`PGRAFT_SMALL_FS` names its mount point:
+
+```bash
+sudo mkdir /mnt/small
+sudo mount -t tmpfs -o size=64m,mode=1777 tmpfs /mnt/small
+PGRAFT_SMALL_FS=/mnt/small make tapcheck PROVE_TESTS='test/t/06[34]_*.pl'
+```
+
 ## Patroni Tests
 
 `test/patroni/run.sh` installs a pinned Patroni release in a virtual

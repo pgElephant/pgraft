@@ -402,7 +402,8 @@ the server log for `pgraft:` messages to find the cause.
   for each key. The history of changes comes on top of that, up to about
   `pgraft.history_max_bytes`. Taking a snapshot, saving the store and restoring it from
   a snapshot each need a copy of it for a moment, so leave memory for
-  two to three times its size.
+  two to three times its size. If the server's shared memory is limited, as
+  in a container, see [Dynamic Shared Memory](#dynamic-shared-memory).
 - The store is saved as a whole to `kv_store.dat` in `pgraft.data_dir`:
   when the server shuts down, and while it runs no more than once a
   second and no more than about a twentieth of the time. A write is
@@ -414,6 +415,73 @@ the server log for `pgraft:` messages to find the cause.
   of megabytes takes long to send, and a follower that needs it lags until
   it has all of it; see
   [Snapshots and Log Compaction](#snapshots-and-log-compaction).
+
+## Dynamic Shared Memory
+
+The store and its history are in PostgreSQL's dynamic shared memory. On
+Linux that is `/dev/shm`, unless `dynamic_shared_memory_type` says
+otherwise. On a host it may usually take half of the memory, but **a
+container has only 64 MB by default**, which is as much as the history alone
+may take with the default of `pgraft.history_max_bytes`.
+
+Give each node three times the size that the store and its history may
+reach, and what PostgreSQL needs for parallel queries. For a store of up to
+100 MB with the default history that is about 500 MB; a node with a small
+store does well with 256 MB. This is a limit: memory is taken only when it
+is needed. The reasons for the factor are that
+
+- a node that restores a snapshot holds the old and the new store for a
+  moment, and
+- PostgreSQL enlarges the memory in steps of up to half of what is there,
+  so the last part of a small `/dev/shm` stays unused, and
+- pgraft keeps 4 MB in reserve.
+
+`total_bytes` in `pgraft.kv_store_status` and in `pgraft.kv_history()` show
+the sizes. To set the limit:
+
+```bash
+# Docker
+docker run --shm-size=512m ...
+
+# A host: until the next restart, or with size=... in /etc/fstab
+mount -o remount,size=4G /dev/shm
+```
+
+```yaml
+# Kubernetes; what is used counts towards the memory limit of the container
+spec:
+  containers:
+    - name: postgres
+      volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 512Mi
+```
+
+When a node runs out of it, a warning in the server log says so, and
+
+- the leader compacts the history, down to the latest revision if need be,
+  so watches and reads at older revisions may fail;
+- a write that needs more memory than is left fails with the error
+  `not enough dynamic shared memory`, SQLSTATE `53200`, and is not made.
+  Over the client port it fails like a write to a full store. A write over
+  SQL first waits for the compaction, at most for `pgraft.write_timeout`;
+- reads, deletes, the end of leases and compactions go on. A delete whose raft
+  entry is larger than 32 kB can still fail. After deletes of scattered
+  keys large values may be refused for longer, because the memory that
+  became free is in small pieces; a restart of the server puts it together;
+- a node that starts and has no room for the history loads the store without
+  it. If the store does not fit either, the worker logs an error and tries
+  again every `pgraft.worker_restart_delay`. No data is lost.
+
+The leader looks at its own memory only. A member that has less stops
+at the first entry that it has no room for, falls behind, and
+goes on where it stopped once it has more memory, which takes a restart. So
+give every member the same.
 
 ## Statistics
 

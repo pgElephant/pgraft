@@ -531,8 +531,12 @@ pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *stat
 				 * memory area.  Take it out even if it cannot be proposed, so
 				 * that it is freed.
 				 */
-				payload = pgraft_kv_take_payload(cmd->kv_payload, cmd->kv_payload_len);
+				if (cmd->kv_spare > 0)
+					payload = pnstrdup(pgraft_spare_payload(), cmd->kv_payload_len);
+				else
+					payload = pgraft_kv_take_payload(cmd->kv_payload, cmd->kv_payload_len);
 				cmd->kv_payload = InvalidDsaPointer;
+				cmd->kv_spare = 0;
 
 				if (payload == NULL)
 				{
@@ -764,7 +768,7 @@ pgraft_worker_apply_committed(void)
 
 		/* The history must not keep an entry from being applied. */
 		if (out_of_memory)
-			pgraft_kv_shed_history();
+			pgraft_kv_make_room();
 
 		if (rc != PGRAFT_APPLY_RETRY)
 		{
@@ -809,13 +813,17 @@ pgraft_worker_apply_committed(void)
  *
  * The history grows only with writes, so it is looked at once per revision,
  * and after a reload.  That also covers a proposal that fails: if it is lost
- * the next write brings another.
+ * the next write brings another.  While shared memory is low, writes may be
+ * refused, so it is then looked at several times a second.
  */
+#define PGRAFT_LOW_MEMORY_CHECK_MS	200
+
 static int64_t history_checked_at = 0;
 
 static void
 pgraft_worker_compact_history(void)
 {
+	static TimestampTz memory_checked_at = 0;
 	int64_t		revision = pgraft_kv_peek_revision();
 	int64_t		target;
 	char	   *payload;
@@ -823,9 +831,19 @@ pgraft_worker_compact_history(void)
 	int			result;
 
 	/* Nothing may come before the entry with the cluster ID. */
-	if (revision == history_checked_at || !pgraft_go_is_loaded() ||
+	if (!pgraft_go_is_loaded() ||
 		pgraft_kv_get_cluster_id() == 0 || !pgraft_core_is_leader())
 		return;
+	if (revision == history_checked_at)
+	{
+		TimestampTz now = GetCurrentTimestamp();
+
+		if (now < TimestampTzPlusMilliseconds(memory_checked_at, PGRAFT_LOW_MEMORY_CHECK_MS))
+			return;
+		memory_checked_at = now;
+		if (!pgraft_kv_memory_is_low())
+			return;
+	}
 	history_checked_at = revision;
 
 	target = pgraft_kv_compaction_target();

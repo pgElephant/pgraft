@@ -376,6 +376,45 @@ pg_ctl start -D $PGDATA
 
 ---
 
+## Not Enough Dynamic Shared Memory
+
+### Symptom
+
+A write fails:
+
+```
+ERROR:  pgraft_kv: not enough dynamic shared memory for key "config/setting"
+DETAIL:  The write was not made.
+```
+
+Or the server log has one of these:
+
+```
+WARNING:  pgraft_kv: dynamic shared memory is running out
+WARNING:  pgraft_kv: could not restore the history of the key/value store
+ERROR:  pgraft: out of shared memory reading the key/value store from "..."
+```
+
+### Solution
+
+See how much there is, and how much the store takes:
+
+```bash
+df -h /dev/shm
+```
+
+```sql
+SELECT total_bytes FROM pgraft.kv_store_status;
+SELECT total_bytes FROM pgraft.kv_history();
+```
+
+Enlarge `/dev/shm`, for a container with `docker run --shm-size`, and restart
+the server. [Dynamic Shared Memory](limits.md#dynamic-shared-memory) says how
+much a node needs. Until then, delete keys that are no longer needed, or
+lower `pgraft.history_max_bytes`.
+
+---
+
 ## Extension Won't Load
 
 ### Symptom

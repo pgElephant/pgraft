@@ -461,7 +461,9 @@ pgraft_kv_reset_sql(PG_FUNCTION_ARGS)
  *
  * An invalid transaction and one that could not be proposed raise an ERROR.
  * Returns KV_OUTCOME_APPLIED with the outcome, or KV_OUTCOME_UNKNOWN after a
- * WARNING.
+ * WARNING.  A caller that needs no more than succeeded and revision passes
+ * NULL for response, which may be missing if it was too large for the memory
+ * there is.
  */
 static kv_outcome
 replicate_kv_txn(const pgraft_kv_txn_t *txn, bool *succeeded, int64_t *revision,
@@ -470,6 +472,7 @@ replicate_kv_txn(const pgraft_kv_txn_t *txn, bool *succeeded, int64_t *revision,
 	char		client_id[PGRAFT_KV_CLIENT_ID_LEN];
 	pgraft_command_t cmd;
 	char	   *invalid;
+	char	   *document = NULL;
 
 	invalid = pgraft_kv_txn_validate(txn);
 	if (invalid != NULL)
@@ -486,17 +489,21 @@ replicate_kv_txn(const pgraft_kv_txn_t *txn, bool *succeeded, int64_t *revision,
 									&cmd))
 	{
 		case PGRAFT_WAIT_APPLIED:
-			if (pgraft_kv_take_result(client_id, succeeded, revision, response))
+			if (pgraft_kv_take_result(client_id, succeeded, revision, &document))
 			{
-				if (*response != NULL)
-					return KV_OUTCOME_APPLIED;
-				ereport(WARNING,
-						(errmsg("pgraft_kv: the transaction was applied, but its result is too large"),
-						 errdetail("The \"%s\" operations were carried out.",
-								   *succeeded ? "success" : "failure"),
-						 errhint("What a transaction reads can have at most %d MB.",
-								 (int) (PGRAFT_KV_TXN_MAX_RESULT / (1024 * 1024)))));
-				return KV_OUTCOME_UNKNOWN;
+				if (document == NULL && response != NULL)
+				{
+					ereport(WARNING,
+							(errmsg("pgraft_kv: the transaction was applied, but its result is too large"),
+							 errdetail("The \"%s\" operations were carried out.",
+									   *succeeded ? "success" : "failure"),
+							 errhint("What a transaction reads can have at most %d MB, and there must be shared memory for the result.",
+									 (int) (PGRAFT_KV_TXN_MAX_RESULT / (1024 * 1024)))));
+					return KV_OUTCOME_UNKNOWN;
+				}
+				if (response != NULL)
+					*response = document;
+				return KV_OUTCOME_APPLIED;
 			}
 			ereport(WARNING,
 					(errmsg("pgraft_kv: the transaction was applied, but its result is not available"),
@@ -538,7 +545,6 @@ conditional_write(FunctionCallInfo fcinfo, int op_type, char *key, char *value,
 	bool		nulls[2] = {false, false};
 	bool		succeeded = false;
 	int64_t		revision = 0;
-	char	   *response = NULL;
 
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "pgraft_kv: return type must be a row type");
@@ -570,7 +576,7 @@ conditional_write(FunctionCallInfo fcinfo, int op_type, char *key, char *value,
 	txn.nsuccess = 1;
 	txn.success = &op;
 
-	if (replicate_kv_txn(&txn, &succeeded, &revision, &response) == KV_OUTCOME_APPLIED)
+	if (replicate_kv_txn(&txn, &succeeded, &revision, NULL) == KV_OUTCOME_APPLIED)
 	{
 		values[0] = BoolGetDatum(succeeded);
 		values[1] = Int64GetDatum(revision);

@@ -85,6 +85,10 @@ typedef struct pgraft_kv_entry
 #define PGRAFT_KV_ENTRY_KEY(e)		((e)->data)
 #define PGRAFT_KV_ENTRY_VALUE(e)	((e)->data + (e)->key_len + 1)
 
+/* What an entry takes in shared memory */
+#define PGRAFT_KV_ENTRY_MEMORY(key_len, value_len) \
+	(offsetof(pgraft_kv_entry_t, data) + (size_t) (key_len) + 1 + (size_t) (value_len) + 1)
+
 /*
  * A lease, with etcd's meaning: keys attached to it are deleted when it is
  * revoked or when it expires.
@@ -224,6 +228,19 @@ typedef struct pgraft_kv_result_slot
 } pgraft_kv_result_slot_t;
 
 /*
+ * Memory that the store keeps for entries that are committed when shared
+ * memory runs out: they have to be applied, or this node would stop there.  A
+ * write that needs memory is proposed only while there is at least
+ * PGRAFT_KV_RESERVE_MIN of it, or as much history to give up.  It is held in
+ * pieces, which are easier to get back after deletes than one large one.
+ */
+#define PGRAFT_KV_RESERVE_CHUNK_SIZE	((size_t) 64 * 1024)
+#define PGRAFT_KV_RESERVE_CHUNKS		64
+#define PGRAFT_KV_RESERVE_MIN			(PGRAFT_KV_RESERVE_CHUNK_SIZE * PGRAFT_KV_RESERVE_CHUNKS / 2)
+#define PGRAFT_KV_RESERVE_RETRY_MS		1000
+#define PGRAFT_KV_MEMORY_POLL_MS		20
+
+/*
  * Key/Value store state.
  *
  * This fixed part lives in the main shared memory segment.  The entries live
@@ -250,6 +267,12 @@ typedef struct pgraft_kv_store
 
 	pgraft_kv_lease_table_t leases;
 	pgraft_kv_auth_t auth;
+
+	dsa_pointer reserve[PGRAFT_KV_RESERVE_CHUNKS];
+	int			reserve_chunks;		/* how many of them are there */
+	int64_t		reserve_retry_at;	/* when to try next to get the rest */
+	bool		memory_low;			/* the last attempt failed */
+	bool		room_wanted;		/* no large piece for a write */
 
 	/* Statistics */
 	int64_t		puts;				/* Number of PUT operations */
@@ -710,18 +733,20 @@ int			pgraft_kv_wait_events(const pgraft_kv_range_t *range,
  * the revision has been compacted already or has not been reached.
  *
  * pgraft_kv_compaction_target() returns the revision to compact to for the
- * history to be back within its settings, or 0 if it is not beyond them.
+ * history to be back within its settings, or, while shared memory is low, at
+ * half its size.  It returns 0 if there is nothing to do.
  *
  * pgraft_kv_apply_compaction() applies a committed compaction.  Returns
  * PGRAFT_KV_OK, also if there is nothing left to drop, or PGRAFT_KV_REJECTED
  * for a revision the store has not reached, on every node alike.
  *
- * pgraft_kv_shed_history() drops this node's history to free shared memory.
+ * pgraft_kv_make_room() frees shared memory for an entry that could not be
+ * applied without: the reserve, and this node's history.
  */
 int			pgraft_kv_queue_compaction(int64_t revision, const char *client_id);
 int64_t		pgraft_kv_compaction_target(void);
 int			pgraft_kv_apply_compaction(int64_t revision, int64_t log_index);
-void		pgraft_kv_shed_history(void);
+void		pgraft_kv_make_room(void);
 void		pgraft_kv_get_history_stats(pgraft_kv_history_stats_t *stats);
 
 /*
@@ -868,6 +893,18 @@ void		pgraft_kv_queue_auth(char *payload, size_t payload_len,
  * within pgraft.quota_backend_bytes.  NULL asks about a new lease.
  */
 bool		pgraft_kv_txn_has_room(const pgraft_kv_txn_t *txn);
+
+/*
+ * Whether there is dynamic shared memory for a transaction, a new lease, or a
+ * change of the client users in an entry of len bytes.  Asked on the leader
+ * before the entry is proposed.  One that only frees memory always has room.
+ */
+bool		pgraft_kv_txn_has_memory(const pgraft_kv_txn_t *txn);
+bool		pgraft_kv_lease_has_memory(void);
+bool		pgraft_kv_auth_has_memory(size_t len);
+
+/* Whether shared memory is low; tries to get what is missing now and then */
+bool		pgraft_kv_memory_is_low(void);
 
 /* The store revision and the size of the store, out of one state of it */
 void		pgraft_kv_get_size(int64_t *revision, int64_t *total_bytes);

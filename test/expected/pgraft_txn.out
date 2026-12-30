@@ -335,7 +335,7 @@ SELECT pgraft.kv_txn(jsonb_build_object('success',
               FROM generate_series(1, 127)))) IS NULL AS no_result;
 WARNING:  pgraft_kv: the transaction was applied, but its result is too large
 DETAIL:  The "success" operations were carried out.
-HINT:  What a transaction reads can have at most 128 MB.
+HINT:  What a transaction reads can have at most 128 MB, and there must be shared memory for the result.
  no_result 
 -----------
  t

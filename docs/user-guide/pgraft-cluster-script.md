@@ -143,6 +143,12 @@ The script uses `postgres-pgraft:17` image with:
 
 PostgreSQL listens on port 5432 inside each container.
 
+### Shared memory
+
+The script starts each container with `--shm-size=256mb`. The default of
+Docker, 64 MB, is too little for pgraft; see
+[Dynamic Shared Memory](../operations/limits.md#dynamic-shared-memory).
+
 ### pgraft configuration
 
 The helper generates the same ordered membership list on all three nodes:

@@ -33,7 +33,7 @@
 #define PGRAFT_CLIENT_UNKNOWN		2	/* no handler for the kind */
 #define PGRAFT_CLIENT_COMPACTED		3	/* a revision that is no longer kept */
 #define PGRAFT_CLIENT_FUTURE		4	/* a revision not reached yet */
-#define PGRAFT_CLIENT_NO_SPACE		5	/* pgraft.quota_backend_bytes */
+#define PGRAFT_CLIENT_NO_SPACE		5	/* quota, or shared memory */
 #define PGRAFT_CLIENT_NO_ANSWER		6	/* applied, but the outcome is lost */
 #define PGRAFT_CLIENT_NO_LEASE		7	/* no such lease */
 #define PGRAFT_CLIENT_LEASE_EXISTS	8	/* a grant of a lease there is */

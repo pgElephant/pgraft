@@ -421,29 +421,36 @@ pgraft_apply_txn_is_ours(const char *client_id)
  * Leave the outcome of a transaction for the backend that is waiting for it.
  *
  * The outcome must be in place before the command is marked applied, which is
- * what wakes the backend.
+ * what wakes the backend.  The transaction has been applied, so nothing here
+ * may fail it: if its responses cannot be put together, for lack of memory,
+ * the backend is told only which branch was taken, and the revision.
  */
 static void
 pgraft_apply_post_txn_result(const char *client_id,
 							 const pgraft_kv_txn_result_t *txn_result)
 {
-	char	   *response;
+	MemoryContext caller_ctx = CurrentMemoryContext;
+	char	   *volatile response = NULL;
 
-	/* Without the responses it can at least be told which branch was taken. */
-	if (txn_result->too_large)
-		pgraft_kv_post_result(client_id, txn_result->succeeded,
-							  txn_result->revision, NULL);
-	/* Without anything the backend reports that it does not know. */
-	if (txn_result->incomplete)
-		return;
-
-	response = pgraft_json_create_kv_txn_result(txn_result);
-	if (response == NULL)
-		return;
+	if (!txn_result->incomplete)
+	{
+		PG_TRY();
+		{
+			response = pgraft_json_create_kv_txn_result(txn_result);
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(caller_ctx);
+			EmitErrorReport();
+			FlushErrorState();
+		}
+		PG_END_TRY();
+	}
 
 	pgraft_kv_post_result(client_id, txn_result->succeeded,
 						  txn_result->revision, response);
-	pfree(response);
+	if (response != NULL)
+		pfree(response);
 }
 
 /*

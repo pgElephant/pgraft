@@ -322,6 +322,11 @@ pgraft_client_check_write(const char *data, size_t len, StringInfo answer)
 		return PGRAFT_CLIENT_LONG_KEY;
 	}
 
+	if (type != NULL && strcmp(type, "auth") == 0 && !pgraft_kv_auth_has_memory(len))
+	{
+		appendStringInfoString(answer, "there is not enough dynamic shared memory");
+		return PGRAFT_CLIENT_NO_SPACE;
+	}
 	if (!is_grant && (type == NULL || strcmp(type, "kv_txn") != 0))
 		return PGRAFT_CLIENT_OK;
 
@@ -333,6 +338,11 @@ pgraft_client_check_write(const char *data, size_t len, StringInfo answer)
 	if (!pgraft_kv_txn_has_room(is_grant ? NULL : &txn))
 	{
 		appendStringInfoString(answer, "the key/value store is full (pgraft.quota_backend_bytes)");
+		return PGRAFT_CLIENT_NO_SPACE;
+	}
+	if (!(is_grant ? pgraft_kv_lease_has_memory() : pgraft_kv_txn_has_memory(&txn)))
+	{
+		appendStringInfoString(answer, "there is not enough dynamic shared memory");
 		return PGRAFT_CLIENT_NO_SPACE;
 	}
 	return PGRAFT_CLIENT_OK;

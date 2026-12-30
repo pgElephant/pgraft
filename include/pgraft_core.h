@@ -73,9 +73,12 @@ typedef struct
 	/*
 	 * The raft entry of a KV operation, in the key/value store's dynamic
 	 * shared memory area, so that its size is not fixed here.  The worker
-	 * frees it when it takes the command.
+	 * frees it when it takes the command.  If there was no memory for it,
+	 * kv_payload is invalid and kv_spare the number, from 1, of the place in
+	 * spare_payloads that has it.
 	 */
 	dsa_pointer kv_payload;
+	int			kv_spare;
 	size_t		kv_payload_len;
 	char		kv_client_id[64];	/* The caller looks the command up by it */
 	/* Status tracking */
@@ -89,6 +92,13 @@ typedef struct
 /* Command queue configuration */
 #define MAX_COMMANDS 100
 #define MAX_APPLY_ENTRIES 1000
+
+/*
+ * Room for the raft entries of queued deletes and compactions when dynamic
+ * shared memory has run out, since they are what frees some.
+ */
+#define PGRAFT_SPARE_PAYLOADS		8
+#define PGRAFT_SPARE_PAYLOAD_SIZE	32768
 
 /*
  * What an apply ring slot asks the worker to do.
@@ -166,6 +176,8 @@ typedef struct
 	int			command_head;		/* Index of next command to process */
 	int			command_tail;		/* Index of next slot to write */
 	int			command_count;		/* Number of commands in queue */
+	bool		spare_used[PGRAFT_SPARE_PAYLOADS];
+	char		spare_payloads[PGRAFT_SPARE_PAYLOADS][PGRAFT_SPARE_PAYLOAD_SIZE];
 	struct Latch *worker_latch; /* set when a command is queued, or NULL */
 
 	/* Fixed-size circular buffer for command status */
@@ -295,8 +307,11 @@ pgraft_worker_state_t *pgraft_worker_get_state(void);
 /* Command queue functions */
 bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int port,
 								 const char *cluster_id, const char *client_id);
-bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload, size_t payload_len, const char *client_id);
+bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
+									const char *spare_payload, size_t payload_len,
+									const char *client_id);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
+const char *pgraft_spare_payload(void);
 void		pgraft_set_worker_latch(struct Latch *latch);
 bool		pgraft_queue_is_empty(void);
 

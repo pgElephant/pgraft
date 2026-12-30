@@ -329,6 +329,8 @@ running server.
 | `060_long_keys.pl` | keys longer than 255 bytes are refused, over SQL and the client port, while a member runs a build without support for them; afterwards they are the same on every node over a snapshot, a restart and a crash, with leases, watches and a client limited to a long prefix |
 | `061_snapshot_file.pl` | a snapshot exported under load starts a new cluster on two of three nodes while a member of the old one still runs; damaged files, the old token, a node with raft state and members with another file or none are refused; a restart with the setting still on; the client users of the file; a node added later |
 | `062_apply_queue.pl` | a restart that replays more entries than the apply queue holds loses none of them, and says in the log that raft waited and not that entries were dropped |
+| `063_low_shared_memory.pl` | a node with 64 MB of dynamic shared memory: writes that need more are refused over SQL and the client port, reads, deletes and compaction go on and make room, no transaction that was applied is reported as unconfirmed, and the node starts without its history, or as soon as it has room for the keys; needs `PGRAFT_SMALL_FS` |
+| `064_low_shared_memory_member.pl` | a member with less memory than the others stops at an entry it has no room for, does not skip it, and has the same store as the others when it gets the memory; needs `PGRAFT_SMALL_FS` |
 | `070_chaos.pl` | random faults, several at a time, while clients read and write on every node; the recorded history is linearizable, and at the end all nodes hold the same data and every confirmed write; see [below](#random-faults) |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and

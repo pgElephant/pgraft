@@ -168,6 +168,15 @@ jobs:
           WORKDIR: ${{ runner.temp }}/cluster
         run: test/cluster/run.sh
 
+      # As little as /dev/shm has in a container by default, for the tests that
+      # fill it up.
+      - name: Small file system for the TAP tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          sudo mkdir /mnt/pgraft-small
+          sudo mount -t tmpfs -o size=64m,mode=1777 tmpfs /mnt/pgraft-small
+          echo "PGRAFT_SMALL_FS=/mnt/pgraft-small" >> "$GITHUB_ENV"
+
       # Network partitions, crashes under load, loss of the majority, settings
       # that raft must refuse, a rolling upgrade from an older build, and random
       # faults with a check of the whole history, which prints the seed that
