@@ -2623,9 +2623,49 @@ func processReady(rd raft.Ready) {
 	debugLog("clusterState.Nodes updated. Current nodes: %v", clusterState.Nodes)
 }
 
+// maxWaitingProposals is how many proposals of other members may wait to be
+// stepped, and forwardedProposalWait how long raft may take over one.
+const (
+	maxWaitingProposals   = 256
+	forwardedProposalWait = 100 * time.Millisecond
+)
+
+// stepProposals hands the proposals that other members have passed on to raft.
+//
+// raft takes any other message at once, but keeps the caller waiting with a
+// proposal for as long as it knows no leader.  messageReceiver must not wait
+// for that, because raft hears of a leader only through it.  A proposal may be
+// lost at any time, and its proposer allows for that, so one that arrives
+// while there is no leader is dropped.  The time limit is for a leader that is
+// lost just then.
+func stepProposals(proposals <-chan raftpb.Message) {
+	for {
+		select {
+		case <-raftCtx.Done():
+			return
+		case <-stopChan:
+			return
+		case msg := <-proposals:
+			node, ok := liveNode()
+			if !ok || node.Status().Lead == raft.None {
+				debugLog("dropped a proposal from node %d: no leader is known", msg.From)
+				continue
+			}
+			ctx, cancel := context.WithTimeout(raftCtx, forwardedProposalWait)
+			if err := node.Step(ctx, msg); err != nil {
+				debugLog("dropped a proposal from node %d: %v", msg.From, err)
+			}
+			cancel()
+		}
+	}
+}
+
 // Message receiver routes all messages through main loop
 func messageReceiver() {
 	logInfo("Message receiver started (routing to main loop)")
+
+	proposals := make(chan raftpb.Message, maxWaitingProposals)
+	runGoroutine(func() { stepProposals(proposals) })
 
 	for {
 		select {
@@ -2633,6 +2673,16 @@ func messageReceiver() {
 			logInfo("Message receiver stopped")
 			return
 		case msg := <-messageChan:
+			if msg.Type == raftpb.MsgProp {
+				select {
+				case proposals <- msg:
+				default:
+					debugLog("dropped a proposal from node %d: too many are waiting", msg.From)
+				}
+				atomic.AddInt64(&messagesProcessed, 1)
+				continue
+			}
+
 			// Route the message to the main raftProcessingLoop by stepping the node.
 			// This ensures all message processing goes through the Raft node's Step function.
 			// No need for separate goroutine here as raftProcessingLoop handles it.

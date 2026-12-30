@@ -8,6 +8,13 @@ version.
 
 ## [Unreleased]
 
+### Fixed
+
+- A proposal that another member passes on can no longer stop a node from
+  taking part in raft. If it arrived while the node knew no leader, the node
+  read no further message of the others, heartbeats and votes included, until
+  it was restarted (#129).
+
 ## [2.1] - 2026-12-24
 
 Security and correctness release. The SQL objects are the same as in 2.0.
