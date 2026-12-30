@@ -425,6 +425,10 @@ This section lists what differs from 2.1.
   above that, so raft did not start any more. Such a log can be read now, and
   a record that could not be read back is refused before it replaces the log
   (#124).
+- The client port takes values with many `<`, `>` or `&` up to
+  `pgraft.max_request_bytes`, as `pgraft.kv_put()` does. It wrote each of these
+  characters with six bytes in the raft entry, so a value of 300 kB could be
+  refused as too large (#127).
 - A write over SQL no longer waits for the next round of the background
   worker, which began ten times a second and took one command each time.
   A queued command wakes the worker, which carries out all that are waiting,

@@ -301,6 +301,14 @@ func TestEtcdPutAndDelete(t *testing.T) {
 		t.Errorf("binary put: entry %s, want %s", f.raft.lastEntry(), want)
 	}
 
+	// <, > and & take one byte each, as the limit is on the size of the entry.
+	f.raft.outcome = outcome(7, true, response(storePut, 0, false, 0, 0))
+	markup := "<a>&</a>"
+	status, _ = f.call("POST", "/v3/kv/put", `{"key":"`+b64("<k>")+`","value":"`+b64(markup)+`"}`, "")
+	if want := `{"type":"kv_txn","compare":[],"success":[{"op":"put","key":"<k>","value":"` + markup + `"}],"failure":[]}`; status != 200 || f.raft.lastEntry() != want {
+		t.Errorf("put of markup: status %d, entry %s, want %s", status, f.raft.lastEntry(), want)
+	}
+
 	f.raft.outcome = outcome(8, true, response(storeDelete, 2, false, 0, 0))
 	status, body = f.call("POST", "/v3/kv/deleterange", `{"key":"`+b64("a")+`","range_end":"`+b64("b")+`"}`, "")
 	wantBody(t, "delete", status, body, `{`+fmt.Sprintf(testHeader, 8)+`,"deleted":"2"}`)

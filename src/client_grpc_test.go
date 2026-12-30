@@ -133,7 +133,7 @@ func TestGRPCCalls(t *testing.T) {
 		txn.Responses[1].GetResponseTxn().GetResponses()[0].GetResponseDeleteRange().GetDeleted() != 1 {
 		t.Errorf("transaction: %v, %v", txn, err)
 	}
-	if want := `{"type":"kv_txn","compare":[{"key":"k","target":"mod_revision","cmp":"\u003c","value":9}],` +
+	if want := `{"type":"kv_txn","compare":[{"key":"k","target":"mod_revision","cmp":"<","value":9}],` +
 		`"success":[{"op":"put","key":"k","value":"v","lease":42,"prev_kv":true},` +
 		`{"op":"txn","compare":[],"success":[{"op":"delete","key":"d"}],"failure":[]}],"failure":[]}`; f.raft.lastEntry() != want {
 		t.Errorf("transaction: entry %s\nwant %s", f.raft.lastEntry(), want)

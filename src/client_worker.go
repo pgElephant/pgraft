@@ -4,6 +4,7 @@ package main
 // about the store; pgraft_client_kv.c has the other side and describes it.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -151,6 +152,19 @@ func parseOutcome(data []byte) (*storeOutcome, error) {
 	return out, r.err
 }
 
+// marshalEntry encodes the members of a raft entry.  json.Marshal writes each
+// <, > and & as an escape of six bytes, for JSON inside HTML, so that a value
+// made of them would reach the limit on the size of an entry far too early.
+func marshalEntry(e any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(e); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // The raft entry of a transaction, which pgraft_json.c reads.  What is not
 // valid text goes in base64 in a member of its own.
 
@@ -273,5 +287,5 @@ func encodeTxn(r *txnRequest, access clientAccess) ([]byte, error) {
 	e.KeyPrefix, e.KeyPrefixB64 = access.entryPrefix()
 	auth := access.entryAuth()
 	e.entryAuth = &auth
-	return json.Marshal(e)
+	return marshalEntry(e)
 }

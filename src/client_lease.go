@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -167,7 +166,7 @@ func (s *clientServer) changeLease(ctx context.Context, access clientAccess, e l
 		}
 		e.KeyPrefix, e.KeyPrefixB64 = access.entryPrefix()
 		e.entryAuth = access.entryAuth()
-		return json.Marshal(e)
+		return marshalEntry(e)
 	})
 	return err
 }

@@ -13,7 +13,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"slices"
 	"sort"
 	"strings"
@@ -121,7 +120,7 @@ func (s *clientServer) changeAuth(ctx context.Context, user string, e authChange
 			return nil, errPermissionDenied
 		}
 		e.entryAuth = access.entryAuth()
-		return json.Marshal(e)
+		return marshalEntry(e)
 	})
 	return err
 }

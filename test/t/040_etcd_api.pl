@@ -144,6 +144,12 @@ is(scalar keys %cluster_ids, 1, 'all members have the same cluster ID');
 is((keys %cluster_ids)[0], $cluster->sql_ok($leader, 'SELECT pgraft.get_cluster_id()'),
 	'which is the one SQL shows');
 
+# Characters that JSON in HTML would escape take no more room than others: this
+# value is a third of pgraft.max_request_bytes.
+my $markup = '<a>&</a>' x 60_000;
+ok(client($follower)->put('markup', $markup), 'put of a large value of markup');
+ok((client($third)->get('markup') // '') eq $markup, 'another member has it');
+
 # Watches: on a follower, of changes made on another one.
 my $watch = client($follower)->watch(
 	{ key => b64('w/'), range_end => b64(prefix_end('w/')), prev_kv => JSON::PP::true });
