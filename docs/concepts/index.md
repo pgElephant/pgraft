@@ -132,7 +132,9 @@ All committed data survives node crashes and restarts. HardState, log entries, a
 ### Throughput
 
 All writes go through the leader. How many it takes per second depends on the
-disks, the network, the number of clients and the size of the values.
+disks, the network, the number of clients and the size of the values. Writes
+over SQL are carried out one after the other, so more sessions do not write
+more per second; see [Limits](../operations/limits.md#keyvalue-store).
 [Benchmarks](../operations/benchmarks.md) describes how to measure it on your
 hardware.
 

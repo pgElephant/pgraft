@@ -910,6 +910,20 @@ pgraft_wait_event_kv_watch(void)
 }
 
 uint32
+pgraft_wait_event_command_queue(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftCommandQueue");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
+uint32
 pgraft_wait_event_membership_change(void)
 {
 #if PG_VERSION_NUM >= 170000
@@ -1582,6 +1596,7 @@ pgraft_worker_init_shared_memory(void)
 
 		/* Command/status queue spinlock and command id source */
 		SpinLockInit(&g_worker_state->mutex);
+		ConditionVariableInit(&g_worker_state->queue_room);
 		g_worker_state->next_command_id = 1;
 
 		g_worker_state->command_head = 0;

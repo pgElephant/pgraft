@@ -328,6 +328,11 @@ its session or transaction, and `0` waits without limit, also for a write
 that is lost in a change of leader. See
 [Waiting for a commit](sql-functions.md#waiting-for-a-commit).
 
+Before that, a session waits for room if 100 commands are queued already, for
+at most the same time again. When that expires the function raises an error,
+and nothing has been changed. See
+[Limits](../operations/limits.md#keyvalue-store).
+
 It also bounds the wait of a read with `consistent => true`, of
 `pgraft.lease_grant()` and of `pgraft.lease_keepalive()`, which raise
 an error when it expires. See

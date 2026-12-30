@@ -322,6 +322,7 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 	char		client_id[64];
 	pgraft_command_t cmd;
 
+	(void) pgraft_wait_for_queue_room(false);
 	if (!pgraft_core_is_leader())
 	{
 		int64_t		leader_id = pgraft_core_get_leader_id();
@@ -337,11 +338,8 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 	snprintf(client_id, sizeof(client_id), "pg_%d_m" UINT64_FORMAT,
 			 MyProcPid, ++call_counter);
 
-	if (!pgraft_queue_command(type, node_id, address, port, NULL, client_id))
-		ereport(ERROR,
-				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-				 errmsg("pgraft: could not queue the membership change"),
-				 errhint("The command queue is full; try again later.")));
+	while (!pgraft_queue_command(type, node_id, address, port, NULL, client_id))
+		(void) pgraft_wait_for_queue_room(false);
 
 	switch (pgraft_wait_for_command(client_id,
 									pgraft_wait_event_membership_change(),
@@ -671,6 +669,7 @@ pgraft_transfer_leadership(PG_FUNCTION_ARGS)
 					 errmsg("pgraft: invalid node_id %d, must be at least 1", node_id)));
 	}
 
+	(void) pgraft_wait_for_queue_room(false);
 	if (!pgraft_core_is_leader())
 	{
 		int64_t		leader_id = pgraft_core_get_leader_id();
@@ -686,12 +685,9 @@ pgraft_transfer_leadership(PG_FUNCTION_ARGS)
 	snprintf(client_id, sizeof(client_id), "pg_%d_t" UINT64_FORMAT,
 			 MyProcPid, ++call_counter);
 
-	if (!pgraft_queue_command(COMMAND_TRANSFER_LEADERSHIP, node_id, NULL, 0,
-							  NULL, client_id))
-		ereport(ERROR,
-				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-				 errmsg("pgraft: could not queue the leadership transfer"),
-				 errhint("The command queue is full; try again later.")));
+	while (!pgraft_queue_command(COMMAND_TRANSFER_LEADERSHIP, node_id, NULL, 0,
+								 NULL, client_id))
+		(void) pgraft_wait_for_queue_room(false);
 
 	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 										   PGRAFT_TRANSFER_WAIT_TIMEOUT_MS);

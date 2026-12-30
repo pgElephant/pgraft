@@ -314,6 +314,21 @@ the server log for `pgraft:` messages to find the cause.
   write may still be applied, and so may one whose wait was cancelled.
   Look up the client ID from the timeout warning or the error context in
   `pgraft.command_status` before deciding whether to retry.
+- **Writes over SQL are carried out one after the other.** The background
+  worker waits until a command has been committed and applied before it takes
+  the next one, which keeps them in order. Each takes at least the time of a
+  sync of the raft log on a majority of the members, so that time limits how
+  many the cluster makes per second, and with more sessions each only waits
+  longer. To write more, put several keys in one transaction
+  (`pgraft.kv_txn()`), which is one command, or use the client port, where
+  writes that are under way at the same time can share a sync.
+- The queue of the background worker has room for **100** commands: writes,
+  membership changes and leadership transfers. A session that finds it full
+  waits for its turn, for at most `pgraft.write_timeout`, then fails with the
+  error `the command queue is full`, SQLSTATE `53400`. Its change is not made,
+  nor if the wait is cancelled. The wait for the commit comes after
+  that and has the same limit again. PostgreSQL 17 and later show the wait
+  as `PgraftCommandQueue` in `pg_stat_activity`.
 - Reads (`pgraft.kv_get()`, `pgraft.kv_exists()`,
   `pgraft.kv_list_keys()`, `pgraft.kv_range()`, `pgraft.kv_get_prefix()`
   and the counts) return the state applied on the node you ask.

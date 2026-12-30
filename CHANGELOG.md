@@ -443,6 +443,12 @@ This section lists what differs from 2.1.
   `pgraft.max_request_bytes`, as `pgraft.kv_put()` does. It wrote each of these
   characters with six bytes in the raft entry, so a value of 300 kB could be
   refused as too large (#127).
+- More than 100 sessions can write over SQL at the same time. One that found
+  the command queue full failed at once; it now waits for its turn, for at
+  most `pgraft.write_timeout`, and can be cancelled. The same applies to
+  membership changes and leadership transfers. The documentation says that
+  what is written over SQL is carried out one command after the other, so
+  that more sessions do not write more per second (#128).
 - A node whose dynamic shared memory (`/dev/shm`) is full keeps working, and
   comes back after a restart. The lack of memory was raised as an error past
   the code that handles it: the worker failed again and again while it loaded

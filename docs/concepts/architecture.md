@@ -245,6 +245,8 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 
 ### 2. Throughput
 - Single leader handles all writes
+- Writes over SQL are carried out one after the other; those over the client
+  port that are under way at the same time can share a sync of the raft log
 - Followers can serve read-only queries
 - Every member gets every write, so more members do not make writes faster
 

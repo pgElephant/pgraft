@@ -3,6 +3,7 @@
 
 #include "postgres.h"
 #include "port/atomics.h"
+#include "storage/condition_variable.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "utils/dsa.h"
@@ -179,6 +180,7 @@ typedef struct
 	bool		spare_used[PGRAFT_SPARE_PAYLOADS];
 	char		spare_payloads[PGRAFT_SPARE_PAYLOADS][PGRAFT_SPARE_PAYLOAD_SIZE];
 	struct Latch *worker_latch; /* set when a command is queued, or NULL */
+	ConditionVariable queue_room;	/* sessions waiting for room, in turn */
 
 	/* Fixed-size circular buffer for command status */
 	pgraft_command_t status_commands[MAX_COMMANDS];
@@ -310,6 +312,7 @@ bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, 
 bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
 									const char *spare_payload, size_t payload_len,
 									const char *client_id);
+bool		pgraft_wait_for_queue_room(bool spare_payload);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
 const char *pgraft_spare_payload(void);
 void		pgraft_set_worker_latch(struct Latch *latch);
@@ -405,6 +408,7 @@ void		pgraft_apply_queue_report(void);
 uint32		pgraft_wait_event_worker_main(void);
 uint32		pgraft_wait_event_kv_apply(void);
 uint32		pgraft_wait_event_kv_watch(void);
+uint32		pgraft_wait_event_command_queue(void);
 uint32		pgraft_wait_event_membership_change(void);
 uint32		pgraft_wait_event_leadership_transfer(void);
 

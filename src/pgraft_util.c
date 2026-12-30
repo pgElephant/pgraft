@@ -7,15 +7,23 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "storage/latch.h"
+#include "storage/proclist.h"
 #include "utils/builtins.h"
 #include "utils/palloc.h"
 #include "utils/timestamp.h"
 #include "lib/ilist.h"
 #include "nodes/pg_list.h"
 #include "../include/pgraft_core.h"
+#include "../include/pgraft_guc.h"
 #include "../include/pgraft_json.h"
 
 #include <time.h>
+
+/*
+ * How often a session that waits for room in the command queue looks by
+ * itself, in case the one that was woken for it has ended.
+ */
+#define PGRAFT_QUEUE_ROOM_POLL_MS	250
 
 /*
  * Quote a string as a SQL literal.
@@ -57,7 +65,6 @@ pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, int po
 	/* Check if queue is full */
 	if (state->command_count >= MAX_COMMANDS) {
 		SpinLockRelease(&state->mutex);
-		elog(WARNING, "pgraft: command queue is full, cannot queue new command");
 		return false;
 	}
 
@@ -136,6 +143,91 @@ pgraft_spare_payload(void)
 	return spare_payload_copy;
 }
 
+/* Whether the queue has room, and a spare payload if one is needed */
+static bool
+pgraft_queue_has_room(pgraft_worker_state_t *state, bool spare_payload)
+{
+	bool		room;
+	int			spare = 0;
+
+	SpinLockAcquire(&state->mutex);
+	room = state->command_count < MAX_COMMANDS;
+	if (spare_payload)
+	{
+		while (spare < PGRAFT_SPARE_PAYLOADS && state->spare_used[spare])
+			spare++;
+	}
+	SpinLockRelease(&state->mutex);
+
+	return room && spare < PGRAFT_SPARE_PAYLOADS;
+}
+
+/*
+ * Wait until the command queue has room, for at most pgraft.write_timeout
+ * milliseconds (zero: no limit).  Returns false if there was room at once.
+ *
+ * A caller has queued nothing yet and holds nothing that an error would leak,
+ * so that the wait can be cancelled.  Sessions get their turn in the order in
+ * which they came: the worker wakes the first one for each command that it
+ * takes, and one that comes while others wait goes behind them.  A session
+ * that was woken can end before it uses the room, so the others also look by
+ * themselves now and then.  Nothing is reserved, so the caller has to be ready
+ * to find the queue full again.
+ */
+bool
+pgraft_wait_for_queue_room(bool spare_payload)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	ConditionVariable *cv = &state->queue_room;
+	TimestampTz deadline;
+	bool		first;
+
+	SpinLockAcquire(&cv->mutex);
+	first = proclist_is_empty(&cv->wakeup);
+	SpinLockRelease(&cv->mutex);
+	if (first && pgraft_queue_has_room(state, spare_payload))
+		return false;
+
+	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+										   pgraft_write_timeout);
+	ConditionVariablePrepareToSleep(cv);
+
+	/* Room that was made before this session was in the line woke nobody. */
+	SpinLockAcquire(&cv->mutex);
+	first = cv->wakeup.head == cv->wakeup.tail;
+	SpinLockRelease(&cv->mutex);
+
+	while (!first || !pgraft_queue_has_room(state, spare_payload))
+	{
+		long		sleep_ms = PGRAFT_QUEUE_ROOM_POLL_MS;
+
+		if (pgraft_write_timeout > 0)
+		{
+			TimestampTz now = GetCurrentTimestamp();
+
+			if (now >= deadline)
+			{
+				ConditionVariableCancelSleep();
+				ereport(ERROR,
+						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+						 errmsg("pgraft: the command queue is full"),
+						 errdetail("There was no room for another command within %d ms (pgraft.write_timeout). The change was not made.",
+								   pgraft_write_timeout),
+						 errhint("Commands are carried out one after the other. Let fewer sessions write at the same time, or raise pgraft.write_timeout.")));
+			}
+			sleep_ms = Min(sleep_ms, (long) ((deadline - now + 999) / 1000));
+		}
+
+		/* This also ends the wait at a cancel or termination request. */
+		(void) ConditionVariableTimedSleep(cv, sleep_ms,
+										   pgraft_wait_event_command_queue());
+		first = true;
+	}
+	ConditionVariableCancelSleep();
+
+	return true;
+}
+
 /*
  * Remove command from queue (called by worker)
  * Returns true if command was dequeued, false if queue is empty
@@ -173,6 +265,8 @@ pgraft_dequeue_command(pgraft_command_t *cmd)
 
 	SpinLockRelease(&state->mutex);
 
+	ConditionVariableSignal(&state->queue_room);
+
 	return true;
 }
 
@@ -201,7 +295,8 @@ pgraft_queue_is_empty(void)
  * Add KV command to queue (called by SQL KV functions)
  *
  * The raft entry is at payload, or, if spare_payload is not NULL, there of at
- * most PGRAFT_SPARE_PAYLOAD_SIZE bytes, and is copied.
+ * most PGRAFT_SPARE_PAYLOAD_SIZE bytes, and is copied.  Returns false if there
+ * is no room; see pgraft_wait_for_queue_room().
  */
 bool
 pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
@@ -230,7 +325,6 @@ pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer payload,
 	/* Check if queue is full */
 	if (state->command_count >= MAX_COMMANDS || spare == PGRAFT_SPARE_PAYLOADS) {
 		SpinLockRelease(&state->mutex);
-		elog(WARNING, "pgraft: command queue is full, cannot queue KV command");
 		return false;
 	}
 

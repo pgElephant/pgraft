@@ -4728,6 +4728,19 @@ pgraft_kv_check_leader(void)
 }
 
 /*
+ * Start a write over SQL: raise an error where pgraft_kv_check_leader() does,
+ * and wait for room in the command queue.  That comes before the checks of the
+ * store's size and memory, so that they see what was written meanwhile.
+ */
+static void
+pgraft_kv_begin_write(void)
+{
+	pgraft_kv_check_leader();
+	if (pgraft_wait_for_queue_room(false))
+		pgraft_kv_check_leader();
+}
+
+/*
  * Raise an error if the store has no room for "growth" more bytes.  "what"
  * names the write for the message.
  */
@@ -4770,20 +4783,25 @@ pgraft_kv_queue_payload(COMMAND_TYPE cmd_type, const char *key, char *payload,
 				 errhint("Store a smaller value, or raise pgraft.max_request_bytes on every node.")));
 
 	/* Hand the entry over in shared memory; the worker frees it. */
-	payload_dp = pgraft_kv_alloc(payload_len + 1);
-	if (payload_dp != InvalidDsaPointer)
-		memcpy(dsa_get_address(kv_area, payload_dp), payload, payload_len + 1);
-	else if (!frees_memory || payload_len > PGRAFT_SPARE_PAYLOAD_SIZE)
-		pgraft_kv_refuse_for_memory(what);
-
-	if (!pgraft_queue_kv_command(cmd_type, pgraft_kv_key_excerpt(key),
-								 payload_dp,
-								 payload_dp == InvalidDsaPointer ? payload : NULL,
-								 payload_len, client_id))
+	for (;;)
 	{
+		payload_dp = pgraft_kv_alloc(payload_len + 1);
+		if (payload_dp != InvalidDsaPointer)
+			memcpy(dsa_get_address(kv_area, payload_dp), payload, payload_len + 1);
+		else if (!frees_memory || payload_len > PGRAFT_SPARE_PAYLOAD_SIZE)
+			pgraft_kv_refuse_for_memory(what);
+
+		if (pgraft_queue_kv_command(cmd_type, pgraft_kv_key_excerpt(key),
+									payload_dp,
+									payload_dp == InvalidDsaPointer ? payload : NULL,
+									payload_len, client_id))
+			break;
+
+		/* Others were faster, or have all the spare payloads. */
 		if (payload_dp != InvalidDsaPointer)
 			dsa_free(kv_area, payload_dp);
-		elog(ERROR, "pgraft_kv: failed to queue operation for Raft replication");
+		(void) pgraft_wait_for_queue_room(payload_dp == InvalidDsaPointer);
+		pgraft_kv_check_leader();
 	}
 	pfree(payload);
 }
@@ -4804,7 +4822,7 @@ pgraft_kv_queue_operation(pgraft_kv_op_type_t op_type, const char *key, const ch
 	char	   *what;
 	size_t		payload_len = 0;
 
-	pgraft_kv_check_leader();
+	pgraft_kv_begin_write();
 
 	/* Convert operation type to command type */
 	if (op_type == PGRAFT_KV_PUT) {
@@ -4867,7 +4885,7 @@ pgraft_kv_queue_compaction(int64_t revision, const char *client_id)
 	char	   *payload;
 	size_t		payload_len = 0;
 
-	pgraft_kv_check_leader();
+	pgraft_kv_begin_write();
 
 	pgraft_kv_get_history_stats(&stats);
 	if (revision > stats.revision)
@@ -5064,7 +5082,7 @@ pgraft_kv_queue_txn(const pgraft_kv_txn_t *txn, const char *client_id)
 	int64_t		growth;
 	int64_t		total;
 
-	pgraft_kv_check_leader();
+	pgraft_kv_begin_write();
 	(void) pgraft_kv_attach();
 
 	payload = pgraft_json_create_kv_txn(txn, client_id, &payload_len);
@@ -5127,7 +5145,7 @@ pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
 	char	   *what;
 	size_t		payload_len = 0;
 
-	pgraft_kv_check_leader();
+	pgraft_kv_begin_write();
 	(void) pgraft_kv_attach();
 	what = psprintf("lease " INT64_FORMAT, lease_id);
 
@@ -5159,7 +5177,7 @@ pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
 void
 pgraft_kv_queue_auth(char *payload, size_t payload_len, const char *client_id)
 {
-	pgraft_kv_check_leader();
+	pgraft_kv_begin_write();
 	if (!pgraft_kv_auth_has_memory(payload_len))
 		pgraft_kv_refuse_for_memory("a change of the client users");
 	pgraft_kv_queue_payload(COMMAND_AUTH, "", payload, payload_len, false,

@@ -1553,6 +1553,11 @@ leader. The wait is the same for all of them:
   and `pg_terminate_backend()` end the wait at once with the usual error.
   The `CONTEXT` line of the error names the client ID.
 
+The queue has room for 100 commands. If it is full, the function first waits
+for its turn, also for at most `pgraft.write_timeout`. If that time runs out, or
+the wait is cancelled, the change was not queued and is not made: the error
+then has no `CONTEXT` line with a client ID.
+
 A write returns `false`, or raises an error in the case of a conditional
 write or a transaction, only if it cannot take effect any more. If the
 leader loses the majority while a write waits, the outcome is not known and

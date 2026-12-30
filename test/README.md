@@ -331,6 +331,7 @@ running server.
 | `062_apply_queue.pl` | a restart that replays more entries than the apply queue holds loses none of them, and says in the log that raft waited and not that entries were dropped |
 | `063_low_shared_memory.pl` | a node with 64 MB of dynamic shared memory: writes that need more are refused over SQL and the client port, reads, deletes and compaction go on and make room, no transaction that was applied is reported as unconfirmed, and the node starts without its history, or as soon as it has room for the keys; needs `PGRAFT_SMALL_FS` |
 | `064_low_shared_memory_member.pl` | a member with less memory than the others stops at an entry it has no room for, does not skip it, and has the same store as the others when it gets the memory; needs `PGRAFT_SMALL_FS` |
+| `065_full_queue.pl` | more sessions write than the command queue has room for: they wait for their turn and every write is confirmed, in the order of its session; with the background worker held up, one that waits can be cancelled and gives up after `pgraft.write_timeout`, and its change is not made |
 | `070_chaos.pl` | random faults, several at a time, while clients read and write on every node; the recorded history is linearizable, and at the end all nodes hold the same data and every confirmed write; see [below](#random-faults) |
 
 `042_etcd_compat.pl` runs the `etcd` in `PATH`, and
