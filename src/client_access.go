@@ -246,6 +246,23 @@ func (a clientAccess) checkWrite(k keySpan) error {
 	return nil
 }
 
+// checkPut and checkDelete check a write.  One that returns what was there
+// before, with prev_kv, reads as well.
+func (a clientAccess) checkPut(r *putRequest) error {
+	return a.checkReplace(keySpan{key: r.key}, r.prevKV)
+}
+
+func (a clientAccess) checkDelete(r *deleteRequest) error {
+	return a.checkReplace(r.keySpan, r.prevKV)
+}
+
+func (a clientAccess) checkReplace(k keySpan, prevKV bool) error {
+	if err := a.checkWrite(k); err != nil || !prevKV {
+		return err
+	}
+	return a.checkRead(k)
+}
+
 // checkTxn checks a transaction whole: a compare reads, also in a nested
 // transaction, and it does not matter which branch will be taken.
 func (a clientAccess) checkTxn(r *txnRequest) error {
@@ -261,9 +278,9 @@ func (a clientAccess) checkTxn(r *txnRequest) error {
 			case op.read != nil:
 				err = a.checkRead(op.read.keySpan)
 			case op.put != nil:
-				err = a.checkWrite(keySpan{key: op.put.key})
+				err = a.checkPut(op.put)
 			case op.delete != nil:
-				err = a.checkWrite(op.delete.keySpan)
+				err = a.checkDelete(op.delete)
 			case op.txn != nil:
 				err = a.checkTxn(op.txn)
 			}

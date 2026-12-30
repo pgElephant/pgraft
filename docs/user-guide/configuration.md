@@ -553,8 +553,9 @@ effect on a member as soon as the member has applied it. No restart is needed.
 
 A user has a password, or none if it uses a certificate, and any number of
 roles. A role has permissions, each to `read`, `write` or `readwrite` one key,
-the keys with a prefix or a range of keys. The role `root` may do everything
-and need not be added.
+the keys with a prefix or a range of keys. With `write` alone a client cannot
+have a write return what it replaced or deleted (`prev_kv`). The role `root`
+may do everything and need not be added.
 
 ```sql
 SELECT pgraft.auth_user_add('root', 'a long random password');

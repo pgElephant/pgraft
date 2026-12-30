@@ -223,6 +223,10 @@ to reading, or to the keys with a prefix.
 [Users and Roles in the Store](configuration.md#users-and-roles-in-the-store)
 has the rules, and what to do if nobody can log in any more.
 
+A put or a delete with `prev_kv`, also in a transaction, returns values that
+were there before. As in etcd it needs the permission to read the keys as well
+as the one to write them.
+
 ```bash
 api=http://127.0.0.1:2379/v3/auth
 curl $api/user/add -d '{"name": "root", "password": "secret"}'

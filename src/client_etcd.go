@@ -386,7 +386,7 @@ func (s *clientServer) put(ctx context.Context, user string, r *putRequest) (*pu
 		return nil, err
 	}
 	access := s.cfg.auth.accessOf(user)
-	if err := access.checkWrite(keySpan{key: r.key}); err != nil {
+	if err := access.checkPut(r); err != nil {
 		return nil, err
 	}
 	resp, header, err := s.single(ctx, access, txnOperation{put: r})
@@ -415,7 +415,7 @@ func (s *clientServer) deleteRange(ctx context.Context, user string, r *deleteRe
 		return nil, err
 	}
 	access := s.cfg.auth.accessOf(user)
-	if err := access.checkWrite(op.delete.keySpan); err != nil {
+	if err := access.checkDelete(r); err != nil {
 		return nil, err
 	}
 	resp, header, err := s.single(ctx, access, op)

@@ -425,6 +425,9 @@ This section lists what differs from 2.1.
   above that, so raft did not start any more. Such a log can be read now, and
   a record that could not be read back is refused before it replaces the log
   (#124).
+- A put or a delete with `prev_kv` on the client port needs the permission to
+  read the keys, as in etcd, also in a transaction. A user of the store whose
+  role allowed only writing could get the values it replaced or deleted.
 - The client port takes values with many `<`, `>` or `&` up to
   `pgraft.max_request_bytes`, as `pgraft.kv_put()` does. It wrote each of these
   characters with six bytes in the raft entry, so a value of 300 kB could be

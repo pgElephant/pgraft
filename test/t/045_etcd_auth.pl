@@ -7,6 +7,7 @@ use strict;
 use warnings FATAL => 'all';
 
 use EtcdClient qw(b64 unb64 prefix_end);
+use JSON::PP ();
 use Pgraft2xState ();
 use PgraftCluster qw(wait_until);
 use PostgreSQL::Test::Cluster;
@@ -171,8 +172,21 @@ grant('read');
 is(rights(), 'read', 'read');
 grant('write');
 is(rights(), 'write delete lease', 'write');
+
+# What a write replaced or deleted is for those who may read it.
+ok($root->put('app/old', 'old'), 'a value');
+my %old = (key => b64('app/old'), prev_kv => JSON::PP::true);
+refused($app, '/v3/kv/put', { %old, value => b64('new') }, $denied, 'a put with prev_kv needs the right to read');
+refused($app, '/v3/kv/deleterange', { prefix('app/'), prev_kv => JSON::PP::true }, $denied, 'and so does a delete');
+refused($app, '/v3/kv/txn', { success => [ { request_put => { %old, value => b64('new') } } ] }, $denied,
+	'and a transaction');
+refused($app, '/v3/kv/txn', { failure => [ { request_txn => { success => [ { request_delete_range => {%old} } ] } } ] },
+	$denied, 'and a nested one');
+is($root->get('app/old'), 'old', 'nothing was written');
 grant('readwrite');
 is(rights(), 'read write delete lease', 'both');
+is(unb64(ok_call($app, '/v3/kv/put', { %old, value => b64('new') }, 'a put with prev_kv')->{prev_kv}{value}),
+	'old', 'with both it gets the value');
 revoke();
 is(rights(), '', 'neither');
 grant('readwrite');

@@ -20,6 +20,7 @@ import (
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 type testUser struct {
@@ -386,6 +387,84 @@ func TestAuthRequests(t *testing.T) {
 		wantStatus(t, c.path+c.body[:2], status, body, http.StatusBadRequest)
 		if !strings.Contains(body, c.want) {
 			t.Errorf("%s %s answered %s", c.path, c.body, body)
+		}
+	}
+}
+
+// A write that returns what was there before needs the right to read it.
+func TestAuthPrevKVReads(t *testing.T) {
+	roles := []testRole{
+		{"writer", []authPermission{perm(permWrite, "a/", "a0")}},
+		{"both", []authPermission{perm(permReadWrite, "a/", "a0")}},
+		{"half", []authPermission{perm(permWrite, "a/", "a0"), perm(permRead, "a/k", "")}}}
+	users := []testUser{{"writer", "s", 3, []string{"writer"}}, {"both", "s", 4, []string{"both"}}, {"half", "s", 5, []string{"half"}}}
+	useAuthData(t, authData(5, true, roles, users))
+	f := startEtcd(t, clientSettings{}, noStore)
+	conn := dialGRPC(t, f.url, insecure.NewCredentials())
+	kv := etcdserverpb.NewKVClient(conn)
+
+	put := func(prev bool) *etcdserverpb.PutRequest {
+		return &etcdserverpb.PutRequest{Key: []byte("a/k"), Value: []byte("v"), PrevKv: prev}
+	}
+	del := func(prev bool) *etcdserverpb.DeleteRangeRequest {
+		return &etcdserverpb.DeleteRangeRequest{Key: []byte("a/"), RangeEnd: []byte("a0"), PrevKv: prev}
+	}
+	putOp := func(prev bool) *etcdserverpb.RequestOp {
+		return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestPut{RequestPut: put(prev)}}
+	}
+	delOp := func(prev bool) *etcdserverpb.RequestOp {
+		return &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestDeleteRange{RequestDeleteRange: del(prev)}}
+	}
+	nested := func(op *etcdserverpb.RequestOp) *etcdserverpb.TxnRequest {
+		return &etcdserverpb.TxnRequest{Failure: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestTxn{
+			RequestTxn: &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{op}}}}}}
+	}
+	call := func(ctx context.Context, m any) (err error) {
+		switch m := m.(type) {
+		case *etcdserverpb.PutRequest:
+			_, err = kv.Put(ctx, m)
+		case *etcdserverpb.DeleteRangeRequest:
+			_, err = kv.DeleteRange(ctx, m)
+		case *etcdserverpb.TxnRequest:
+			_, err = kv.Txn(ctx, m)
+		}
+		return err
+	}
+
+	key, end := `"key":"`+b64("a/k")+`"`, `"key":"`+b64("a/")+`","range_end":"`+b64("a0")+`"`
+	prev := `,"prev_kv":true`
+	nestedBody := func(op string) string {
+		return `{"failure":[{"request_txn":{"success":[{` + op + `}]}}]}`
+	}
+	for _, c := range []struct {
+		what, path, body string
+		message          any
+		allowed          string // the users that may
+	}{
+		{"put", "put", `{` + key + `}`, put(false), "writer both half"},
+		{"put, prev_kv", "put", `{` + key + prev + `}`, put(true), "both half"},
+		{"delete", "deleterange", `{` + end + `}`, del(false), "writer both half"},
+		{"delete, prev_kv", "deleterange", `{` + end + prev + `}`, del(true), "both"},
+		{"nested put", "txn", nestedBody(`"request_put":{` + key + `}`), nested(putOp(false)), "writer both half"},
+		{"nested put, prev_kv", "txn", nestedBody(`"request_put":{` + key + prev + `}`), nested(putOp(true)), "both half"},
+		{"nested delete", "txn", nestedBody(`"request_delete_range":{` + end + `}`), nested(delOp(false)), "writer both half"},
+		{"nested delete, prev_kv", "txn", nestedBody(`"request_delete_range":{` + end + prev + `}`), nested(delOp(true)), "both"},
+	} {
+		for _, user := range []string{"writer", "both", "half"} {
+			// Only whether it is refused matters, not the outcome.
+			allowed := strings.Contains(c.allowed, user)
+			before := len(f.raft.entries)
+			got, body := f.call("POST", "/v3/kv/"+c.path, c.body, basicAuth(user, "s"))
+			if (got == http.StatusForbidden) == allowed {
+				t.Errorf("%s by %s: status %d (%s)", c.what, user, got, body)
+			}
+			err := call(grpcContext(t, "authorization", basicAuth(user, "s")), c.message)
+			if (status.Code(err) == codes.PermissionDenied) == allowed {
+				t.Errorf("%s by %s over gRPC: %v", c.what, user, err)
+			}
+			if !allowed && len(f.raft.entries) != before {
+				t.Errorf("%s by %s was refused, but proposed", c.what, user)
+			}
 		}
 	}
 }
