@@ -1681,6 +1681,14 @@ SELECT queue_depth, retry_index, retry_attempts FROM pgraft.apply_queue_status;
 after a failure (`NULL` if none); no later entry is applied until it
 succeeds.
 
+`dropped_too_large` counts committed entries that this node had to skip;
+each is reported in the server log with a warning. No entry is dropped
+because the queue is full or because the worker is not ready yet: raft
+waits, and `dropped_queue_full` and `dropped_no_worker` are always 0. They
+are there for queries written for 2.x, where a wait for a full queue was
+counted as a drop. The server log says when raft had to wait for a full
+queue, as it may for a moment while a restarted node replays its raft log.
+
 ---
 
 ### `pgraft.get_stats()`

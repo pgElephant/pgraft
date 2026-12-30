@@ -443,6 +443,12 @@ This section lists what differs from 2.1.
   `pgraft.max_request_bytes`, as `pgraft.kv_put()` does. It wrote each of these
   characters with six bytes in the raft entry, so a value of 300 kB could be
   refused as too large (#127).
+- A full apply queue is not reported as dropped entries any more. Raft waits
+  until there is room, and nothing is lost, but the server log had a warning
+  about dropped committed entries, for example after a restart that replayed
+  more than 1000 of them, and `pgraft.apply_queue_status` counted them in
+  `dropped_queue_full`. The log now says that raft waited, and the column is
+  always 0 (#130).
 - A write over SQL no longer waits for the next round of the background
   worker, which began ten times a second and took one command each time.
   A queued command wakes the worker, which carries out all that are waiting,
