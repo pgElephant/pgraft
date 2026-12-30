@@ -263,6 +263,12 @@ curl -u root:secret $api/user/list -d '{}'
 - A request may be as large as `pgraft.max_request_bytes` allows for the
   raft entry it becomes. Keys and values that are not UTF-8 text take a
   third more room in it.
+- The ranges and `prev_kv` of one write or transaction return at most 128 MB
+  together, and a range on its own at most 512 MB, with less than 100 bytes for
+  each key counted in. A larger answer is refused with code 8
+  (`ResourceExhausted`). A write has then been carried out all the same, and
+  the message says so and gives its revision; if nothing was changed it says
+  that. Read large ranges in parts, with `limit`.
 - Every transaction goes through raft, also one that only reads.
 - A lease ID must be positive, and an ID that pgraft chooses is random. A
   new leader gives every lease its full time to live again, as in etcd.

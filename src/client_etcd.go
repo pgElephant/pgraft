@@ -219,6 +219,9 @@ func storeError(err error) error {
 			return errLeaseExists
 		case workerDenied:
 			return errPermissionDenied
+		case workerTooLarge:
+			// The message says whether a write was carried out.
+			return &apiError{code: codeResourceExhausted, message: "pgraft: " + e.message}
 		}
 		if refused := authErrors[e.status-workerAuth]; refused != nil {
 			return refused

@@ -429,7 +429,11 @@ pgraft_apply_post_txn_result(const char *client_id,
 {
 	char	   *response;
 
-	/* Without the responses the backend reports that it does not know. */
+	/* Without the responses it can at least be told which branch was taken. */
+	if (txn_result->too_large)
+		pgraft_kv_post_result(client_id, txn_result->succeeded,
+							  txn_result->revision, NULL);
+	/* Without anything the backend reports that it does not know. */
 	if (txn_result->incomplete)
 		return;
 

@@ -1654,15 +1654,32 @@ pgraft_kv_locate_range_locked(pgraft_kv_store_t *store,
 }
 
 /*
+ * Take the size of a copy of an entry from *room, if there is a limit.
+ * Returns false, with *room negative, if there is not enough of it.
+ */
+static bool
+pgraft_kv_take_room(int64_t *room, const pgraft_kv_entry_t *entry, bool keys_only)
+{
+	if (room == NULL)
+		return true;
+	*room -= (int64_t) sizeof(pgraft_kv_item_t) + entry->key_len +
+		(keys_only ? 0 : entry->value_len);
+	return *room >= 0;
+}
+
+/*
  * Fill *result, but for its revision, from the entries of a range.  flags
  * are for palloc_extended(); with MCXT_ALLOC_NO_OOM, returns false if memory
- * runs out.  Caller holds the store lock.
+ * runs out.  room is NULL or how many bytes the result may have, and is
+ * reduced by what it has; returns false with *room negative if that is not
+ * enough.  Caller holds the store lock.
  */
 static bool
 pgraft_kv_collect_range_locked(pgraft_kv_store_t *store,
 							   const pgraft_kv_range_t *range,
 							   int64_t limit, bool keys_only, bool count_only,
-							   int flags, pgraft_kv_range_result_t *result)
+							   int flags, int64_t *room,
+							   pgraft_kv_range_result_t *result)
 {
 	dsa_pointer *index;
 	int64_t		first;
@@ -1682,12 +1699,24 @@ pgraft_kv_collect_range_locked(pgraft_kv_store_t *store,
 		result->more = true;
 	}
 
+	/* Find out before copying anything. */
+	index = pgraft_kv_index(store);
+	if (room != NULL)
+	{
+		int64_t		i;
+
+		for (i = 0; i < n; i++)
+		{
+			if (!pgraft_kv_take_room(room, pgraft_kv_entry_at(index[first + i]), keys_only))
+				return false;
+		}
+	}
+
 	result->items = palloc_extended((Size) n * sizeof(pgraft_kv_item_t),
 									flags | MCXT_ALLOC_HUGE);
 	if (result->items == NULL)
 		return false;
 
-	index = pgraft_kv_index(store);
 	while (result->nitems < n)
 	{
 		if (!pgraft_kv_copy_item(pgraft_kv_entry_at(index[first + result->nitems]),
@@ -1749,14 +1778,14 @@ pgraft_kv_past_key_cmp(const void *a, const void *b)
  * A key that has not changed since is what it is now.  For one that has, the
  * first change after that revision has the entry it replaced, if any.  So
  * the keys of the range as it stands are merged with the changed ones, which
- * costs a pass over the later events and not over the whole history.  Caller
- * holds the store lock.
+ * costs a pass over the later events and not over the whole history.  room is
+ * as for pgraft_kv_collect_range_locked().  Caller holds the store lock.
  */
-static void
+static bool
 pgraft_kv_collect_past_locked(pgraft_kv_store_t *store,
 							  const pgraft_kv_range_t *range,
 							  const pgraft_kv_range_options_t *options,
-							  pgraft_kv_range_result_t *result)
+							  int64_t *room, pgraft_kv_range_result_t *result)
 {
 	pgraft_kv_history_t *history = &store->history;
 	dsa_pointer *index = pgraft_kv_index(store);
@@ -1836,6 +1865,8 @@ pgraft_kv_collect_past_locked(pgraft_kv_store_t *store,
 			result->more = true;
 			continue;
 		}
+		if (!pgraft_kv_take_room(room, entry, options->keys_only))
+			break;
 		if (result->nitems >= nalloc)
 		{
 			nalloc = Max(nalloc * 2, 64);
@@ -1851,6 +1882,7 @@ pgraft_kv_collect_past_locked(pgraft_kv_store_t *store,
 	}
 
 	pfree(changed);
+	return room == NULL || *room >= 0;
 }
 
 /*
@@ -1866,6 +1898,8 @@ pgraft_kv_read_range(const pgraft_kv_range_t *range,
 					 pgraft_kv_range_result_t *result)
 {
 	pgraft_kv_store_t *store = pgraft_kv_get_store();
+	int64_t		left = options->max_bytes;
+	int64_t    *room = left > 0 ? &left : NULL;
 	int			rc = PGRAFT_KV_OK;
 
 	memset(result, 0, sizeof(*result));
@@ -1882,13 +1916,14 @@ pgraft_kv_read_range(const pgraft_kv_range_t *range,
 		rc = PGRAFT_KV_PAST_REVISION;
 	else if (options->revision > 0 && options->revision < store->revision)
 	{
-		pgraft_kv_collect_past_locked(store, range, options, result);
+		if (!pgraft_kv_collect_past_locked(store, range, options, room, result))
+			rc = PGRAFT_KV_TOO_LARGE;
 		result->revision = options->revision;
 	}
-	else
-		(void) pgraft_kv_collect_range_locked(store, range, options->limit,
-											  options->keys_only,
-											  options->count_only, 0, result);
+	else if (!pgraft_kv_collect_range_locked(store, range, options->limit,
+											 options->keys_only,
+											 options->count_only, 0, room, result))
+		rc = PGRAFT_KV_TOO_LARGE;
 	LWLockRelease(store->lock);
 
 	if (rc == PGRAFT_KV_OK)
@@ -4962,6 +4997,8 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	int			next = 0;
 	int			i;
 	int64_t		nevents = 0;
+	int64_t		room = PGRAFT_KV_TXN_MAX_RESULT;
+	MemoryContext items_cxt = NULL;
 	bool		found;
 	bool		succeeded;
 	bool		changed = false;
@@ -4984,6 +5021,10 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	chosen = palloc(sizeof(pgraft_kv_step_t *) * maxops);
 	result->responses = palloc0(sizeof(pgraft_kv_txn_response_t) * maxops);
 	pgraft_kv_txn_list_steps(txn, steps, &next);
+	if (want_items)
+		items_cxt = AllocSetContextCreate(CurrentMemoryContext,
+										  "pgraft transaction result",
+										  ALLOCSET_DEFAULT_SIZES);
 
 	LWLockAcquire(store->lock, LW_EXCLUSIVE);
 
@@ -5061,18 +5102,26 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 		/*
 		 * What the operation reads: the entries of a range, or those that a
 		 * put or a delete is about to end.  Without the copy, for want of
-		 * memory or of anyone to give it to, the store is still right; only
-		 * this node's answer is lost.
+		 * memory or of anyone to give it to, or because it is too large, the
+		 * store is still right; only this node's answer is lost.  Then the
+		 * rest need not be copied either.
 		 */
 		if (op->type == PGRAFT_KV_GET || op->want_prev)
 		{
 			resp->keys_only = op->keys_only;
-			if (!want_items ||
-				!pgraft_kv_collect_range_locked(store, &step->range, op->limit,
-												op->keys_only, op->count_only,
-												MCXT_ALLOC_NO_OOM,
-												&resp->range))
+			if (!want_items)
 				result->incomplete = true;
+			if (!result->incomplete)
+			{
+				MemoryContext old_cxt = MemoryContextSwitchTo(items_cxt);
+
+				result->incomplete =
+					!pgraft_kv_collect_range_locked(store, &step->range, op->limit,
+													op->keys_only, op->count_only,
+													MCXT_ALLOC_NO_OOM, &room,
+													&resp->range);
+				MemoryContextSwitchTo(old_cxt);
+			}
 		}
 
 		switch (op->type)
@@ -5116,8 +5165,19 @@ pgraft_kv_txn_apply(const pgraft_kv_txn_t *txn, int64_t log_index,
 	result->succeeded = succeeded;
 	result->revision = store->revision;
 	result->nresponses = nops;
+	result->changed = changed;
+	result->too_large = room < 0;
 
 	LWLockRelease(store->lock);
+
+	/* An answer that nobody gets must not take memory any longer. */
+	if (result->incomplete)
+	{
+		for (i = 0; i < nops; i++)
+			memset(&result->responses[i].range, 0, sizeof(pgraft_kv_range_result_t));
+		if (items_cxt != NULL)
+			MemoryContextDelete(items_cxt);
+	}
 	if (changed)
 		ConditionVariableBroadcast(&store->revision_cv);
 

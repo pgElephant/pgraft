@@ -365,6 +365,8 @@ typedef struct pgraft_kv_range_options
 	 * read as far back as the history goes.
 	 */
 	int64_t		revision;
+
+	int64_t		max_bytes;		/* refuse a larger result; 0: no limit */
 } pgraft_kv_range_options_t;
 
 /* What a read of a range found, all in one state of the store */
@@ -551,6 +553,15 @@ typedef struct pgraft_kv_txn
 #define PGRAFT_KV_TXN_MAX_OPS	128
 
 /*
+ * Most bytes that the reads of one transaction may return, together.  They
+ * are copied while the store is locked, and several times more on their way
+ * out, so this is far less than the 1 GB that a StringInfo can hold.  It is
+ * twice the largest pgraft.max_request_bytes, so that a put can always return
+ * what it replaced.
+ */
+#define PGRAFT_KV_TXN_MAX_RESULT	((int64_t) 128 * 1024 * 1024)
+
+/*
  * What one operation of the branch taken did.  range holds what a
  * PGRAFT_KV_GET found, and for a put or a delete with want_prev the entries
  * it replaced or deleted; its revision is not set.
@@ -579,6 +590,8 @@ typedef struct pgraft_kv_txn_result
 	int			nresponses;
 	pgraft_kv_txn_response_t *responses;
 	bool		incomplete;		/* responses could not be copied out */
+	bool		too_large;		/* because of PGRAFT_KV_TXN_MAX_RESULT */
+	bool		changed;		/* the store is not what it was */
 } pgraft_kv_txn_result_t;
 
 /*
@@ -596,6 +609,7 @@ typedef struct pgraft_kv_txn_result
 /* A read asked for a revision this node does not have */
 #define PGRAFT_KV_FUTURE_REVISION	(-5)	/* not reached yet */
 #define PGRAFT_KV_PAST_REVISION		(-6)	/* no longer kept */
+#define PGRAFT_KV_TOO_LARGE			(-11)	/* more than max_bytes */
 
 /*
  * SQLSTATE for a revision that has been compacted away.  It is pgraft's own,
@@ -729,7 +743,8 @@ void		pgraft_kv_range_after(pgraft_kv_range_t *range, const char *key);
  * Read a range out of one state of the store.  Returns PGRAFT_KV_OK and fills
  * *result, whose items are palloc'd, or returns PGRAFT_KV_FUTURE_REVISION or
  * PGRAFT_KV_PAST_REVISION with only result->revision, the store's own, and
- * result->oldest_revision set.
+ * result->oldest_revision set.  PGRAFT_KV_TOO_LARGE says that the result would
+ * have more than options->max_bytes.
  */
 int			pgraft_kv_read_range(const pgraft_kv_range_t *range,
 								 const pgraft_kv_range_options_t *options,
@@ -824,7 +839,9 @@ void		pgraft_kv_queue_lease(int cmd_type, int64_t lease_id, int64_t ttl,
  *
  * pgraft_kv_txn_apply() applies a committed transaction and fills *result,
  * whose contents are palloc'd.  Unless want_items is set its reads are
- * skipped, and the result is marked incomplete if it has any.
+ * skipped, and the result is marked incomplete if it has any.  So it is if
+ * they return more than PGRAFT_KV_TXN_MAX_RESULT, on this node alone: what the
+ * transaction does to the store is not affected.
  * Returns PGRAFT_KV_OK, PGRAFT_KV_REJECTED or PGRAFT_KV_NO_LEASE for a
  * transaction every node refuses alike, or PGRAFT_KV_NO_MEMORY, in which case nothing was changed.
  */

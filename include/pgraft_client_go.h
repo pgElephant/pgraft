@@ -39,6 +39,7 @@
 #define PGRAFT_CLIENT_LEASE_EXISTS	8	/* a grant of a lease there is */
 #define PGRAFT_CLIENT_DENIED		9	/* it would touch keys it may not */
 #define PGRAFT_CLIENT_LONG_KEY		10	/* a member lacks support for the key */
+#define PGRAFT_CLIENT_TOO_LARGE		11	/* the answer; a write was carried out */
 #define PGRAFT_CLIENT_AUTH			40	/* plus one of the codes below */
 
 /* Why a change of the users and roles, or a write under them, was refused */

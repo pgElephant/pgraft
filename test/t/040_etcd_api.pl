@@ -150,6 +150,22 @@ my $markup = '<a>&</a>' x 60_000;
 ok(client($follower)->put('markup', $markup), 'put of a large value of markup');
 ok((client($third)->get('markup') // '') eq $markup, 'another member has it');
 
+# An answer of more than 128 MB is refused, by the member that was asked alone,
+# and the error says whether the request took effect.
+ok(client($third)->put('large', 'x' x 1_100_000), 'a large value');
+my @reads = ({ request_range => { key => b64('large') } }) x 127;
+my ($too_large, $said) = client($follower)->call('/v3/kv/txn',
+	{ success => [ { request_put => { key => b64('marker'), value => b64('1') } }, @reads ] });
+is("$too_large $said->{code}", '429 8', 'a transaction that returns too much');
+like($said->{message}, qr/^pgraft: the request was carried out as revision \d+, but its result is larger than 128 MB$/,
+	'the error says that it was carried out');
+is(client($_)->get('marker'), 1, "node$_ has applied it") foreach $cluster->nodes;
+($too_large, $said) = client($follower)->call('/v3/kv/txn', { success => [ @reads, $reads[0] ] });
+is($said->{message}, 'pgraft: the request changed nothing, and its result is larger than 128 MB',
+	'or that it changed nothing');
+($too_large) = client($follower)->call('/v3/kv/txn', { success => [ @reads[0 .. 9] ] });
+is($too_large, 200, 'a smaller one is answered');
+
 # Watches: on a follower, of changes made on another one.
 my $watch = client($follower)->watch(
 	{ key => b64('w/'), range_end => b64(prefix_end('w/')), prev_kv => JSON::PP::true });

@@ -30,6 +30,12 @@
 #include "../include/pgraft_json.h"
 #include "../include/pgraft_kv.h"
 
+/*
+ * Most bytes that a read of one range returns.  In the form in which it is
+ * sent, with the lengths of the strings, it still fits a StringInfo.
+ */
+#define PGRAFT_CLIENT_MAX_RANGE		((int64_t) 512 * 1024 * 1024)
+
 static void
 send_string(StringInfo buf, const char *data, size_t len)
 {
@@ -111,6 +117,7 @@ pgraft_client_range(const char *data, size_t len, StringInfo answer)
 	options.revision = pq_getmsgint64(&msg);
 	options.keys_only = pq_getmsgbyte(&msg) != 0;
 	options.count_only = pq_getmsgbyte(&msg) != 0;
+	options.max_bytes = PGRAFT_CLIENT_MAX_RANGE;
 
 	get_key_range(&msg, &range);
 
@@ -126,6 +133,10 @@ pgraft_client_range(const char *data, size_t len, StringInfo answer)
 			appendStringInfo(answer, "revision " INT64_FORMAT " is no longer kept",
 							 options.revision);
 			return PGRAFT_CLIENT_COMPACTED;
+		case PGRAFT_KV_TOO_LARGE:
+			appendStringInfo(answer, "the range is larger than %d MB; read fewer keys at a time",
+							 (int) (PGRAFT_CLIENT_MAX_RANGE / (1024 * 1024)));
+			return PGRAFT_CLIENT_TOO_LARGE;
 		default:
 			appendStringInfoString(answer, "the store cannot be read");
 			return PGRAFT_CLIENT_FAILED;
@@ -337,7 +348,9 @@ pgraft_client_check_write(const char *data, size_t len, StringInfo answer)
  *   response := byte type (PGRAFT_KV_PUT ...), int64 deleted,
  *               byte succeeded, int32 nested, range
  *
- * With another status it is the reason why the entry was refused.
+ * With PGRAFT_CLIENT_TOO_LARGE the entry was carried out as well, but its
+ * outcome is only a message that says so.  With another status it is the
+ * reason why the entry was refused.
  *
  * The entry has been applied, so nothing here may fail it: an ERROR, which
  * can only be for lack of memory, is reported to the client instead.
@@ -354,6 +367,22 @@ pgraft_client_post_outcome(const char *client_id, int status, const char *reason
 		if (reason == NULL)
 			reason = "";
 		pgraft_go_client_outcome(client_id, status, reason, strlen(reason));
+		return;
+	}
+	if (result->too_large)
+	{
+		int			max_mb = (int) (PGRAFT_KV_TXN_MAX_RESULT / (1024 * 1024));
+		char		message[160];
+
+		if (result->changed)
+			snprintf(message, sizeof(message),
+					 "the request was carried out as revision " INT64_FORMAT ", but its result is larger than %d MB",
+					 (int64) result->revision, max_mb);
+		else
+			snprintf(message, sizeof(message),
+					 "the request changed nothing, and its result is larger than %d MB",
+					 max_mb);
+		pgraft_go_client_outcome(client_id, PGRAFT_CLIENT_TOO_LARGE, message, strlen(message));
 		return;
 	}
 

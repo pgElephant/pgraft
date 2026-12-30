@@ -528,6 +528,13 @@ func TestEtcdLeases(t *testing.T) {
 	if want := `{"type":"lease_revoke","lease_id":42}`; f.raft.lastEntry() != want {
 		t.Errorf("revoke: entry %s", f.raft.lastEntry())
 	}
+	f.raft.writeErr = &workerError{status: workerTooLarge, message: "the request was carried out"}
+	status, body = f.call("POST", "/v3/kv/txn", `{}`, "")
+	wantStatus(t, "an outcome that is too large", status, body, http.StatusTooManyRequests)
+	if want := `{"error":"pgraft: the request was carried out","code":8,"message":"pgraft: the request was carried out"}`; body != want {
+		t.Errorf("an outcome that is too large: %s", body)
+	}
+
 	f.raft.writeErr = &workerError{status: workerNoLease}
 	status, body = f.call("POST", "/v3/lease/revoke", `{"ID":"41"}`, "")
 	wantStatus(t, "revoke of no lease", status, body, http.StatusNotFound)

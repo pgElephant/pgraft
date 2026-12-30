@@ -172,3 +172,15 @@ SELECT pgraft.kv_revision() - :rev0 AS revision, count(k) AS keys
   FROM json_array_elements_text(pgraft.kv_list_keys()::json) AS k
  WHERE k = 'k' OR k LIKE 'regress\_txn/%';
 DROP FUNCTION pg_temp.complaint(jsonb);
+-- Reads that return more than 128 MB: the transaction is applied, but there is
+-- no result.  A smaller one after it is not affected.
+SELECT pgraft.kv_put('regress_txn/large', repeat('x', 1100000));
+SELECT pgraft.kv_txn(jsonb_build_object('success',
+           jsonb_build_array(jsonb_build_object('op', 'put', 'key', 'regress_txn/marker', 'value', 'applied')) ||
+           (SELECT jsonb_agg(jsonb_build_object('op', 'range', 'key', 'regress_txn/large'))
+              FROM generate_series(1, 127)))) IS NULL AS no_result;
+SELECT pgraft.kv_get('regress_txn/marker') AS marker;
+SELECT length(pgraft.kv_txn(jsonb_build_object('success',
+           (SELECT jsonb_agg(jsonb_build_object('op', 'range', 'key', 'regress_txn/large'))
+              FROM generate_series(1, 2))))::text) > 2200000 AS has_result;
+SELECT deleted FROM pgraft.kv_delete_prefix('regress_txn/');

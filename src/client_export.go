@@ -39,6 +39,7 @@ const (
 	workerLeaseExists = C.PGRAFT_CLIENT_LEASE_EXISTS
 	workerDenied      = C.PGRAFT_CLIENT_DENIED
 	workerLongKey     = C.PGRAFT_CLIENT_LONG_KEY
+	workerTooLarge    = C.PGRAFT_CLIENT_TOO_LARGE
 	workerAuth        = C.PGRAFT_CLIENT_AUTH // plus one of the reasons below
 )
 

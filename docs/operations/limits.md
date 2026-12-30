@@ -268,6 +268,11 @@ the server log for `pgraft:` messages to find the cause.
   value that is not UTF-8 text takes a third more room of
   `pgraft.max_request_bytes`. What else differs from etcd is listed under
   [etcd API](../user-guide/etcd-api.md#differences-from-etcd).
+- What the operations of one transaction or write over the client port
+  return, `prev_kv` included, can have at most 128 MB together, and a range
+  at most 512 MB, counted as for `pgraft.kv_txn()` (see
+  [Key/Value Store](#keyvalue-store)). The copies are made in the memory of
+  the background worker.
 - Writes through the client port are refused while a member takes part in the
   cluster that has not announced that it supports them; see
   [etcd API](../user-guide/etcd-api.md#every-member-has-to-support-the-api).
@@ -354,10 +359,13 @@ the server log for `pgraft:` messages to find the cause.
 - A transaction takes at most **128** compares and **128** operations in
   each branch, and may not put a key twice in one branch, or put a key
   that the branch also deletes. A compare names one key; a delete or a
-  read may cover a range. What the reads of a transaction return is one
-  `jsonb` value, which cannot hold more than 256 MB. Beyond that the
-  transaction still takes effect, but the caller gets an error instead of
-  the result. The whole transaction is one raft entry, so it must fit in
+  read may cover a range. What the reads of a transaction return can have
+  at most **128 MB** together: the keys, the values and less than 100 bytes
+  for each key. Beyond that the transaction still takes effect on every
+  member, but the caller gets `NULL` and a warning that says which branch
+  was taken. The result is one `jsonb` value, which cannot hold more than
+  256 MB; escapes can make it larger than that, and the caller then gets an
+  error. The whole transaction is one raft entry, so it must fit in
   `pgraft.max_request_bytes`, and the store must have room for the puts
   of either branch.
 - The time to live of a lease is between one and a half times

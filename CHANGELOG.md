@@ -425,6 +425,13 @@ This section lists what differs from 2.1.
   above that, so raft did not start any more. Such a log can be read now, and
   a record that could not be read back is refused before it replaces the log
   (#124).
+- What the reads of one transaction return is limited to 128 MB, `prev_kv` on
+  the client port included. A transaction can read a range 128 times, and each
+  read was copied in the background worker, so a small request could take many
+  times the memory of the store, and a client whose answer passed 1 GB was
+  told that the request had timed out. The transaction still takes effect,
+  and the error, or for `pgraft.kv_txn()` a warning, says what it did. A range
+  over the client port returns at most 512 MB.
 - Once the users in the store are enabled, a client certificate with a common
   name that only the password file has no longer lets a client in without the
   password. As documented, the name has to be a user in the store or have a

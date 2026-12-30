@@ -486,9 +486,18 @@ replicate_kv_txn(const pgraft_kv_txn_t *txn, bool *succeeded, int64_t *revision,
 									&cmd))
 	{
 		case PGRAFT_WAIT_APPLIED:
-			if (pgraft_kv_take_result(client_id, succeeded, revision, response) &&
-				*response != NULL)
-				return KV_OUTCOME_APPLIED;
+			if (pgraft_kv_take_result(client_id, succeeded, revision, response))
+			{
+				if (*response != NULL)
+					return KV_OUTCOME_APPLIED;
+				ereport(WARNING,
+						(errmsg("pgraft_kv: the transaction was applied, but its result is too large"),
+						 errdetail("The \"%s\" operations were carried out.",
+								   *succeeded ? "success" : "failure"),
+						 errhint("What a transaction reads can have at most %d MB.",
+								 (int) (PGRAFT_KV_TXN_MAX_RESULT / (1024 * 1024)))));
+				return KV_OUTCOME_UNKNOWN;
+			}
 			ereport(WARNING,
 					(errmsg("pgraft_kv: the transaction was applied, but its result is not available"),
 					 errhint("Read the keys it touched to see which branch was taken.")));

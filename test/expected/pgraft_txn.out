@@ -321,3 +321,43 @@ SELECT pgraft.kv_revision() - :rev0 AS revision, count(k) AS keys
 (1 row)
 
 DROP FUNCTION pg_temp.complaint(jsonb);
+-- Reads that return more than 128 MB: the transaction is applied, but there is
+-- no result.  A smaller one after it is not affected.
+SELECT pgraft.kv_put('regress_txn/large', repeat('x', 1100000));
+ kv_put 
+--------
+ t
+(1 row)
+
+SELECT pgraft.kv_txn(jsonb_build_object('success',
+           jsonb_build_array(jsonb_build_object('op', 'put', 'key', 'regress_txn/marker', 'value', 'applied')) ||
+           (SELECT jsonb_agg(jsonb_build_object('op', 'range', 'key', 'regress_txn/large'))
+              FROM generate_series(1, 127)))) IS NULL AS no_result;
+WARNING:  pgraft_kv: the transaction was applied, but its result is too large
+DETAIL:  The "success" operations were carried out.
+HINT:  What a transaction reads can have at most 128 MB.
+ no_result 
+-----------
+ t
+(1 row)
+
+SELECT pgraft.kv_get('regress_txn/marker') AS marker;
+ marker  
+---------
+ applied
+(1 row)
+
+SELECT length(pgraft.kv_txn(jsonb_build_object('success',
+           (SELECT jsonb_agg(jsonb_build_object('op', 'range', 'key', 'regress_txn/large'))
+              FROM generate_series(1, 2))))::text) > 2200000 AS has_result;
+ has_result 
+------------
+ t
+(1 row)
+
+SELECT deleted FROM pgraft.kv_delete_prefix('regress_txn/');
+ deleted 
+---------
+       2
+(1 row)
+

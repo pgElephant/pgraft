@@ -950,7 +950,9 @@ not exist, raises an error and changes nothing.
 A transaction takes at most 128 compares and 128 operations in each
 branch. Its raft entry is bounded by `pgraft.max_request_bytes`, and the
 store must have room under `pgraft.quota_backend_bytes` for the puts of
-either branch. See [Limits](../operations/limits.md#keyvalue-store).
+either branch. If its reads find more than 128 MB together, the transaction
+still takes effect, and the result is `NULL` with a warning that says which
+branch was taken. See [Limits](../operations/limits.md#keyvalue-store).
 
 !!! note "Leader Only"
     Must be called on the leader node.
