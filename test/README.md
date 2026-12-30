@@ -56,6 +56,13 @@ peer protocol, that of 2.x for example, is refused, and what each side says.
 together, that an announcement changed on the way fails the handshake, when the
 leader raises the version, and when a feature may be used.
 
+`checkpoint_test.go` covers the snapshots that replace the raft log while raft
+goes on saving to it. After every save the log is read back as if the node had
+crashed there, and must have everything saved so far. A snapshot from the
+leader, a stop, and a write, sync or rename that fails come in the middle. In a
+raft cluster inside the test process, a leader whose disk needs several
+election timeouts for a snapshot must stay the leader and go on committing.
+
 `snapshot_transfer_test.go` covers snapshots sent in chunks, between a
 leader and a member joined by a connection that the test slows down or
 breaks: a large store over a slow connection with heartbeats in between, a

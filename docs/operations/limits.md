@@ -155,6 +155,15 @@ is slightly behind can catch up from the log instead of receiving a
 full snapshot. The leader also takes a snapshot when a new member needs
 one and the last snapshot is older than the change that added it.
 
+Each member writes the snapshot, with the entries that are kept, to a new
+file in `pgraft.data_dir`, which then replaces its raft log. That needs
+room for a second copy of the store. Heartbeats, elections and writes go on
+meanwhile, and the old file stays the log until the new one is complete, so
+a crash loses nothing. The log is not compacted any further until then. If
+the file cannot be written, for example because the disk is full, the server
+log says so, the raft log stays as it was, and a new snapshot is taken after
+30 seconds at the earliest.
+
 A snapshot is sent in chunks of 16 kB over the connection that also
 carries heartbeats and log entries, which go out between the chunks. The
 leader sends only as far ahead of what the follower has confirmed as the

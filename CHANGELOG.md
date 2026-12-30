@@ -410,6 +410,12 @@ This section lists what differs from 2.1.
 
 ### Fixed
 
+- A snapshot of a large store no longer makes the leader step down. Raft
+  waited while the raft log was replaced by one that begins with the snapshot,
+  and the store was written twice for that. With a few hundred megabytes this
+  took longer than the election timeout, on all members at about the same
+  time. The new log is now written once and next to raft, which goes on saving
+  to the old one until the new one is complete (#126).
 - A proposal that another member passes on can no longer stop a node from
   taking part in raft. If it arrived while the node knew no leader, the node
   read no further message of the others, heartbeats and votes included, until

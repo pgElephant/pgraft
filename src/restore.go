@@ -27,6 +27,7 @@ package main
 // every other message until it knows the other side's.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -173,11 +174,9 @@ func checkRestore(dataDir string, r restoreRequest, joining, force bool, storeIn
 }
 
 // seedSnapshot makes a snapshot the whole state of an empty storage: every
-// entry up to its index is committed, and its configuration is conf.
+// entry up to its index is committed, and its configuration is conf.  Raft is
+// not running yet, so nothing else uses the storage.
 func seedSnapshot(st *PersistentStorage, conf raftpb.ConfState, index uint64, image []byte) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
 	if hs, cs, err := st.MemoryStorage.InitialState(); err != nil {
 		return err
 	} else if last, err := st.MemoryStorage.LastIndex(); err != nil {
@@ -189,9 +188,6 @@ func seedSnapshot(st *PersistentStorage, conf raftpb.ConfState, index uint64, im
 	const term = 1
 	snap := raftpb.Snapshot{Data: image, Metadata: raftpb.SnapshotMetadata{
 		Index: index, Term: term, ConfState: conf}}
-	if err := checkWALSnapshotSize(snap); err != nil {
-		return fmt.Errorf("the store in it, %d bytes, is too large: %w", len(image), err)
-	}
 	if err := st.MemoryStorage.ApplySnapshot(snap); err != nil {
 		return err
 	}
@@ -200,7 +196,8 @@ func seedSnapshot(st *PersistentStorage, conf raftpb.ConfState, index uint64, im
 	}
 	// The file is renamed into place, so after a crash there is either all of
 	// this or nothing, and then the next start does it again.
-	return st.checkpointLocked()
+	_, err := st.checkpoint(context.Background(), nil, 0)
+	return err
 }
 
 // startOrigin settles the origin of this member and, with restore set, gives

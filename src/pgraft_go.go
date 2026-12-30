@@ -185,11 +185,14 @@ type PersistentStorage struct {
 	dataDir string
 	nodeID  uint64
 
-	mu     sync.Mutex // serializes writers of the log file
-	wal    *os.File   // open for appending
-	size   int64      // length of the valid log
-	broken error      // set once the log can no longer be trusted
-	closed bool       // set by Close
+	mu       sync.Mutex // serializes writers of the log file
+	wal      *os.File   // open for appending
+	size     int64      // length of the valid log
+	broken   error      // set once the log can no longer be trusted
+	closed   bool       // set by Close
+	received uint64     // number of snapshots stored by SaveReady
+
+	checkpointMu sync.Mutex // held for a whole checkpoint, and taken before mu
 }
 
 // StorageState is the layout of the JSON state file that this storage
@@ -564,11 +567,12 @@ func syncDir(dir string) error {
 //
 // Replaying the records in order into an empty MemoryStorage rebuilds it:
 // entries overwrite conflicting ones exactly as Append does, and a snapshot
-// record discards everything before it.  When the log is compacted or a
-// snapshot is taken, the file is rewritten as a checkpoint - one snapshot
-// record, the HardState and the remaining entries - into a temporary file
-// that is synced and renamed over the old one, so the file stays bounded and
-// a crash leaves either the old or the new one.
+// record discards everything before it.  When a snapshot is taken, the file is
+// rewritten as a checkpoint - one snapshot record, the remaining entries and
+// the HardState, followed by what was saved while that was being written -
+// into a temporary file that is synced and renamed over the old one, so the
+// file stays bounded and a crash leaves either the old or the new one.  See
+// checkpoint().
 //
 // On startup a damaged record is a hard error, except at the very end of the
 // file: a record that runs past the end, or a final record whose CRC does
@@ -877,6 +881,11 @@ func (ps *PersistentStorage) open() error {
 	path := ps.walPath()
 	legacy := ps.getStatePath()
 
+	// A crash can leave an unfinished checkpoint, which may be large.
+	if err := os.Remove(path + ".tmp"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil:
@@ -908,7 +917,7 @@ func (ps *PersistentStorage) open() error {
 			if err := ps.loadLegacyJSON(); err != nil {
 				return fmt.Errorf("cannot migrate %s: %v", legacy, err)
 			}
-			if err := ps.checkpointLocked(); err != nil {
+			if _, err := ps.checkpoint(context.Background(), nil, 0); err != nil {
 				return fmt.Errorf("cannot migrate %s: %v", legacy, err)
 			}
 			if err := retireLegacyState(legacy, ps.dataDir); err != nil {
@@ -962,7 +971,7 @@ func (ps *PersistentStorage) writeWAL(buf []byte) error {
 		return ps.broken
 	}
 	if ps.wal == nil {
-		return errors.New("raft log is closed")
+		return errLogClosed
 	}
 	if len(buf) == 0 {
 		return nil
@@ -1018,6 +1027,7 @@ func (ps *PersistentStorage) SaveReady(snap raftpb.Snapshot, entries []raftpb.En
 		if err := ps.MemoryStorage.ApplySnapshot(snap); err != nil && err != raft.ErrSnapOutOfDate {
 			return err
 		}
+		ps.received++
 	}
 	if len(entries) > 0 {
 		if err := ps.MemoryStorage.Append(entries); err != nil {
@@ -1048,128 +1058,393 @@ func (ps *PersistentStorage) ApplySnapshot(snapshot raftpb.Snapshot) error {
 	return ps.SaveReady(snapshot, nil, raftpb.HardState{})
 }
 
-// CreateSnapshot takes a snapshot of the in-memory storage and checkpoints
-// the log so that the snapshot survives a restart.
+// CreateSnapshot takes a snapshot without compacting the log.  It and Compact
+// stand in front of the methods of MemoryStorage, which would change nothing
+// on disk.
 func (ps *PersistentStorage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (raftpb.Snapshot, error) {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
-	// Before the snapshot is in memory, from where every later checkpoint
-	// would take it.
-	if err := checkWALSnapshotSize(raftpb.Snapshot{Data: data, Metadata: raftpb.SnapshotMetadata{
-		Index: i, Term: math.MaxUint64, ConfState: *cs}}); err != nil {
-		return raftpb.Snapshot{}, err
-	}
-
-	snap, err := ps.MemoryStorage.CreateSnapshot(i, cs, data)
-	if err != nil {
-		return snap, err
-	}
-	if err := ps.checkpointLocked(); err != nil {
-		return snap, fmt.Errorf("failed to persist snapshot: %w", err)
-	}
-	return snap, nil
+	return ps.checkpoint(context.Background(), &raftpb.Snapshot{Data: data,
+		Metadata: raftpb.SnapshotMetadata{Index: i, ConfState: *cs}}, 0)
 }
 
-// Compact discards the log up to compactIndex and checkpoints it.
+// Compact discards the log up to compactIndex.
 func (ps *PersistentStorage) Compact(compactIndex uint64) error {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
-	if err := ps.MemoryStorage.Compact(compactIndex); err != nil {
+	if first, err := ps.FirstIndex(); err != nil {
 		return err
+	} else if compactIndex < first {
+		return raft.ErrCompacted
 	}
-	if err := ps.checkpointLocked(); err != nil {
-		return fmt.Errorf("failed to persist after compaction: %w", err)
-	}
-	return nil
+	_, err := ps.checkpoint(context.Background(), nil, compactIndex)
+	return err
 }
 
-// checkpointLocked rewrites the log from the in-memory storage: a snapshot
-// record for the base and the latest snapshot, the HardState, and every
-// entry still held.  The new file is synced and renamed over the old one.
-func (ps *PersistentStorage) checkpointLocked() error {
-	if ps.broken != nil {
-		return ps.broken
-	}
-	if ps.closed {
-		return errors.New("raft log is closed")
-	}
+const (
+	// checkpointSyncBytes is how much of a checkpoint is written between two
+	// syncs.  Left to one sync at the end, the file system would have the
+	// whole store to write at once, and a sync of the log would wait for it.
+	checkpointSyncBytes = 8 << 20
 
+	// checkpointWriteBytes is how much is written between two looks at
+	// whether the checkpoint is still wanted.
+	checkpointWriteBytes = 1 << 20
+
+	// checkpointTailBytes is how much of the log may be left to copy while
+	// writers wait, and checkpointTailRounds how often a checkpoint tries to
+	// get below that before it lets them wait for more.
+	checkpointTailBytes  = 64 << 10
+	checkpointTailRounds = 10
+)
+
+// checkpointIO holds the steps of a checkpoint that can fail.  Tests replace
+// them.
+var checkpointIO = struct {
+	write   func(f *os.File, p []byte) (int, error)
+	sync    func(f *os.File) error
+	rename  func(from, to string) error
+	syncDir func(dir string) error
+}{(*os.File).Write, (*os.File).Sync, os.Rename, syncDir}
+
+// checkpointWriter writes the file of a checkpoint in pieces, until ctx ends.
+type checkpointWriter struct {
+	ctx      context.Context
+	file     *os.File
+	size     int64
+	unsynced int
+}
+
+func (w *checkpointWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		if err := w.ctx.Err(); err != nil {
+			return written, err
+		}
+		n, err := checkpointIO.write(w.file, p[:min(len(p), checkpointWriteBytes)])
+		written += n
+		w.size += int64(n)
+		w.unsynced += n
+		if err != nil {
+			return written, err
+		}
+		p = p[n:]
+		if w.unsynced >= checkpointSyncBytes {
+			if err := w.sync(); err != nil {
+				return written, err
+			}
+		}
+	}
+	return written, nil
+}
+
+func (w *checkpointWriter) sync() error {
+	w.unsynced = 0
+	return checkpointIO.sync(w.file)
+}
+
+// checkpointState is what a checkpoint starts with: the state of the storage
+// at one moment, with the new snapshot in it and without what is compacted.
+type checkpointState struct {
+	baseIndex uint64
+	baseTerm  uint64
+	snap      raftpb.Snapshot
+	entries   []raftpb.Entry
+	hs        raftpb.HardState
+}
+
+// checkpointStateLocked collects the state.  It copies neither the snapshot
+// nor the entries: MemoryStorage never changes either in place.
+func (ps *PersistentStorage) checkpointStateLocked(snap *raftpb.Snapshot, compactTo uint64) (checkpointState, error) {
+	var c checkpointState
 	ms := ps.MemoryStorage
+
 	first, err := ms.FirstIndex()
 	if err != nil {
-		return err
+		return c, err
 	}
 	last, err := ms.LastIndex()
 	if err != nil {
-		return err
+		return c, err
 	}
-	baseIndex := first - 1
-	baseTerm, err := ms.Term(baseIndex)
-	if err != nil {
-		return err
+	if c.snap, err = ms.Snapshot(); err != nil {
+		return c, err
 	}
-	snap, err := ms.Snapshot()
-	if err != nil {
-		return err
+	if snap != nil {
+		if snap.Metadata.Index <= c.snap.Metadata.Index {
+			return c, raft.ErrSnapOutOfDate
+		}
+		c.snap = *snap
+		if c.snap.Metadata.Term, err = ms.Term(snap.Metadata.Index); err != nil {
+			return c, err
+		}
 	}
-	hs, _, err := ms.InitialState()
-	if err != nil {
-		return err
+	if err := checkWALSnapshotSize(c.snap); err != nil {
+		return c, err
 	}
 
-	var buf []byte
-	if buf, err = walSnapshotRecord(buf, baseIndex, baseTerm, snap); err != nil {
-		return err
+	// The log always reaches back to the snapshot.
+	c.baseIndex = max(first-1, min(compactTo, c.snap.Metadata.Index))
+	if c.baseTerm, err = ms.Term(c.baseIndex); err != nil {
+		return c, err
 	}
-	if last >= first {
+	if last > c.baseIndex {
 		// maxSize must be unbounded, or Entries returns a single entry.
-		entries, err := ms.Entries(first, last+1, math.MaxUint64)
-		if err != nil {
-			return err
-		}
-		if buf, err = walEntryRecords(buf, entries); err != nil {
-			return err
+		if c.entries, err = ms.Entries(c.baseIndex+1, last+1, math.MaxUint64); err != nil {
+			return c, err
 		}
 	}
-	if !raft.IsEmptyHardState(hs) {
-		if buf, err = walHardStateRecord(buf, hs); err != nil {
-			return err
-		}
-	}
+	c.hs, _, err = ms.InitialState()
+	return c, err
+}
 
-	path := ps.walPath()
-	tmp := path + ".tmp"
-	if err := writeFileSync(tmp, buf, 0600); err != nil {
-		recordPersistenceFailure(err)
+// write writes the records of the state.
+func (c *checkpointState) write(w io.Writer) error {
+	if err := writeWALSnapshot(w, c.baseIndex, c.baseTerm, c.snap); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		recordPersistenceFailure(err)
-		return err
+	var buf []byte
+	for entries := c.entries; len(entries) > 0; {
+		n, size := 0, 0
+		for n < len(entries) && size < checkpointWriteBytes {
+			size += entries[n].Size()
+			n++
+		}
+		var err error
+		if buf, err = walEntryRecords(buf[:0], entries[:n]); err != nil {
+			return err
+		}
+		if _, err := w.Write(buf); err != nil {
+			return err
+		}
+		entries = entries[n:]
 	}
-	if err := syncDir(ps.dataDir); err != nil {
-		ps.broken = fmt.Errorf("raft log directory could not be synced and must be recovered by a restart: %v", err)
-		recordPersistenceFailure(err)
-		return ps.broken
+	if raft.IsEmptyHardState(c.hs) {
+		return nil
 	}
-
-	// The old file handle points at the replaced file.
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	buf, err := walHardStateRecord(nil, c.hs)
 	if err != nil {
-		ps.broken = fmt.Errorf("cannot reopen the raft log after a checkpoint: %v", err)
-		return ps.broken
+		return err
 	}
-	if ps.wal != nil {
-		ps.wal.Close()
+	_, err = w.Write(buf)
+	return err
+}
+
+// writeWALSnapshot writes the record that walSnapshotRecord returns, without
+// a copy of the snapshot's data, which can be most of the memory there is.
+func writeWALSnapshot(w io.Writer, baseIndex, baseTerm uint64, snap raftpb.Snapshot) error {
+	if err := checkWALSnapshotSize(snap); err != nil {
+		return err
 	}
-	ps.wal, ps.size = f, int64(len(buf))
-	persistenceSucceeded()
+	data := snap.Data
+	snap.Data = nil
+	metadata, err := snap.Marshal()
+	if err != nil {
+		return err
+	}
+
+	start := []byte{walSnapshot}
+	start = binary.BigEndian.AppendUint64(start, baseIndex)
+	start = binary.BigEndian.AppendUint64(start, baseTerm)
+	if data != nil {
+		start = append(start, 1<<3|2) // field 1 of raftpb.Snapshot, bytes
+		start = binary.AppendUvarint(start, uint64(len(data)))
+	}
+
+	var crc uint32
+	length := 0
+	for _, part := range [][]byte{start, data, metadata} {
+		crc = crc32.Update(crc, walCRCTable, part)
+		length += len(part)
+	}
+	header := binary.BigEndian.AppendUint32(nil, uint32(length))
+	header = binary.BigEndian.AppendUint32(header, crc)
+	for _, part := range [][]byte{header, start, data, metadata} {
+		if _, err := w.Write(part); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// Close syncs and closes the log.
+// checkpoint takes a snapshot, unless snap is nil, and discards the log up to
+// compactTo, though never beyond the snapshot, by replacing the log file with
+// a shorter one.  It returns the snapshot the storage then has.  The term in
+// snap is filled in here.
+//
+// The file holds the whole store and can take seconds to write.  SaveReady
+// must not wait for that, since without it raft can do nothing, so it goes on
+// appending to the old file meanwhile:
+//
+//  1. With mu held, note the state in memory and the length of the file.
+//     SaveReady changes both under mu, so the state is what the file up to
+//     that length says.
+//  2. Without mu, write the state to a temporary file and sync it.
+//  3. Copy what has been appended to the old file since.  The records can be
+//     copied as they are: replayed after the state they lead to the same
+//     result as in the old file.  Only complete, synced records lie within
+//     ps.size.  Repeat this until little is left.
+//  4. With mu held, copy and sync the rest, rename the file over the old one,
+//     sync the directory, append to the new file from now on, and make the
+//     same change in memory.
+//
+// Raft is told that something is saved only when SaveReady has returned, and
+// then it is in the old file.  That is the log until the rename, and nothing
+// is added to it between the copy of the rest and the rename, so both files
+// hold everything acknowledged at the moment one replaces the other.  A crash
+// or an error before the rename leaves the old file, and no change in memory.
+// If the directory cannot be synced it is not known which of the two a crash
+// would leave.  Both are complete then, but would not be after another write,
+// so none is accepted.
+//
+// A snapshot received from the leader makes the one being taken obsolete.
+// SaveReady has then stored it in the old file, which stays.
+func (ps *PersistentStorage) checkpoint(ctx context.Context, snap *raftpb.Snapshot, compactTo uint64) (raftpb.Snapshot, error) {
+	ps.checkpointMu.Lock()
+	defer ps.checkpointMu.Unlock()
+
+	result, err := ps.writeCheckpoint(ctx, snap, compactTo)
+	if err != nil && ctx.Err() == nil && err != raft.ErrSnapOutOfDate {
+		recordPersistenceFailure(err)
+	}
+	return result, err
+}
+
+func (ps *PersistentStorage) writeCheckpoint(ctx context.Context, snap *raftpb.Snapshot, compactTo uint64) (raftpb.Snapshot, error) {
+	var none raftpb.Snapshot
+	path := ps.walPath()
+	tmp := path + ".tmp"
+
+	// Step 1.  There is no old file yet when a node is migrated.
+	ps.mu.Lock()
+	state, old, err := ps.startCheckpointLocked(snap, compactTo)
+	copied, received := ps.size, ps.received
+	ps.mu.Unlock()
+	if old != nil {
+		defer old.Close()
+	}
+	if err != nil {
+		return none, err
+	}
+
+	// Step 2.
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_APPEND|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return none, err
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			file.Close()
+			os.Remove(tmp)
+		}
+	}()
+	w := &checkpointWriter{ctx: ctx, file: file}
+	if err := state.write(w); err != nil {
+		return none, err
+	}
+	if err := w.sync(); err != nil {
+		return none, err
+	}
+
+	// Step 3.
+	copyUpTo := func(end int64) error {
+		if old == nil || end == copied {
+			return nil
+		}
+		n, err := io.Copy(w, io.NewSectionReader(old, copied, end-copied))
+		if err != nil {
+			return err
+		}
+		if n != end-copied {
+			return errors.New("the raft log is shorter than it should be")
+		}
+		copied = end
+		return w.sync()
+	}
+	for i := 0; i < checkpointTailRounds; i++ {
+		ps.mu.Lock()
+		end := ps.size
+		ps.mu.Unlock()
+		if end-copied <= checkpointTailBytes {
+			break
+		}
+		if err := copyUpTo(end); err != nil {
+			return none, err
+		}
+	}
+
+	// Step 4.
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	switch {
+	case ps.broken != nil:
+		return none, ps.broken
+	case ps.closed:
+		return none, errLogClosed
+	case ps.received != received:
+		return none, raft.ErrSnapOutOfDate
+	}
+	if err := copyUpTo(ps.size); err != nil {
+		return none, err
+	}
+	if err := checkpointIO.rename(tmp, path); err != nil {
+		// Over a network the rename can have been carried out all the same.
+		if ps.wal != nil && !sameFile(ps.wal, path) {
+			ps.broken = fmt.Errorf("the raft log was replaced and must be recovered by a restart: %v", err)
+		}
+		return none, err
+	}
+	renamed = true
+	if ps.wal != nil {
+		ps.wal.Close()
+	}
+	ps.wal, ps.size = file, w.size
+	if err := checkpointIO.syncDir(ps.dataDir); err != nil {
+		ps.broken = fmt.Errorf("raft log directory could not be synced and must be recovered by a restart: %v", err)
+		return none, ps.broken
+	}
+
+	if snap != nil {
+		if _, err := ps.MemoryStorage.CreateSnapshot(snap.Metadata.Index,
+			&snap.Metadata.ConfState, snap.Data); err != nil {
+			return none, err
+		}
+	}
+	if err := ps.MemoryStorage.Compact(state.baseIndex); err != nil && err != raft.ErrCompacted {
+		return none, err
+	}
+	persistenceSucceeded()
+	return state.snap, nil
+}
+
+// startCheckpointLocked is step 1 of checkpoint().  It returns the state and
+// the log file, open for reading, or nil if there is none.
+func (ps *PersistentStorage) startCheckpointLocked(snap *raftpb.Snapshot, compactTo uint64) (checkpointState, *os.File, error) {
+	if ps.broken != nil {
+		return checkpointState{}, nil, ps.broken
+	}
+	if ps.closed {
+		return checkpointState{}, nil, errLogClosed
+	}
+	state, err := ps.checkpointStateLocked(snap, compactTo)
+	if err != nil || ps.wal == nil {
+		return state, nil, err
+	}
+	old, err := os.Open(ps.walPath())
+	return state, old, err
+}
+
+// sameFile says whether f is still the file at path.
+func sameFile(f *os.File, path string) bool {
+	have, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	want, err := os.Stat(path)
+	return err == nil && os.SameFile(have, want)
+}
+
+var errLogClosed = errors.New("raft log is closed")
+
+// Close syncs and closes the log.  A checkpoint that is still being written
+// is dropped.
 func (ps *PersistentStorage) Close() error {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -3493,6 +3768,8 @@ func raftProcessingLoop() {
 		case rd := <-raftNode.Ready():
 			debugLog("DEBUG - Received Ready message from Raft node")
 			processReady(rd)
+		case result := <-checkpointDone:
+			finishCheckpoint(result)
 		case <-retimeWake:
 		case <-poll:
 		}
@@ -3681,11 +3958,8 @@ func processReady(rd raft.Ready) {
 
 	// 7. Snapshot and compact once enough entries have accumulated.
 	//
-	// Nothing used to call CreateSnapshot() or Compact() on the live path, so
-	// the log grew without bound - and because saveToDisk() rewrites the whole
-	// log as indented JSON on every append, that made each write progressively
-	// more expensive. Truncating behind the applied index keeps both the file
-	// and the per-write cost bounded.
+	// Without that the log would grow without bound.  The writing is done
+	// elsewhere, see startCheckpoint().
 	maybeCompactLog()
 	status = raftNode.Status() // Get updated status after Advance
 	debugLog("post-advance raft status: state=%s, term=%d, lead=%d",
@@ -6861,9 +7135,9 @@ func currentConfState() (raftpb.ConfState, bool) {
 // key/value store may still be some way behind.  So a snapshot is not taken
 // at appliedIndex directly.  Instead a request is put in the apply queue
 // right behind entry M; the worker reaches it with exactly the entries up to
-// M applied, serializes the store and hands the image back, and the next
-// Ready turns it into a raft snapshot at M with the configuration as it was
-// at M, and compacts the log behind it.
+// M applied, serializes the store and hands the image back, and after the next
+// Ready a checkpoint is started that turns it into a raft snapshot at M with
+// the configuration as it was at M, and compacts the log behind it.
 //
 // snapshotRequestIndex is the index of the request outstanding, or 0, and
 // snapshotRequestConf the configuration at that index.  Both are used only by
@@ -6924,8 +7198,8 @@ func memberSnapshotDue(members []uint64, applied uint64) bool {
 	return false
 }
 
-// maybeCompactLog turns a state machine image the worker produced into a
-// snapshot and compacts the log behind it, and asks for a new image once
+// maybeCompactLog starts to turn a state machine image the worker produced into
+// a snapshot and to compact the log behind it, and asks for a new image once
 // snapshotThreshold entries have been applied since the last snapshot, or a
 // member needs a snapshot that lists it.
 //
@@ -6944,6 +7218,9 @@ func requestSnapshotIfDue() {
 	threshold := atomic.LoadUint64(&snapshotThreshold)
 	forMember := memberSnapshotDue(snapshotWanted, applied)
 	snapshotWanted = nil
+	if checkpointRunning || time.Now().Before(checkpointRetryAt) {
+		return
+	}
 	if !forMember && !snapshotDue(applied, snapshotLastIndex, threshold, replayEnd) {
 		return
 	}
@@ -6979,8 +7256,12 @@ func requestSnapshotIfDue() {
 }
 
 // collectSnapshot takes the state machine image the worker produced, if any,
-// stores it as a raft snapshot and compacts the log behind it.
+// and starts to store it as a raft snapshot.
 func collectSnapshot() {
+	if checkpointRunning {
+		return
+	}
+
 	var cIndex C.ulonglong
 	var cLen C.ulong
 
@@ -6988,50 +7269,90 @@ func collectSnapshot() {
 	if p == nil {
 		return
 	}
-	data := C.GoBytes(unsafe.Pointer(p), C.int(cLen))
-	C.free(unsafe.Pointer(p))
 	index := uint64(cIndex)
 
 	if index != snapshotRequestIndex {
 		debugLog("discarding a state machine image at index %d, superseded", index)
+		C.free(unsafe.Pointer(p))
 		return
 	}
-	confState := snapshotRequestConf
 	snapshotRequestIndex = 0
-
-	snapshot, err := raftStorage.CreateSnapshot(index, &confState, data)
-	if err != nil {
-		// A newer snapshot, received from the leader, is already in place.
-		if err == raft.ErrSnapOutOfDate {
-			return
-		}
-		logError("failed to create snapshot at index %d: %v", index, err)
-		return
-	}
-
-	snapshotLastIndex = snapshot.Metadata.Index
-
-	replicationState.replicationMutex.Lock()
-	replicationState.lastSnapshotIndex = snapshot.Metadata.Index
-	replicationState.replicationMutex.Unlock()
 
 	// Keep a tail of pgraft.max_log_entries entries so a slightly lagging
 	// follower can still be caught up with an append rather than a full
-	// snapshot transfer.  The log is never compacted beyond the snapshot,
-	// which is what the state machine image covers.
+	// snapshot transfer.
 	keepEntries := uint64(C.pgraft_log_keep_entries_from_go())
 
-	if compactIndex, ok := compactionIndex(snapshot.Metadata.Index, keepEntries); ok {
-		if err := raftStorage.Compact(compactIndex); err != nil &&
-			err != raft.ErrCompacted {
-			logError("failed to compact log to index %d: %v", compactIndex, err)
+	startCheckpoint(raftCtx, index, snapshotRequestConf, keepEntries, func() []byte {
+		defer C.free(unsafe.Pointer(p))
+		return C.GoBytes(unsafe.Pointer(p), C.int(cLen))
+	})
+}
+
+// A checkpoint of the raft log is written by a goroutine of its own, one at a
+// time, because raft's heartbeats, entries and votes go through the Ready loop
+// and must not wait for a write of the whole store.  See checkpoint() for how
+// the log stays complete meanwhile.
+//
+// checkpointRunning and checkpointRetryAt are used only by the Ready loop.
+var (
+	checkpointRunning bool
+	checkpointRetryAt time.Time // after a failure no snapshot is taken until then
+	checkpointDone    = make(chan checkpointResult, 1)
+)
+
+// checkpointRetryDelay is how long a failed checkpoint is not tried again.  It
+// takes up to the size of the store on a disk that may just be full.
+const checkpointRetryDelay = 30 * time.Second
+
+type checkpointResult struct {
+	index     uint64
+	compacted uint64 // the log was compacted up to here; 0 if it was not
+	size      int
+	err       error
+}
+
+// startCheckpoint stores what image returns as the raft snapshot at index and
+// compacts the log up to keep entries behind it.  The Ready loop calls it, and
+// receives the result on checkpointDone.
+func startCheckpoint(ctx context.Context, index uint64, conf raftpb.ConfState, keep uint64, image func() []byte) {
+	checkpointRunning = true
+	storage := raftStorage
+	runGoroutine(func() {
+		data := image()
+		compactTo, _ := compactionIndex(index, keep)
+		_, err := storage.checkpoint(ctx, &raftpb.Snapshot{Data: data,
+			Metadata: raftpb.SnapshotMetadata{Index: index, ConfState: conf}}, compactTo)
+		checkpointDone <- checkpointResult{index: index, compacted: compactTo, size: len(data), err: err}
+	})
+}
+
+// finishCheckpoint takes note of how a checkpoint ended.
+func finishCheckpoint(r checkpointResult) {
+	checkpointRunning = false
+	if r.err != nil {
+		// A newer snapshot, received from the leader, is already in place.
+		if r.err == raft.ErrSnapOutOfDate || stopping() {
 			return
 		}
+		checkpointRetryAt = time.Now().Add(checkpointRetryDelay)
+		logError("failed to store the snapshot at index %d, not trying again for %v: %v",
+			r.index, checkpointRetryDelay, r.err)
+		return
+	}
+
+	// A snapshot from the leader may have been stored since.
+	snapshotLastIndex = max(snapshotLastIndex, r.index)
+
+	replicationState.replicationMutex.Lock()
+	replicationState.lastSnapshotIndex = r.index
+	replicationState.replicationMutex.Unlock()
+
+	if r.compacted > 0 {
 		logInfo("snapshotted at index %d (%d bytes of state) and compacted log to %d",
-			snapshot.Metadata.Index, len(data), compactIndex)
+			r.index, r.size, r.compacted)
 	} else {
-		logInfo("snapshotted at index %d (%d bytes of state)",
-			snapshot.Metadata.Index, len(data))
+		logInfo("snapshotted at index %d (%d bytes of state)", r.index, r.size)
 	}
 }
 
