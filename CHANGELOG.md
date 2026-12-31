@@ -8,7 +8,8 @@ version.
 
 ## [Unreleased]
 
-Development of pgraft 3.0.  `main` carries extension version 3.0; 2.x is
+pgraft 3.0, which has not been released yet.  It is prepared on the
+`V3_STABLE` branch; `main` carries extension version 4.0, and 2.x is
 maintained on the `V2_STABLE` branch.
 
 This section lists what differs from 2.2.
@@ -949,7 +950,7 @@ libraries must be reloaded together), but callers have to be updated too.
 - Comprehensive error handling and logging
 - Production-ready quality and testing
 
-[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.2...HEAD
+[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.2...V3_STABLE
 [2.2]: https://github.com/pgElephant/pgraft/compare/v2.1...v2.2
 [2.1]: https://github.com/pgElephant/pgraft/compare/v2.0...v2.1
 [2.0]: https://github.com/pgElephant/pgraft/compare/v1.0...v2.0
