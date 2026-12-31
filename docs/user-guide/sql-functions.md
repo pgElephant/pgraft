@@ -111,8 +111,11 @@ SELECT pgraft.add_node(4, '192.168.1.104', 7001);
 
 **Returns:** `boolean` - `true` once the change has been applied, `false`
 if it failed (a warning gives the reason), or `NULL` if no outcome was
-reported within 30 seconds; the change may still take effect, and
-`pgraft.command_status` shows it. Adding a node that is already a member
+reported within 30 seconds; a change that has been begun may still take effect, and
+`pgraft.command_status` shows it. A change that has not been
+begun when the wait ends, also because the statement is cancelled or the
+session ends, is withdrawn and will not be made; after 30 seconds the
+function then returns `false`. Adding a node that is already a member
 returns `true`, so the call can be retried.
 
 The new member must be started with `pgraft.initial_cluster_state =

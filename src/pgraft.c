@@ -927,10 +927,12 @@ pgraft_main(Datum main_arg)
 		if (pgraft_dequeue_command(&cmd))
 		{
 			MemoryContext cmd_ctx = CurrentMemoryContext;
+			bool		withdrawn;
 
 			elog(LOG, "pgraft: worker processing command %d for node %d", cmd.type, cmd.node_id);
 
 			pgraft_add_command_to_status(&cmd);
+			withdrawn = cmd.status == COMMAND_STATUS_FAILED;
 			cmd.status = COMMAND_STATUS_PROCESSING;
 
 			/*
@@ -942,7 +944,12 @@ pgraft_main(Datum main_arg)
 			 */
 			PG_TRY();
 			{
-				pgraft_worker_process_command(&cmd, state);
+				/* See pgraft_withdraw_command() */
+				if (withdrawn)
+					elog(LOG, "pgraft: skipped command %d for node %d: %s",
+						 cmd.type, cmd.node_id, cmd.error_message);
+				else
+					pgraft_worker_process_command(&cmd, state);
 			}
 			PG_CATCH();
 			{

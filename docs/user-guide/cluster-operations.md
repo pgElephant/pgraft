@@ -61,9 +61,10 @@ SELECT pgraft.add_node(4, '192.168.1.14', 7001);
 ```
 
 `pgraft.add_node()` waits until the membership change has been
-applied before it returns. It returns `NULL` if that takes longer than
-30 seconds; check `pgraft.command_status` and retry, which is safe because
-adding an existing member succeeds.
+applied before it returns. If that takes longer than 30 seconds it returns
+`NULL`, or `false` if the change was not begun and has been withdrawn; check
+`pgraft.command_status` and retry, which is safe because adding an existing
+member succeeds.
 
 **3. Start PostgreSQL on the new node**, and create the extension there
 if its database does not have it yet:

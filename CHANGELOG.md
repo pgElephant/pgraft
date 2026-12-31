@@ -20,6 +20,12 @@ version.
   more than 1000 of them, and `pgraft.apply_queue_status` counted them in
   `dropped_queue_full`. The log now says that raft waited, and the column is
   always 0 (#130).
+- A change of the membership is not made any more after its caller has
+  given up. If the statement was cancelled, or its session ended, while the
+  background worker was busy, the worker still carried out the command when
+  its turn came. That could be much later, and remove a member that had been
+  added again since. Such a command is now withdrawn, unless it has been begun
+  (#131).
 
 ## [2.1] - 2026-12-24
 

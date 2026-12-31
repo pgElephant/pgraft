@@ -20,6 +20,7 @@
 #include "utils/guc.h"
 #include "miscadmin.h"
 #include "storage/spin.h"
+#include "storage/ipc.h"
 #include "storage/latch.h"
 #include "utils/timestamp.h"
 
@@ -374,6 +375,7 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 	char		client_id[64];
 	pgraft_command_t cmd;
 	TimestampTz deadline;
+	membership_outcome outcome;
 
 	if (!pgraft_core_is_leader())
 	{
@@ -398,45 +400,62 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 
 	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 										   PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS);
-	for (;;)
+
+	/* A change that nobody waits for any more must not be made later. */
+	PG_ENSURE_ERROR_CLEANUP(pgraft_withdraw_command_callback, CStringGetDatum(client_id));
 	{
-		CHECK_FOR_INTERRUPTS();
-
-		if (pgraft_find_command_by_client_id(client_id, &cmd))
+		for (;;)
 		{
-			if (cmd.status == COMMAND_STATUS_APPLIED)
-				return MEMBERSHIP_APPLIED;
-			if (cmd.status == COMMAND_STATUS_FAILED)
+			CHECK_FOR_INTERRUPTS();
+
+			if (pgraft_find_command_by_client_id(client_id, &cmd))
 			{
-				if (cmd.refused)
-					ereport(ERROR,
-							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("pgraft: %s", cmd.error_message),
-							 errhint("Add another member before removing this one.")));
-				ereport(WARNING,
-						(errmsg("pgraft: %s", cmd.error_message),
-						 errhint("See the server log for the reason.")));
-				return MEMBERSHIP_FAILED;
+				if (cmd.status == COMMAND_STATUS_APPLIED)
+				{
+					outcome = MEMBERSHIP_APPLIED;
+					break;
+				}
+				if (cmd.status == COMMAND_STATUS_FAILED)
+				{
+					if (cmd.refused)
+						ereport(ERROR,
+								(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+								 errmsg("pgraft: %s", cmd.error_message),
+								 errhint("Add another member before removing this one.")));
+					ereport(WARNING,
+							(errmsg("pgraft: %s", cmd.error_message),
+							 errhint("See the server log for the reason.")));
+					outcome = MEMBERSHIP_FAILED;
+					break;
+				}
 			}
-		}
 
-		if (GetCurrentTimestamp() >= deadline)
-		{
-			ereport(WARNING,
-					(errmsg("pgraft: membership change for node %d was not confirmed within %d ms",
-							node_id, PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS),
-					 errdetail("It may still take effect later."),
-					 errhint("Check pgraft.command_status for client_id \"%s\".",
-							 client_id)));
-			return MEMBERSHIP_UNKNOWN;
-		}
+			if (GetCurrentTimestamp() >= deadline)
+			{
+				/* The next round reports it as failed. */
+				if (pgraft_withdraw_command(client_id))
+					continue;
 
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 PGRAFT_MEMBERSHIP_WAIT_POLL_MS,
-						 pgraft_wait_event_membership_change());
-		ResetLatch(MyLatch);
+				ereport(WARNING,
+						(errmsg("pgraft: membership change for node %d was not confirmed within %d ms",
+								node_id, PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS),
+						 errdetail("It may still take effect later."),
+						 errhint("Check pgraft.command_status for client_id \"%s\".",
+								 client_id)));
+				outcome = MEMBERSHIP_UNKNOWN;
+				break;
+			}
+
+			(void) WaitLatch(MyLatch,
+							 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+							 PGRAFT_MEMBERSHIP_WAIT_POLL_MS,
+							 pgraft_wait_event_membership_change());
+			ResetLatch(MyLatch);
+		}
 	}
+	PG_END_ENSURE_ERROR_CLEANUP(pgraft_withdraw_command_callback, CStringGetDatum(client_id));
+
+	return outcome;
 }
 
 /*

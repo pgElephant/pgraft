@@ -241,6 +241,8 @@ bool		pgraft_queue_command(COMMAND_TYPE type, int node_id, const char *address, 
 bool		pgraft_queue_log_command(COMMAND_TYPE type, const char *log_data, int64 log_index);
 bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, const char *value, const char *client_id);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
+bool		pgraft_withdraw_command(const char *client_id);
+void		pgraft_withdraw_command_callback(int code, Datum client_id);
 bool		pgraft_queue_is_empty(void);
 
 /* Command status functions */
