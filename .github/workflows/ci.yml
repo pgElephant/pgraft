@@ -140,8 +140,8 @@ jobs:
           WORKDIR: ${{ runner.temp }}/cluster
         run: test/cluster/run.sh
 
-      # The TAP tests upgrade a cluster that runs 2.0.  It is installed into a
-      # copy of the PostgreSQL installation.
+      # The TAP tests upgrade a cluster that runs 2.0, and another step one with
+      # 2.1.  Each is installed into a copy of the PostgreSQL installation.
       - name: Check out 2.0
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         uses: actions/checkout@v7
@@ -161,6 +161,18 @@ jobs:
       - name: TAP tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: make tapcheck PROVE_FLAGS="--timer -j 3"
+
+      # Only after the other tests have passed, since it clears their logs.
+      - name: Check out 2.1
+        uses: actions/checkout@v7
+        with:
+          ref: v2.1
+          path: pgraft-2.1
+
+      - name: Upgrade from 2.1
+        run: |
+          old=$(test/upgrade/install-old.sh pgraft-2.1 "$RUNNER_TEMP/postgresql-2.1")
+          PGRAFT_OLD_INSTALL=$old make tapcheck PROVE_TESTS=test/t/050_upgrade.pl
 
       - name: Regression differences on failure
         if: failure()

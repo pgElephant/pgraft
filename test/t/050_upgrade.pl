@@ -1,19 +1,26 @@
 
-# A cluster that runs 2.0 is upgraded the way the release notes say: install the
-# new files, restart each server and update the extension.  PGRAFT_OLD_INSTALL
-# is the installation with 2.0 that test/upgrade/install-old.sh makes.
+# A cluster that runs 2.0 or 2.1 is upgraded the way the release notes say:
+# install the new files, restart each server and update the extension.
+# PGRAFT_OLD_INSTALL is the installation with the old release that
+# test/upgrade/install-old.sh makes.
 
 use strict;
 use warnings FATAL => 'all';
 
 use File::Basename qw(dirname);
 use PgraftCluster;
+use PostgreSQL::Test::Utils;
 use Test::More;
 
 my $old = $ENV{PGRAFT_OLD_INSTALL}
-  or plan skip_all => 'PGRAFT_OLD_INSTALL does not name an installation with 2.0';
+  or plan skip_all => 'PGRAFT_OLD_INSTALL does not name an installation with an earlier release';
 chomp(my $bindir = `pg_config --bindir`);
 my $new = dirname($bindir);
+
+# The release that the old installation has.
+chomp(my $sharedir = `"$old/bin/pg_config" --sharedir`);
+my ($from) = slurp_file("$sharedir/extension/pgraft.control") =~ /^default_version = '(.*)'/m;
+like($from, qr/^2\.[01]$/, "the old installation has $from");
 
 my $version = "SELECT extversion FROM pg_extension WHERE extname = 'pgraft'";
 
@@ -27,15 +34,17 @@ sub identity
 sub upgrade
 {
 	my ($cluster, $n) = @_;
-	is($cluster->sql($n, $version), '2.0', "node$n has 2.0");
-	ok(!identity($cluster, $n), "node$n: its state does not name the owner");
+	is($cluster->sql($n, $version), $from, "node$n has $from");
+	ok(!identity($cluster, $n), "node$n: its state does not name the owner")
+	  if $from eq '2.0';
+	my $position = $cluster->log_position($n);
 	$cluster->stop_node($n);
 	$cluster->use_install($n, $new);
 	$cluster->start_node($n);
 	$cluster->sql_ok($n, 'ALTER EXTENSION pgraft UPDATE');
-	is($cluster->sql($n, $version), '2.1', "node$n has 2.1");
-	is($cluster->sql($n, 'SHOW pgraft.initial_cluster_token'),
-		'(hidden)', "node$n runs the new library");
+	is($cluster->sql($n, $version), '2.2', "node$n has 2.2");
+	ok($cluster->logged($n, qr/initializing extension version 2\.2/, $position),
+		"node$n runs the new library");
 	return;
 }
 
@@ -83,13 +92,13 @@ $cluster->stop_node($_) foreach $cluster->nodes;
 my $single = PgraftCluster->new(nodes => 1, name => 'single_', install => $old);
 $single->start;
 $single->wait_leader;
-is($single->fill(1, 'key', 5), 5, 'writes with 2.0 on a single node');
+is($single->fill(1, 'key', 5), 5, "writes with $from on a single node");
 is($single->sql(1, "SELECT pgraft.kv_delete('key_5')"), 't', 'and a delete');
 my $digest = $single->digest(1);
 upgrade($single, 1);
 $single->wait_leader;
 ok(!$single->logged(1, qr/snapshotted at index/), 'there never was a snapshot');
-is($single->digest(1), $digest, 'the store is the same with 2.1');
+is($single->digest(1), $digest, 'the store is the same with 2.2');
 ok($single->wait_members(1, '1'), 'so are the members');
 is($single->put(1, 'after', 'x'), 't', 'and it accepts writes');
 

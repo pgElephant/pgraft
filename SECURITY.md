@@ -6,8 +6,9 @@ pgraft follows the same support policy as PostgreSQL:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 2.1     | :white_check_mark: |
-| 2.0     | :x: Upgrade to 2.1 |
+| 2.2     | :white_check_mark: |
+| 2.1     | :x: Upgrade to 2.2 |
+| 2.0     | :x: Upgrade to 2.2 |
 | 1.0     | :white_check_mark: |
 | < 1.0   | :x:                |
 

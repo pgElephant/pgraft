@@ -22,6 +22,6 @@
  * pgraft_go_check_version() compares this against the Go library's own version
  * at load time and warns when a stale pgraft_go library is picked up.
  */
-#define PGRAFT_VERSION "2.1"
+#define PGRAFT_VERSION "2.2"
 
 #endif							/* PGRAFT_H */

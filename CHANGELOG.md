@@ -8,6 +8,19 @@ version.
 
 ## [Unreleased]
 
+## [2.2] - 2026-12-31
+
+Correctness release, recommended for every cluster that runs 2.0 or 2.1. The
+SQL objects are the same as in 2.1. Install the new files, restart each
+server, and run `ALTER EXTENSION pgraft UPDATE` in each database.
+
+### Changed
+
+- `pgraft.add_node()` and `pgraft.remove_node()` return `false`, with a
+  warning, when the background worker has not begun the change within 30
+  seconds. They returned `NULL`, and the change could still be made (#131).
+- `dropped_queue_full` in `pgraft.apply_queue_status` is always 0 (#130).
+
 ### Fixed
 
 - A proposal that another member passes on can no longer stop a node from
@@ -444,7 +457,8 @@ libraries must be reloaded together), but callers have to be updated too.
 - Comprehensive error handling and logging
 - Production-ready quality and testing
 
-[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.1...HEAD
+[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.2...HEAD
+[2.2]: https://github.com/pgElephant/pgraft/compare/v2.1...v2.2
 [2.1]: https://github.com/pgElephant/pgraft/compare/v2.0...v2.1
 [2.0]: https://github.com/pgElephant/pgraft/compare/v1.0...v2.0
 [1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0

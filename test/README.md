@@ -125,7 +125,7 @@ running server.
 | `031_membership_restart.pl` | membership changes made after the last snapshot survive a restart of all nodes |
 | `034_membership_idle.pl` | nodes join a cluster without writes whose snapshots are older than their addition, also after a change of leader |
 | `040_token_change.pl` | the cluster token changed one node at a time, as the operations guide describes, while writes arrive |
-| `050_upgrade.pl` | a cluster with 2.0 is upgraded one node at a time while writes arrive, with a compacted log; and a single node whose raft state has no snapshot. Skipped without `PGRAFT_OLD_INSTALL` |
+| `050_upgrade.pl` | a cluster with 2.0 or 2.1, whichever `PGRAFT_OLD_INSTALL` has, is upgraded one node at a time while writes arrive, with a compacted log; and a single node whose raft state has no snapshot. Skipped without `PGRAFT_OLD_INSTALL` |
 | `062_apply_queue.pl` | a start that replays more entries than the apply queue holds loses none of them, and says in the log that raft waited and not that entries were dropped |
 | `063_cancelled_change.pl` | a membership change whose session is cancelled or terminated before the background worker takes it is not made later |
 
@@ -139,7 +139,7 @@ make tapcheck PROVE_TESTS=test/t/001_config_errors.pl PROVE_FLAGS=-v
 make tapcheck PROVE_FLAGS="--timer -j 4"
 ```
 
-The upgrade from 2.0 needs that release as well.
+The upgrade needs the earlier release, 2.0 or 2.1, as well.
 `test/upgrade/install-old.sh` builds it and installs it into a copy of the
 PostgreSQL installation, so that the current one stays as it is:
 

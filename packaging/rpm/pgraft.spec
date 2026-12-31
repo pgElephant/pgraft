@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           %{sname}_%{pgmajorversion}
-Version:        2.1
+Version:        2.2
 Release:        1%{?dist}
 Summary:        Raft consensus for PostgreSQL %{pgmajorversion}
 License:        MIT
@@ -56,6 +56,11 @@ install -d -m 700 %{buildroot}%{_sharedstatedir}/%{sname}
 %dir %attr(700,postgres,postgres) %{_sharedstatedir}/%{sname}
 
 %changelog
+* Thu Dec 31 2026 pgElephant Team <team@pgelephant.com> - 2.2-1
+- pgraft 2.2: a membership change whose caller has given up is not made
+  later, and a forwarded proposal cannot stop a node from reading raft
+  messages.  See CHANGELOG.md.
+
 * Thu Dec 24 2026 pgElephant Team <team@pgelephant.com> - 2.1-1
 - pgraft 2.1: the cluster token is no longer shown to database users or
   written to the server log, and many fixes to replication, membership and
