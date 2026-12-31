@@ -11,7 +11,7 @@ version.
 Development of pgraft 3.0.  `main` carries extension version 3.0; 2.x is
 maintained on the `V2_STABLE` branch.
 
-This section lists what differs from 2.1.
+This section lists what differs from 2.2.
 
 ### Added
 
@@ -416,10 +416,6 @@ This section lists what differs from 2.1.
   took longer than the election timeout, on all members at about the same
   time. The new log is now written once and next to raft, which goes on saving
   to the old one until the new one is complete (#126).
-- A proposal that another member passes on can no longer stop a node from
-  taking part in raft. If it arrived while the node knew no leader, the node
-  read no further message of the others, heartbeats and votes included, until
-  it was restarted (#129).
 - A node can restart when its key/value store, with its history, exceeds
   1 GiB. The raft log took a snapshot of any size but refused to read one
   above that, so raft did not start any more. Such a log can be read now, and
@@ -459,18 +455,6 @@ This section lists what differs from 2.1.
   does not fit, and a transaction that was applied is reported as such even if
   its result does not fit. The documentation says how much a node needs and
   how to set it for a container, which has only 64 MB by default (#125).
-- A full apply queue is not reported as dropped entries any more. Raft waits
-  until there is room, and nothing is lost, but the server log had a warning
-  about dropped committed entries, for example after a restart that replayed
-  more than 1000 of them, and `pgraft.apply_queue_status` counted them in
-  `dropped_queue_full`. The log now says that raft waited, and the column is
-  always 0 (#130).
-- A change of the membership, or a transfer of the leadership, is not made any more after its caller has
-  given up. If the statement was cancelled, or its session ended, while the
-  background worker was busy, the worker still carried out the command when
-  its turn came. That could be much later, and remove a member that had been
-  added again since. Such a command is now withdrawn, unless it has been begun
-  (#131).
 - A write over SQL no longer waits for the next round of the background
   worker, which began ten times a second and took one command each time.
   A queued command wakes the worker, which carries out all that are waiting,
@@ -515,6 +499,38 @@ This section lists what differs from 2.1.
 - `pgraft.worker_restart_delay` sets how long PostgreSQL waits before it
   restarts the background worker after a failure. The default is 5
   seconds; it was fixed at 60 (#83).
+
+## [2.2] - 2026-12-31
+
+Correctness release, recommended for every cluster that runs 2.0 or 2.1. The
+SQL objects are the same as in 2.1. Install the new files, restart each
+server, and run `ALTER EXTENSION pgraft UPDATE` in each database.
+
+### Changed
+
+- `pgraft.add_node()` and `pgraft.remove_node()` return `false`, with a
+  warning, when the background worker has not begun the change within 30
+  seconds. They returned `NULL`, and the change could still be made (#131).
+- `dropped_queue_full` in `pgraft.apply_queue_status` is always 0 (#130).
+
+### Fixed
+
+- A proposal that another member passes on can no longer stop a node from
+  taking part in raft. If it arrived while the node knew no leader, the node
+  read no further message of the others, heartbeats and votes included, until
+  it was restarted (#129).
+- A full apply queue is not reported as dropped entries any more. Raft waits
+  until there is room, and nothing is lost, but the server log had a warning
+  about dropped committed entries, for example after a restart that replayed
+  more than 1000 of them, and `pgraft.apply_queue_status` counted them in
+  `dropped_queue_full`. The log now says that raft waited, and the column is
+  always 0 (#130).
+- A change of the membership is not made any more after its caller has
+  given up. If the statement was cancelled, or its session ended, while the
+  background worker was busy, the worker still carried out the command when
+  its turn came. That could be much later, and remove a member that had been
+  added again since. Such a command is now withdrawn, unless it has been begun
+  (#131).
 
 ## [2.1] - 2026-12-24
 
@@ -933,7 +949,8 @@ libraries must be reloaded together), but callers have to be updated too.
 - Comprehensive error handling and logging
 - Production-ready quality and testing
 
-[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.1...HEAD
+[Unreleased]: https://github.com/pgElephant/pgraft/compare/v2.2...HEAD
+[2.2]: https://github.com/pgElephant/pgraft/compare/v2.1...v2.2
 [2.1]: https://github.com/pgElephant/pgraft/compare/v2.0...v2.1
 [2.0]: https://github.com/pgElephant/pgraft/compare/v1.0...v2.0
 [1.0]: https://github.com/pgElephant/pgraft/releases/tag/v1.0

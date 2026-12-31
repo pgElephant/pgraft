@@ -6,7 +6,7 @@ OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgr
 
 EXTENSION = pgraft
 DATA = pgraft--3.0.sql pgraft--1.0--2.0.sql pgraft--2.0--2.1.sql \
-	pgraft--2.1--3.0.sql
+	pgraft--2.1--2.2.sql pgraft--2.2--3.0.sql
 PGFILEDESC = "pgraft - PostgreSQL extension with etcd-io/raft integration"
 
 # Regression tests, run with "make installcheck" against a server that has
