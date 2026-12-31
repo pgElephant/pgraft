@@ -3,8 +3,8 @@
 # Upgrade test: install pgraft 1.0 the way a 1.0 package did, upgrade it with
 # ALTER EXTENSION UPDATE, and require the result to match a fresh install of
 # the current version object for object.  A grant that an administrator made
-# on a release 2.x has to survive the update, while what 2.x granted to PUBLIC
-# on keys and values has to go.
+# on 2.x or 3.0 has to survive the update, while what 2.x granted to PUBLIC on
+# keys and values has to go.
 #
 # Needs a running server with pgraft in shared_preload_libraries, reachable
 # through the usual PGHOST/PGPORT/PGUSER variables, and the current version
@@ -30,9 +30,9 @@ cp "$EXTDIR/pgraft.control" "$work/pgraft.control"
 restore() { $SUDO cp "$work/pgraft.control" "$EXTDIR/pgraft.control"; rm -rf "$work"; }
 trap restore EXIT
 
-# The releases 2.x, from the oldest to the latest.  Each has a database that is
-# updated from it, called pgraft_grants_2_0 and so on.
-releases="2.0 2.1 2.2"
+# The versions from 2.0 on, from the oldest to the latest.  Each has a database
+# that is updated from it, called pgraft_grants_2_0 and so on.
+releases="2.0 2.1 2.2 3.0"
 grants=
 for from in $releases; do
     grants="$grants pgraft_grants_${from/./_}"
@@ -96,14 +96,18 @@ objects_of() { psql -d "$1" -At -f "$here/objects.sql" | grep -v '^extension|'; 
 for from in $releases; do
     db=pgraft_grants_${from/./_}
     psql -d "$db" -c "ALTER EXTENSION pgraft UPDATE TO '$from'"
-    objects_of "$db" > "$work/$from.txt"
-    if ! diff -u "$work/2.0.txt" "$work/$from.txt"; then
-        echo "the objects of $from differ from those of 2.0"
-        status=1
+    public="false false false"
+    if [[ $from = 2.* ]]; then
+        public="true true true"
+        objects_of "$db" > "$work/$from.txt"
+        if ! diff -u "$work/2.0.txt" "$work/$from.txt"; then
+            echo "the objects of $from differ from those of 2.0"
+            status=1
+        fi
     fi
     psql -d "$db" -c "GRANT EXECUTE ON FUNCTION pgraft.kv_get(text), pgraft.kv_list_keys()
          TO pgraft_upgrade_reader"
-    expect "PUBLIC on $from" "$(may_read "$db" public)" "true true true"
+    expect "PUBLIC on $from" "$(may_read "$db" public)" "$public"
     psql -d "$db" -c "ALTER EXTENSION pgraft UPDATE"
     expect "PUBLIC after the update from $from" "$(may_read "$db" public)" \
            "false false false"

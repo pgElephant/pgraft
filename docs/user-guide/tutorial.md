@@ -55,8 +55,8 @@ ls -la $(/usr/local/pgsql.17/bin/pg_config --sharedir)/extension/pgraft*
 # Expected output:
 # pgraft.so and pgraft_go.so (.dylib on macOS)
 # pgraft.control
-# pgraft--3.0.sql, pgraft--1.0--2.0.sql, pgraft--2.0--2.1.sql, pgraft--2.1--2.2.sql,
-# pgraft--2.2--3.0.sql
+# pgraft--4.0.sql, pgraft--1.0--2.0.sql, pgraft--2.0--2.1.sql, pgraft--2.1--2.2.sql,
+# pgraft--2.2--3.0.sql, pgraft--3.0--4.0.sql
 ```
 
 ## Basic Cluster Setup

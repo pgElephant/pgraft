@@ -90,11 +90,12 @@ pgraft/
 ├── docs/                  # Documentation
 ├── Makefile               # Build system (PGXS)
 ├── pgraft.control         # Extension control file
-├── pgraft--3.0.sql       # SQL definitions
+├── pgraft--4.0.sql       # SQL definitions
 ├── pgraft--1.0--2.0.sql  # Upgrade scripts
 ├── pgraft--2.0--2.1.sql
 ├── pgraft--2.1--2.2.sql
-└── pgraft--2.2--3.0.sql
+├── pgraft--2.2--3.0.sql
+└── pgraft--3.0--4.0.sql
 ```
 
 ### Component Layers

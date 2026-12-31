@@ -46,9 +46,10 @@ sudo make install PG_CONFIG=/path/to/pg_config
 
 This installs `pgraft.so` and `pgraft_go.so` into
 `pg_config --pkglibdir`, and `pgraft.control` with the SQL scripts
-listed in the Makefile's `DATA` (`pgraft--3.0.sql` and the upgrade
+listed in the Makefile's `DATA` (`pgraft--4.0.sql` and the upgrade
 scripts `pgraft--1.0--2.0.sql`, `pgraft--2.0--2.1.sql`,
-`pgraft--2.1--2.2.sql` and `pgraft--2.2--3.0.sql`) into `$(pg_config --sharedir)/extension`.
+`pgraft--2.1--2.2.sql`, `pgraft--2.2--3.0.sql` and
+`pgraft--3.0--4.0.sql`) into `$(pg_config --sharedir)/extension`.
 Do not copy the files by hand.
 
 ## Build Targets

@@ -217,7 +217,8 @@ The [changelog](CHANGELOG.md) lists every change in 2.0.
 
 ### Upgrading from 3.0
 
-From 3.0 on, nodes are upgraded one at a time while the cluster takes writes.
+3.0 has not been released yet; it is prepared on the `V3_STABLE` branch. From
+3.0 on, nodes are upgraded one at a time while the cluster takes writes.
 New features that the older release does not know are refused until every node
 has been upgraded, and until then a downgrade is possible. The
 [best-practices guide](docs/operations/best-practices.md#upgrading) says which
@@ -225,12 +226,13 @@ versions can run together.
 
 ### Upgrading from 2.x
 
-**Stop every node, install 3.0 on all of them, then start them again.** Nodes
-of 2.x and 3.0 refuse to talk to each other. The first 3.0 leader takes over
-the keys and values that 2.x stored, and all of them get a new, common
-revision. There is no way back to 2.x on the same `pgraft.data_dir`. When the
-cluster has a leader, run `ALTER EXTENSION pgraft UPDATE` in each database; it
-works from 2.0, 2.1 and 2.2.
+**Stop every node, install 3.0 or later on all of them, then start them
+again.** Nodes of 2.x and 3.0 refuse to talk to each other. The first 3.0
+leader takes over the keys and values that 2.x stored, and all of them get a
+new, common revision. There is no way back to 2.x on the same
+`pgraft.data_dir`. When the cluster has a leader, run
+`ALTER EXTENSION pgraft UPDATE` in each database; it works from 2.0, 2.1 and
+2.2.
 
 A cluster that uses the default `pgraft.initial_cluster_token`,
 `etcd-cluster`, has to change it first: raft does not start with it in 3.0.

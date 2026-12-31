@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           %{sname}_%{pgmajorversion}
-Version:        3.0
+Version:        4.0
 Release:        1%{?dist}
 Summary:        Raft consensus for PostgreSQL %{pgmajorversion}
 # pgraft is under MIT; the Go library contains the modules in src/go.mod.
@@ -58,6 +58,9 @@ install -d -m 700 %{buildroot}%{_sharedstatedir}/%{sname}
 %dir %attr(700,postgres,postgres) %{_sharedstatedir}/%{sname}
 
 %changelog
+* Thu Dec 31 2026 pgElephant Team <team@pgelephant.com> - 4.0-1
+- pgraft 4.0, in development.
+
 * Fri Dec 18 2026 pgElephant Team <team@pgelephant.com> - 3.0-1
 - pgraft 3.0, in development.
 

@@ -6,7 +6,7 @@ etcd under the same load.
 ## Results
 
 !!! warning "Not measured yet"
-    There are no results for pgraft 3.0 yet. This section will hold the tables
+    There are no results yet. This section will hold the tables
     the benchmark prints, with the hardware, the settings and the command that
     repeats them.
 

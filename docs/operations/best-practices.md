@@ -203,7 +203,8 @@ which `pgraft.get_cluster_version()` returns.
 | Release | Cluster versions |
 |---|---|
 | 2.x | none: it cannot run together with any other release |
-| 3.0 | 1 to 4 |
+| 3.0 (not released yet) | 1 to 4 |
+| 4.0 (in development) | 1 to 4 |
 
 | Cluster version | What it adds |
 |---|---|

@@ -80,7 +80,8 @@ PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config test/patroni/run.sh
 
 ## Rolling Upgrade Tests
 
-No earlier release can run together with 3.0, so the tests of rolling upgrades
+No release can run together with this one yet: 2.x cannot at all, and 3.0,
+which can, has not been released. So the tests of rolling upgrades
 make their own older builds. `make tapcheck` builds the Go library twice more
 with the linker flag `-X main.testLatestVersion=N`: once with `-1`, which
 supports all cluster versions but the latest, and once with `1`, which supports
