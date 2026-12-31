@@ -451,6 +451,11 @@ pgraft_kv_search(pgraft_kv_store_t *store, const char *key, size_t key_len,
  * between, so callers allocate only while it is consistent.  Any other error
  * is passed on.
  *
+ * With dynamic_shared_memory_type = mmap the segment is a file that PostgreSQL
+ * fills with zeros.  If the disk becomes full in the middle of a write, that
+ * does not set errno, and the ERROR has the code of whatever failed last.
+ * PostgreSQL takes 0 for a full disk, so errno is cleared here.
+ *
  * The mapping of the area belongs to no resource owner.  Before PostgreSQL 17
  * dsm_create() would leave a segment it could not create with the current
  * one, which then complains; later versions leave the current one changed.
@@ -476,6 +481,7 @@ pgraft_kv_alloc(size_t size)
 	}
 
 	CurrentResourceOwner = NULL;
+	errno = 0;
 	PG_TRY();
 	{
 		dp = dsa_allocate_extended(kv_area, size, DSA_ALLOC_NO_OOM | DSA_ALLOC_HUGE);
