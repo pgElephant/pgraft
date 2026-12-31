@@ -314,6 +314,8 @@ bool		pgraft_queue_kv_command(COMMAND_TYPE type, const char *key, dsa_pointer pa
 									const char *client_id);
 bool		pgraft_wait_for_queue_room(bool spare_payload);
 bool		pgraft_dequeue_command(pgraft_command_t *cmd);
+bool		pgraft_withdraw_command(const char *client_id);
+void		pgraft_withdraw_command_callback(int code, Datum client_id);
 const char *pgraft_spare_payload(void);
 void		pgraft_set_worker_latch(struct Latch *latch);
 bool		pgraft_queue_is_empty(void);
@@ -353,6 +355,9 @@ typedef enum
 pgraft_wait_result pgraft_wait_for_command(const char *client_id,
 										   uint32 wait_event_info,
 										   pgraft_command_t *cmd);
+pgraft_wait_result pgraft_wait_for_change(const char *client_id,
+										  uint32 wait_event_info,
+										  pgraft_command_t *cmd);
 
 /*
  * Largest payload a slot of the apply ring carries itself: its data buffer

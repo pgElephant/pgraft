@@ -198,7 +198,8 @@ SELECT pgraft.add_node(pgraft.member_id('node4'), '192.168.1.104', 7001);
 **Returns:** `boolean` - `true` once the change has been applied, `false`
 if it failed (a warning gives the reason), or `NULL` if no outcome was
 reported within `pgraft.write_timeout`; the change may still take effect,
-and `pgraft.command_status` shows it. See
+and `pgraft.command_status` shows it. A change that had not been begun by then
+is withdrawn, and the result is `false`. See
 [Waiting for a commit](#waiting-for-a-commit). Adding a node that is already a voter
 returns `true`, so the call can be retried. A node that is a learner is
 refused with `false`; promote it with `pgraft.promote_learner()`.
@@ -320,7 +321,8 @@ SELECT pgraft.transfer_leadership();    -- to the most up to date follower
 seen it take over. Naming the node that is already the leader returns
 its ID and changes nothing. `NULL` if no outcome was reported within 30
 seconds; `pgraft.get_leader()` and `pgraft.command_status` then show
-what happened.
+what happened. A transfer that has not been begun when the wait ends, also
+because the statement is cancelled, is withdrawn.
 
 The leader first brings the target's log up to date and then tells it to
 start an election at once, which it wins. Until the new leader is known,
@@ -1565,8 +1567,12 @@ the function goes on waiting until its time is over. With a timeout of `0`
 it then waits until the write is applied or the wait is cancelled, which can
 be for ever, because another leader may have discarded the write.
 
-Neither a timeout nor a cancel withdraws the change: it stays queued and
-may still be committed. Look it up before retrying:
+Neither a timeout nor a cancel withdraws a write: it stays queued and
+may still be committed. Look it up before retrying. A change of the membership
+is withdrawn if the background worker has not begun it, because it could do harm
+later, when the member may be needed again. After a timeout the function then
+returns `false`, and `pgraft.command_status` shows the command as `failed`.
+One that has been begun may still take effect.
 
 ```sql
 SET pgraft.write_timeout = '2s';

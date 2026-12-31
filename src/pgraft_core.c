@@ -10,6 +10,7 @@
 
 #include "postgres.h"
 #include "miscadmin.h"
+#include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -645,13 +646,22 @@ pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)
 
 /*
  * Added to any error raised while waiting, a cancel in particular: the
- * command stays queued, so say where its outcome can be found.
+ * command may be carried out all the same, so say where its outcome can be found.
  */
 static void
 pgraft_command_wait_error_context(void *arg)
 {
 	errcontext("waiting for pgraft command with client_id \"%s\"; "
 			   "it may still take effect, see pgraft.command_status",
+			   (const char *) arg);
+}
+
+/* The same for a command that is withdrawn then, unless it has been begun */
+static void
+pgraft_change_wait_error_context(void *arg)
+{
+	errcontext("waiting for pgraft command with client_id \"%s\"; "
+			   "it takes effect only if it has been begun, see pgraft.command_status",
 			   (const char *) arg);
 }
 
@@ -662,12 +672,12 @@ pgraft_command_wait_error_context(void *arg)
  * the setting and a cancel request the same way.
  *
  * A cancel, a statement timeout or a termination request ends the wait with
- * the usual error.  The command is not withdrawn in that case, nor after a
- * timeout.  *cmd receives the command as last seen, if it was found.
+ * the usual error.  *cmd receives the command as last seen, if it was found.
  */
-pgraft_wait_result
-pgraft_wait_for_command(const char *client_id, uint32 wait_event_info,
-						pgraft_command_t *cmd)
+static pgraft_wait_result
+pgraft_wait_internal(const char *client_id, uint32 wait_event_info,
+					 pgraft_command_t *cmd,
+					 void (*error_context) (void *arg))
 {
 	ErrorContextCallback errcallback;
 	int			timeout_ms = pgraft_write_timeout;
@@ -678,7 +688,7 @@ pgraft_wait_for_command(const char *client_id, uint32 wait_event_info,
 		deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 											   timeout_ms);
 
-	errcallback.callback = pgraft_command_wait_error_context;
+	errcallback.callback = error_context;
 	errcallback.arg = unconstify(char *, client_id);
 	errcallback.previous = error_context_stack;
 	error_context_stack = &errcallback;
@@ -731,6 +741,44 @@ pgraft_wait_for_command(const char *client_id, uint32 wait_event_info,
 
 	error_context_stack = errcallback.previous;
 
+	return result;
+}
+
+/*
+ * Wait for a write.  It is not withdrawn if the wait ends early: its outcome
+ * is unknown then, as after any lost answer.
+ */
+pgraft_wait_result
+pgraft_wait_for_command(const char *client_id, uint32 wait_event_info,
+						pgraft_command_t *cmd)
+{
+	return pgraft_wait_internal(client_id, wait_event_info, cmd,
+								pgraft_command_wait_error_context);
+}
+
+/*
+ * Wait for a change of the membership.  One that nobody waits for any more
+ * must not be made later, when the member may be needed again, so it is
+ * withdrawn if the worker has not begun it by then.  After a timeout that is
+ * reported as a failure.
+ */
+pgraft_wait_result
+pgraft_wait_for_change(const char *client_id, uint32 wait_event_info,
+					   pgraft_command_t *cmd)
+{
+	pgraft_wait_result result;
+
+	PG_ENSURE_ERROR_CLEANUP(pgraft_withdraw_command_callback, CStringGetDatum(client_id));
+	{
+		result = pgraft_wait_internal(client_id, wait_event_info, cmd,
+									  pgraft_change_wait_error_context);
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(pgraft_withdraw_command_callback, CStringGetDatum(client_id));
+
+	if (result == PGRAFT_WAIT_TIMED_OUT &&
+		pgraft_withdraw_command(client_id) &&
+		pgraft_find_command_by_client_id(client_id, cmd))
+		result = PGRAFT_WAIT_FAILED;
 	return result;
 }
 

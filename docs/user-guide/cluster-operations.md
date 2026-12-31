@@ -73,8 +73,9 @@ acknowledge anything, and the cluster stops committing until the new
 node has caught up.
 
 `pgraft.add_learner()` waits until the membership change has been
-applied before it returns. It returns `NULL` if that takes longer than
-`pgraft.write_timeout` (ten seconds by default); check
+applied before it returns. If that takes longer than `pgraft.write_timeout`
+(ten seconds by default) it returns `NULL`, or `false` if the change was not
+begun and has been withdrawn; check
 `pgraft.command_status` and retry, which is safe because adding an
 existing learner succeeds.
 

@@ -1108,6 +1108,14 @@ pgraft_worker_run_command(pgraft_worker_state_t *state)
 		 "pgraft: worker processing command %d for node %d", cmd->type, cmd->node_id);
 
 	pgraft_add_command_to_status(cmd);
+
+	/* See pgraft_withdraw_command() */
+	if (cmd->status == COMMAND_STATUS_FAILED)
+	{
+		elog(LOG, "pgraft: skipped command %d for node %d: %s",
+			 cmd->type, cmd->node_id, cmd->error_message);
+		return true;
+	}
 	cmd->status = COMMAND_STATUS_PROCESSING;
 
 	/*

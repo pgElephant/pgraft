@@ -1278,14 +1278,11 @@ if [ -n "$wpid" ] && kill -STOP "$wpid"; then
         fail "kv_put with a short pgraft.write_timeout (${took}s): $out"
     fi
 
-    # Adding a node that is already a member changes nothing if it is
-    # carried out later.
+    # A membership change is withdrawn instead, so it is known to have failed.
     out=$(PGOPTIONS="-c pgraft.write_timeout=300ms" \
           q "$waiter" "SELECT coalesce(pgraft.add_node($member, '127.0.0.1', $(peerport "$member"))::text, 'null')" 2>&1)
-    cid_add=$(client_id_in "$out")
-    if grep -q "was not confirmed within 300 ms" <<< "$out" && grep -q "^null$" <<< "$out" \
-            && [ -n "$cid_add" ]; then
-        pass "add_node gave up after pgraft.write_timeout and returned NULL"
+    if grep -q "the command was withdrawn" <<< "$out" && grep -q "^false$" <<< "$out"; then
+        pass "add_node gave up after pgraft.write_timeout and returned false"
     else
         fail "add_node with a short pgraft.write_timeout: $out"
     fi
@@ -1332,8 +1329,8 @@ if [ -n "$wpid" ] && kill -STOP "$wpid"; then
 
     kill -CONT "$wpid"
 
-    # None of the commands was withdrawn, so each can still be looked up.
-    for cid in "$cid_put" "$cid_add" "$cid_st" "$cid_cancel"; do
+    # None of the writes was withdrawn, so each can still be looked up.
+    for cid in "$cid_put" "$cid_st" "$cid_cancel"; do
         if [ -n "$cid" ] && wait_for 15 "command $cid" in_command_status "$cid"; then
             pass "pgraft.command_status shows $cid"
         else

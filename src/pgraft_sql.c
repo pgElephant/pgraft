@@ -28,6 +28,7 @@
 #include "catalog/pg_type.h"
 #include "miscadmin.h"
 #include "storage/spin.h"
+#include "storage/ipc.h"
 #include "storage/latch.h"
 #include "utils/timestamp.h"
 #include "common/cryptohash.h"
@@ -341,9 +342,9 @@ pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
 	while (!pgraft_queue_command(type, node_id, address, port, NULL, client_id))
 		(void) pgraft_wait_for_queue_room(false);
 
-	switch (pgraft_wait_for_command(client_id,
-									pgraft_wait_event_membership_change(),
-									&cmd))
+	switch (pgraft_wait_for_change(client_id,
+								   pgraft_wait_event_membership_change(),
+								   &cmd))
 	{
 		case PGRAFT_WAIT_APPLIED:
 			return MEMBERSHIP_APPLIED;
@@ -652,6 +653,7 @@ pgraft_transfer_leadership(PG_FUNCTION_ARGS)
 {
 	static uint64 call_counter = 0;
 	int32		node_id = 0;
+	int32		new_leader = 0;
 	char		client_id[64];
 	pgraft_command_t cmd;
 	TimestampTz deadline;
@@ -691,37 +693,54 @@ pgraft_transfer_leadership(PG_FUNCTION_ARGS)
 
 	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 										   PGRAFT_TRANSFER_WAIT_TIMEOUT_MS);
-	for (;;)
+
+	/* A transfer that nobody waits for any more must not be made later. */
+	PG_ENSURE_ERROR_CLEANUP(pgraft_withdraw_command_callback, CStringGetDatum(client_id));
 	{
-		CHECK_FOR_INTERRUPTS();
-
-		if (pgraft_find_command_by_client_id(client_id, &cmd))
+		for (;;)
 		{
-			if (cmd.status == COMMAND_STATUS_APPLIED)
-				PG_RETURN_INT32(cmd.node_id);
-			if (cmd.status == COMMAND_STATUS_FAILED)
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("pgraft: %s", cmd.error_message)));
-		}
+			CHECK_FOR_INTERRUPTS();
 
-		if (GetCurrentTimestamp() >= deadline)
-		{
-			ereport(WARNING,
-					(errmsg("pgraft: leadership transfer was not confirmed within %d ms",
-							PGRAFT_TRANSFER_WAIT_TIMEOUT_MS),
-					 errdetail("It may still take effect later."),
-					 errhint("Check pgraft.get_leader(), and pgraft.command_status for client_id \"%s\".",
-							 client_id)));
-			PG_RETURN_NULL();
-		}
+			if (pgraft_find_command_by_client_id(client_id, &cmd))
+			{
+				if (cmd.status == COMMAND_STATUS_APPLIED)
+				{
+					new_leader = cmd.node_id;
+					break;
+				}
+				if (cmd.status == COMMAND_STATUS_FAILED)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("pgraft: %s", cmd.error_message)));
+			}
 
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 PGRAFT_TRANSFER_WAIT_POLL_MS,
-						 pgraft_wait_event_leadership_transfer());
-		ResetLatch(MyLatch);
+			if (GetCurrentTimestamp() >= deadline)
+			{
+				/* The next round reports it as failed. */
+				if (pgraft_withdraw_command(client_id))
+					continue;
+
+				ereport(WARNING,
+						(errmsg("pgraft: leadership transfer was not confirmed within %d ms",
+								PGRAFT_TRANSFER_WAIT_TIMEOUT_MS),
+						 errdetail("It may still take effect later."),
+						 errhint("Check pgraft.get_leader(), and pgraft.command_status for client_id \"%s\".",
+								 client_id)));
+				break;
+			}
+
+			(void) WaitLatch(MyLatch,
+							 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+							 PGRAFT_TRANSFER_WAIT_POLL_MS,
+							 pgraft_wait_event_leadership_transfer());
+			ResetLatch(MyLatch);
+		}
 	}
+	PG_END_ENSURE_ERROR_CLEANUP(pgraft_withdraw_command_callback, CStringGetDatum(client_id));
+
+	if (new_leader == 0)
+		PG_RETURN_NULL();
+	PG_RETURN_INT32(new_leader);
 }
 
 

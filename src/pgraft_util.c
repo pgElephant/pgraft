@@ -271,6 +271,51 @@ pgraft_dequeue_command(pgraft_command_t *cmd)
 }
 
 /*
+ * Withdraw the command queued under client_id, whose session stops waiting
+ * for it.  Returns false if the worker has taken it already; it may take
+ * effect then.  Otherwise the worker skips it when its turn comes.
+ */
+bool
+pgraft_withdraw_command(const char *client_id)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	bool		withdrawn = false;
+	int			i;
+
+	if (state == NULL)
+		return false;
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->command_count; i++)
+	{
+		pgraft_command_t *c =
+			&state->commands[(state->command_head + i) % MAX_COMMANDS];
+
+		if (strcmp(c->kv_client_id, client_id) == 0)
+		{
+			c->status = COMMAND_STATUS_FAILED;
+			strlcpy(c->error_message,
+					"the command was withdrawn, because its session stopped waiting before it was begun",
+					sizeof(c->error_message));
+			withdrawn = true;
+		}
+	}
+	SpinLockRelease(&state->mutex);
+
+	return withdrawn;
+}
+
+/*
+ * The same as a callback of PG_ENSURE_ERROR_CLEANUP, for a session that is
+ * cancelled or terminated.
+ */
+void
+pgraft_withdraw_command_callback(int code, Datum client_id)
+{
+	(void) pgraft_withdraw_command(DatumGetCString(client_id));
+}
+
+/*
  * Check if command queue is empty
  */
 bool
