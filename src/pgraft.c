@@ -56,7 +56,6 @@ static int pgraft_log_commit_system(int64 log_index);
 static int pgraft_log_apply_system(int64 log_index);
 static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
 static void pgraft_worker_apply_committed(void);
-static void pgraft_worker_report_drops(pgraft_worker_state_t *state);
 /* Function declaration moved to header */
 
 /* Extension cleanup function */
@@ -697,42 +696,6 @@ pgraft_worker_apply_committed(void)
 }
 
 /*
- * Report the entries the Go producer had to discard and move them into the
- * running totals shown by pgraft.get_apply_queue_stats().
- *
- * pgraft_apply_queue_report_drops() reset the producer's counters after
- * logging them, so the counts were lost to anything but the server log.
- * Each counter is decremented by what was read (the producer only ever
- * increments it, so nothing it adds meanwhile is lost) and only then added
- * to the total, so a concurrent reader never sees the sum go down.
- */
-static void
-pgraft_worker_report_drops(pgraft_worker_state_t *state)
-{
-	uint64		full;
-	uint64		size;
-
-	full = pg_atomic_read_u64(&state->apply_dropped_full);
-	if (full > 0)
-	{
-		pg_atomic_fetch_sub_u64(&state->apply_dropped_full, (int64) full);
-		pg_atomic_fetch_add_u64(&state->apply_dropped_full_total, (int64) full);
-		elog(WARNING, "pgraft: apply queue full, dropped " UINT64_FORMAT
-			 " committed entries (queue capacity %d)", full, MAX_APPLY_ENTRIES);
-	}
-
-	size = pg_atomic_read_u64(&state->apply_dropped_size);
-	if (size > 0)
-	{
-		pg_atomic_fetch_sub_u64(&state->apply_dropped_size, (int64) size);
-		pg_atomic_fetch_add_u64(&state->apply_dropped_size_total, (int64) size);
-		elog(WARNING, "pgraft: dropped " UINT64_FORMAT
-			 " committed entries whose payload exceeded %zu bytes",
-			 size, sizeof(state->apply_queue[0].data) - 1);
-	}
-}
-
-/*
  * Wait events.  PostgreSQL 17 lets an extension register named events,
  * which pg_stat_activity then shows instead of the generic "Extension".
  * The id is looked up once per process.
@@ -1032,7 +995,7 @@ pgraft_main(Datum main_arg)
 		sleep_count++;
 
 		/*
-		 * Report producer-side apply-queue drops and a liveness line roughly
+		 * Report the producer side of the apply queue and a liveness line roughly
 		 * once a minute.  This loop runs ten times a second, so the old
 		 * unconditional elog(LOG) calls on every iteration (and every fifth)
 		 * produced hundreds of log lines a minute forever.
@@ -1040,7 +1003,7 @@ pgraft_main(Datum main_arg)
 		if (sleep_count >= PGRAFT_WORKER_REPORT_TICKS)
 		{
 			sleep_count = 0;
-			pgraft_worker_report_drops(state);
+			pgraft_apply_queue_report();
 			elog(DEBUG1, "pgraft: background worker running (applied through " UINT64_FORMAT ")",
 				 pgraft_get_applied_index());
 		}
@@ -1100,11 +1063,10 @@ pgraft_worker_init_shared_memory(void)
 		/* Lock-free apply ring (see pgraft_core.h) */
 		pg_atomic_init_u64(&g_worker_state->apply_write, 0);
 		pg_atomic_init_u64(&g_worker_state->apply_read, 0);
-		pg_atomic_init_u64(&g_worker_state->apply_dropped_full, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_full_waits, 0);
 		pg_atomic_init_u64(&g_worker_state->apply_dropped_size, 0);
 		pg_atomic_init_u64(&g_worker_state->apply_dropped_detached, 0);
 		pg_atomic_init_u64(&g_worker_state->last_applied_index, 0);
-		pg_atomic_init_u64(&g_worker_state->apply_dropped_full_total, 0);
 		pg_atomic_init_u64(&g_worker_state->apply_dropped_size_total, 0);
 		pg_atomic_init_u64(&g_worker_state->apply_rejected_total, 0);
 		pg_atomic_init_u64(&g_worker_state->apply_retry_index, 0);

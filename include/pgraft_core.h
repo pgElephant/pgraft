@@ -158,8 +158,8 @@ typedef struct
 	pgraft_apply_entry_t apply_queue[MAX_APPLY_ENTRIES];
 	pg_atomic_uint64 apply_write;	/* entries ever enqueued (producer only) */
 	pg_atomic_uint64 apply_read;	/* entries ever dequeued (consumer only) */
-	pg_atomic_uint64 apply_dropped_full;	/* producer found the ring full and
-											 * had to wait (nothing is dropped) */
+	pg_atomic_uint64 apply_full_waits;	/* attempts on which the producer found
+										 * the ring full and had to wait */
 	pg_atomic_uint64 apply_dropped_size;	/* refused: payload too large */
 	pg_atomic_uint64 apply_dropped_detached;	/* producer found no consumer
 												 * and had to wait */
@@ -168,11 +168,10 @@ typedef struct
 	/*
 	 * Apply health, written only by the background worker and read without
 	 * a lock by pgraft.get_apply_queue_stats().  The producer's
-	 * apply_dropped_full and apply_dropped_size are moved into the *_total
-	 * counters when the worker reports them, so the totals plus the live
-	 * counters give every drop since startup.
+	 * apply_dropped_size is moved into apply_dropped_size_total when the
+	 * worker reports it, so the sum of both is every entry skipped since
+	 * startup.
 	 */
-	pg_atomic_uint64 apply_dropped_full_total;
 	pg_atomic_uint64 apply_dropped_size_total;
 	pg_atomic_uint64 apply_rejected_total;	/* entries rejected on apply */
 	pg_atomic_uint64 apply_retry_index; /* entry being retried, or 0 */
@@ -301,7 +300,7 @@ int			pgraft_get_apply_queue_count(void);
 void		pgraft_apply_queue_attach(pgraft_worker_state_t *state);
 
 /* Drain and report producer-side drop counters (worker context only). */
-void		pgraft_apply_queue_report_drops(void);
+void		pgraft_apply_queue_report(void);
 
 /*
  * Wait events for the worker's main loop and for a backend waiting for a

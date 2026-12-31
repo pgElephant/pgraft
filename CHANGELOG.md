@@ -14,6 +14,12 @@ version.
   taking part in raft. If it arrived while the node knew no leader, the node
   read no further message of the others, heartbeats and votes included, until
   it was restarted (#129).
+- A full apply queue is not reported as dropped entries any more. Raft waits
+  until there is room, and nothing is lost, but the server log had a warning
+  about dropped committed entries, for example after a restart that replayed
+  more than 1000 of them, and `pgraft.apply_queue_status` counted them in
+  `dropped_queue_full`. The log now says that raft waited, and the column is
+  always 0 (#130).
 
 ## [2.1] - 2026-12-24
 

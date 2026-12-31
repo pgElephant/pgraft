@@ -1381,8 +1381,8 @@ pgraft_get_apply_queue_stats(PG_FUNCTION_ARGS)
 	values[1] = Int32GetDatum(MAX_APPLY_ENTRIES);
 	values[2] = Int64GetDatum((int64) written);
 	values[3] = Int64GetDatum((int64) consumed);
-	values[4] = Int64GetDatum((int64) (pg_atomic_read_u64(&state->apply_dropped_full_total) +
-									   pg_atomic_read_u64(&state->apply_dropped_full)));
+	/* A full queue makes raft wait, so no entry is ever dropped for it. */
+	values[4] = Int64GetDatum(0);
 	values[5] = Int64GetDatum((int64) (pg_atomic_read_u64(&state->apply_dropped_size_total) +
 									   pg_atomic_read_u64(&state->apply_dropped_size)));
 	values[6] = Int64GetDatum((int64) pg_atomic_read_u64(&state->apply_dropped_detached));

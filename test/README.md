@@ -126,6 +126,7 @@ running server.
 | `034_membership_idle.pl` | nodes join a cluster without writes whose snapshots are older than their addition, also after a change of leader |
 | `040_token_change.pl` | the cluster token changed one node at a time, as the operations guide describes, while writes arrive |
 | `050_upgrade.pl` | a cluster with 2.0 is upgraded one node at a time while writes arrive, with a compacted log; and a single node whose raft state has no snapshot. Skipped without `PGRAFT_OLD_INSTALL` |
+| `062_apply_queue.pl` | a start that replays more entries than the apply queue holds loses none of them, and says in the log that raft waited and not that entries were dropped |
 
 They need the Perl module IPC::Run (`libipc-run-perl` on Debian and
 Ubuntu); if it is not in Perl's own path, put its directory in `PERL5LIB`.

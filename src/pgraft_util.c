@@ -601,7 +601,7 @@ pgraft_enqueue_apply_slot(int kind, uint64 raft_index, const char *data,
 	 */
 	if (write_pos - read_pos >= (uint64) MAX_APPLY_ENTRIES)
 	{
-		pg_atomic_fetch_add_u64(&state->apply_dropped_full, 1);
+		pg_atomic_fetch_add_u64(&state->apply_full_waits, 1);
 		return PGRAFT_ENQUEUE_RETRY;
 	}
 
@@ -759,33 +759,43 @@ pgraft_dequeue_apply_entry(pgraft_apply_entry_t *entry)
 }
 
 /*
- * Report and reset the producer-side counters.
+ * Report what the producer of the apply queue has counted.
  *
  * The producer cannot log (see pgraft_enqueue_apply_entry), so the worker
- * surfaces its counters here, from a context where elog() is safe.
+ * does it from here, where elog() is safe.  A full queue only made raft wait
+ * and is worth a LOG; an entry that was skipped is missing on this node.
+ *
+ * The count of skipped entries moves to the total that
+ * pgraft.get_apply_queue_stats() shows.  It is decremented by what was read
+ * (the producer only ever increments it, so nothing it adds meanwhile is
+ * lost) and only then added to the total, so a reader never misses an entry.
  */
 void
-pgraft_apply_queue_report_drops(void)
+pgraft_apply_queue_report(void)
 {
 	pgraft_worker_state_t *state;
-	uint64		full;
+	uint64		waits;
 	uint64		size;
 
 	state = pgraft_worker_get_state();
 	if (state == NULL)
 		return;
 
-	full = pg_atomic_exchange_u64(&state->apply_dropped_full, 0);
-	size = pg_atomic_exchange_u64(&state->apply_dropped_size, 0);
-
-	if (full > 0)
+	waits = pg_atomic_exchange_u64(&state->apply_full_waits, 0);
+	if (waits > 0)
 		elog(LOG, "pgraft: apply queue was full on " UINT64_FORMAT
 			 " attempts (capacity %d); raft waited for it to drain",
-			 full, MAX_APPLY_ENTRIES);
+			 waits, MAX_APPLY_ENTRIES);
+
+	size = pg_atomic_read_u64(&state->apply_dropped_size);
 	if (size > 0)
+	{
+		pg_atomic_fetch_sub_u64(&state->apply_dropped_size, (int64) size);
+		pg_atomic_fetch_add_u64(&state->apply_dropped_size_total, (int64) size);
 		elog(WARNING, "pgraft: skipped " UINT64_FORMAT
 			 " committed entries whose payload exceeded %zu bytes",
 			 size, PGRAFT_APPLY_MAX_PAYLOAD);
+	}
 }
 
 /*
